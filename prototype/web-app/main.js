@@ -4,6 +4,7 @@ import './variant-a.js';
 import './variant-b.js';
 import './variant-c.js';
 import './lists.js';
+import './refined.js';
 
 const VARIANTS = [
   ['A', 'Sidebar + pages', 'va-app'],
@@ -12,6 +13,9 @@ const VARIANTS = [
   ['D', 'C: flat list + chips', 'vd-app'],
   ['E', 'C: sections + filter rail', 've-app'],
   ['F', 'C: grouped by Consumer', 'vf-app'],
+  ['G', 'F styled: signal flags', 'r-app-g'],
+  ['H', 'F styled: ledger', 'r-app-h'],
+  ['I', 'F styled: night watch', 'r-app-i'],
 ];
 const app = document.getElementById('app');
 
