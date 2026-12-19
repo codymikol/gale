@@ -207,7 +207,7 @@ def('gale-run-summary', class extends El {
     const r = run(this.getAttribute('run-id'));
     if (!r) { this.shadowRoot.innerHTML = '<p class="dim">Run not found.</p>'; return; }
     this.shadowRoot.innerHTML = `
-      <h2><span class="mono dim">${r.consumer}#${r.n}</span> ${r.title}</h2>
+      ${this.hasAttribute('compact') ? '' : `<h2><span class="mono dim">${r.consumer}#${r.n}</span> ${r.title}</h2>`}
       <div class="row">${stateBadge(r)} <span class="kind">${r.kind}</span> <gale-run-controls run-id="${r.id}"></gale-run-controls></div>
       <dl><dt>Run</dt><dd class="mono">${r.id}</dd>
         <dt>Consumer</dt><dd><a data-nav="consumer/${r.consumer}">${r.consumer}</a></dd>

@@ -3,11 +3,15 @@ import './components.js';
 import './variant-a.js';
 import './variant-b.js';
 import './variant-c.js';
+import './lists.js';
 
 const VARIANTS = [
   ['A', 'Sidebar + pages', 'va-app'],
   ['B', 'One-screen cockpit', 'vb-app'],
   ['C', 'Consumer swimlanes', 'vc-app'],
+  ['D', 'C: flat list + chips', 'vd-app'],
+  ['E', 'C: sections + filter rail', 've-app'],
+  ['F', 'C: grouped by Consumer', 'vf-app'],
 ];
 const app = document.getElementById('app');
 
