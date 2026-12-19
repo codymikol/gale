@@ -63,6 +63,18 @@ _Avoid_: size, cost, slot
 The memory gale may give to **Runs** on its host. gale launches a **Run** only when its **Footprint** fits in the Capacity the running **Runs** leave free.
 _Avoid_: budget (spindrift's Start budget), slots (the daemon's fixed count), headroom
 
+**Secret**:
+A credential a **Run** needs, such as the forge token or the agent's credential. It is set gale-wide or for one **Consumer**, and the **Consumer**'s own entry wins.
+_Avoid_: env, token (alone), harness.env
+
+**gale credential**:
+The single token gale itself uses to poll GitHub. It is never a **Secret** and never reaches a **Run**.
+_Avoid_: read token, polling secret
+
+**Secrets unavailable**:
+A **Consumer** whose **Secrets** gale cannot currently resolve. gale skips it without touching any issue, and it clears on its own once they resolve.
+_Avoid_: unhealthy (that is **Unhealthy**), auth failure
+
 **Operator**:
 The person who drives gale through its web app. v1 has exactly one.
 _Avoid_: user, admin
