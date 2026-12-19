@@ -90,3 +90,7 @@ _Avoid_: user, principal
 **Host**:
 A machine gale runs **Runs** on. It holds the **Clones**, **Prepares** revisions and has its own **Capacity**. v1 has exactly one, the machine gale itself runs on.
 _Avoid_: node, worker, executor, runner
+
+**No Linux builder**:
+A **Host** that cannot build Linux software itself, so spindrift would build from a **Clone**'s working copy rather than the revision it is pinned to. Nothing is **Prepared** or launched on it until a builder is available.
+_Avoid_: not ready, unhealthy, broken host
