@@ -12,6 +12,14 @@ _Avoid_: project, repo, job
 gale's own clean checkout of a **Consumer**, kept apart from any working copy the **Operator** has.
 _Avoid_: checkout, workspace, mirror
 
+**Prepare**:
+The step that readies one commit of a **Consumer**'s default branch for **Runs**: gale reads its **Footprint** and builds its Box image. It happens once per commit, ahead of any **Run** that uses it.
+_Avoid_: build, warm-up, bootstrap
+
+**Prepared revision**:
+A commit of a **Consumer** that has passed **Prepare**. Every **Run** is pinned to the newest one at its launch, and a **Consumer** with none launches nothing.
+_Avoid_: good tip, current version
+
 **Run**:
 One issue that gale picks from a **Consumer**'s **Queue** and launches spindrift to work under one **Kind**. It ends when spindrift settles the issue, or when it is stopped. It is gale's unit of work. Working the same issue again is a new Run.
 _Avoid_: job, task, attempt
