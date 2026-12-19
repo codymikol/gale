@@ -21,3 +21,4 @@ When the front candidate has been passed over for capacity for longer than a con
 - If the eval of a Footprint fails, that is a Startup failure of the candidate issue (ADR 0002), and the eval error goes in that Run's log.
 - gale reads the memory limit through spindrift internals until spindrift exposes a public `spindrift.limits` output.
 - A pass runs after every poll, whenever a Run ends, and after any Operator control.
+- The fixed overhead covers the launcher and, when a Run loads a Connector, its Connector sandbox, which spindrift caps at 512 MiB. A Run's Footprint is the same whether or not it loads a Connector.
