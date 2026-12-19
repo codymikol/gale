@@ -75,6 +75,10 @@ _Avoid_: read token, polling secret
 A **Consumer** whose **Secrets** gale cannot currently resolve. gale skips it without touching any issue, and it clears on its own once they resolve.
 _Avoid_: unhealthy (that is **Unhealthy**), auth failure
 
+**Unreachable**:
+A **Consumer** whose repo the **gale credential** cannot see, though it still works for the other **Consumers**. gale cannot poll its **Queue**, and it clears on its own once access returns.
+_Avoid_: unhealthy, secrets unavailable, offline
+
 **Operator**:
 The person who drives gale through its web app. v1 has exactly one.
 _Avoid_: user, admin
