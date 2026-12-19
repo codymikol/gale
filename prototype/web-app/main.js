@@ -16,6 +16,9 @@ const VARIANTS = [
   ['G', 'F styled: signal flags', 'r-app-g'],
   ['H', 'F styled: ledger', 'r-app-h'],
   ['I', 'F styled: night watch', 'r-app-i'],
+  ['J', 'H + dark: graphite', 'r-app-j'],
+  ['K', 'H + dark: ink', 'r-app-k'],
+  ['L', 'H + dark: dim', 'r-app-l'],
 ];
 const app = document.getElementById('app');
 

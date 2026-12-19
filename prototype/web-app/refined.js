@@ -153,16 +153,22 @@ const THEMES = {
     vars: { '--bg': '#FCFCFD', '--surface': '#FFFFFF', '--ink': '#1C1F24', '--muted': '#71767E', '--line': '#E8EAED',
       '--live': '#2563EB', '--attention': '#D92D20', '--queued': '#12B76A', '--waiting': '#E8A317', '--done': '#B0B5BC',
       '--font': '"Geist", system-ui, sans-serif', '--display': '"Bricolage Grotesque", "Geist", sans-serif', '--mono': '"JetBrains Mono", monospace',
-      '--log-bg': '#F6F7F9', '--log-ink': '#2B2F36' },
+      '--log-bg': '#F6F7F9', '--log-ink': '#2B2F36',
+      '--sel': '#F3F5F8', '--cond-quiet': '#9A6B00', '--on-ink': '#FFFFFF', '--shadow': 'rgba(20, 30, 50, .18)',
+      '--log-report': '#7A4CC2', '--log-pass': '#2563EB' },
     css: `
       .app { background: var(--bg); }
-      .header { display: grid; grid-template-columns: auto 1fr auto auto; gap: 32px; align-items: center; padding: 18px 40px 16px; }
+      .header { display: grid; grid-template-columns: auto 1fr auto auto auto; gap: 24px; align-items: center; padding: 18px 40px 16px; }
       .wordmark { font: 700 22px/1 var(--display); letter-spacing: -.03em; }
       .wordmark svg { display: none; }
       .capline { margin: 0; font-size: 14px; color: var(--muted); } .capline b { color: var(--ink); font-weight: 600; }
       .hair { height: 2px; background: var(--line); margin-top: 6px; max-width: 420px; } .hair span { display: block; height: 100%; background: var(--ink); transition: width .6s; }
       .header input { width: 240px; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font: inherit; background: var(--surface); }
-      .header .add { background: var(--ink); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 500; }
+      .header .add { background: var(--ink); color: var(--on-ink); border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 500; }
+      .header input { color: var(--ink); }
+      .mode { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
+      .mode button { background: none; border: 0; border-radius: 6px; padding: 4px 10px; color: var(--muted); font-size: 13px; }
+      .mode button[aria-checked=true] { background: var(--sel); color: var(--ink); }
       .filter { display: flex; gap: 26px; padding: 6px 40px 0; position: sticky; top: 0; background: var(--bg); z-index: 2; border-bottom: 1px solid var(--line); }
       .filter button { background: none; border: 0; padding: 8px 0 10px; color: var(--muted); font-size: 14px; border-bottom: 2px solid transparent; }
       .filter button.on { color: var(--ink); border-color: var(--ink); font-weight: 500; }
@@ -173,11 +179,11 @@ const THEMES = {
       .ch .facts { display: flex; gap: 16px; color: var(--muted); font-size: 13px; }
       .ch .spacer { display: none; }
       .ch .cond { grid-column: 1 / -1; color: var(--attention); font-size: 14px; }
-      .ch.quiet .cond { color: #9A6B00; }
+      .ch.quiet .cond { color: var(--cond-quiet); }
       .ch button { background: none; border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; color: var(--ink); }
       .row { display: grid; grid-template-columns: 14px 1fr auto auto; gap: 14px; align-items: center; padding: 11px 4px; border-top: 1px solid var(--line); }
       .row:hover .title { text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
-      .row.sel { background: #F3F5F8; margin: 0 -12px; padding: 11px 16px; border-radius: 10px; border-color: transparent; }
+      .row.sel { background: var(--sel); margin: 0 -12px; padding: 11px 16px; border-radius: 10px; border-color: transparent; }
       .mark { width: 8px; height: 8px; border-radius: 50%; background: var(--c); display: block; justify-self: center; }
       .mark.waiting, .mark.queued { background: none; box-shadow: inset 0 0 0 1.5px var(--c); }
       .title { font-size: 15px; } .num { color: var(--muted); margin-right: 6px; font-variant-numeric: tabular-nums; }
@@ -189,7 +195,7 @@ const THEMES = {
       .ctl button:hover, .panel button:hover { border-color: var(--ink); }
       .ctl button.danger, .panel button.danger { color: var(--attention); }
       .empty-c { padding: 10px 4px; color: var(--muted); border-top: 1px solid var(--line); font-size: 13px; }
-      .panel { background: var(--surface); box-shadow: -1px 0 0 var(--line), -24px 0 48px -24px rgba(20, 30, 50, .18); }
+      .panel { background: var(--surface); box-shadow: -1px 0 0 var(--line), -24px 0 48px -24px var(--shadow); }
       .ph { padding: 26px 30px 18px; }
       .ph .num { color: var(--muted); font-size: 14px; } .ph h2 { font: 700 26px/1.15 var(--display); letter-spacing: -.025em; margin: 4px 0 12px; }
       .ph .status { display: flex; gap: 10px; align-items: center; font-size: 14px; }
@@ -199,10 +205,11 @@ const THEMES = {
       .log { background: var(--log-bg); color: var(--log-ink); border-top: 1px solid var(--line); }
       .logbar { display: flex; gap: 16px; padding: 10px 30px; color: var(--muted); font-size: 12.5px; border-bottom: 1px solid var(--line); }
       .logbar label { display: flex; gap: 5px; align-items: center; }
-      .line { padding: 1px 30px; font: 12px/1.7 var(--mono); } .line.report { color: #7A4CC2; } .line.pass { color: #2563EB; }
+      .line { padding: 1px 30px; font: 12px/1.7 var(--mono); } .line.report { color: var(--log-report); } .line.pass { color: var(--log-pass); }
       form label { display: grid; gap: 5px; margin-bottom: 14px; font-size: 14px; }
       form input { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
-      form .go { background: var(--ink) !important; color: #fff !important; border-color: var(--ink) !important; }
+      form .go { background: var(--ink) !important; color: var(--on-ink) !important; border-color: var(--ink) !important; }
+      form input { background: var(--bg); color: var(--ink); }
     `,
   },
   // I: Night watch. Navy, memory-cell Capacity, one pulse for live Runs, the log merges into the panel.
@@ -315,13 +322,50 @@ class R extends HTMLElement {
 }
 const hashIssue = () => (location.hash.match(/issue=([^&]+)/) ?? [])[1];
 
+// ---------- dark palettes for H (variants J, K, L) ----------
+// Same tokens as H's light set. Each is paired with H light and a Light / Dark / System control.
+const DARK = {
+  // J Graphite: neutral grey, the closest to H's light ledger turned over.
+  graphite: { '--bg': '#18191B', '--surface': '#1F2023', '--ink': '#ECEDEE', '--muted': '#9A9FA6', '--line': '#2E3034',
+    '--live': '#4C8DFF', '--attention': '#FF6B5E', '--queued': '#3DD68C', '--waiting': '#F5B93F', '--done': '#5F646B',
+    '--log-bg': '#141517', '--log-ink': '#D5D8DC', '--sel': '#2A2C30', '--cond-quiet': '#F5B93F', '--on-ink': '#18191B',
+    '--shadow': 'rgba(0, 0, 0, .55)', '--log-report': '#B79CFF', '--log-pass': '#7DB0FF' },
+  // K Ink: blue-black like fountain-pen ink, cooler and a little richer.
+  ink: { '--bg': '#0F1626', '--surface': '#141C2E', '--ink': '#E6EAF2', '--muted': '#8D97AB', '--line': '#222C40',
+    '--live': '#6EA8FF', '--attention': '#FF7A70', '--queued': '#5BD6A0', '--waiting': '#F2C063', '--done': '#4E5A70',
+    '--log-bg': '#0C1220', '--log-ink': '#CBD3E1', '--sel': '#1C2740', '--cond-quiet': '#F2C063', '--on-ink': '#0F1626',
+    '--shadow': 'rgba(0, 0, 0, .6)', '--log-report': '#C3A6FF', '--log-pass': '#8EC1FF' },
+  // L Dim: warm grey at lower contrast, for long evenings.
+  dim: { '--bg': '#22211F', '--surface': '#282725', '--ink': '#D9D6D0', '--muted': '#9A958C', '--line': '#383632',
+    '--live': '#7AA2E3', '--attention': '#E9776B', '--queued': '#82C08F', '--waiting': '#D9AE5C', '--done': '#6B675F',
+    '--log-bg': '#1D1C1A', '--log-ink': '#CFCBC3', '--sel': '#32302C', '--cond-quiet': '#D9AE5C', '--on-ink': '#22211F',
+    '--shadow': 'rgba(0, 0, 0, .45)', '--log-report': '#C1A3E0', '--log-pass': '#8FB3E8' },
+};
+const MODE_KEY = 'gale-prototype-mode';
+const getMode = () => { try { return localStorage.getItem(MODE_KEY) ?? 'system'; } catch { return 'system'; } };
+const setMode = (m) => { try { localStorage.setItem(MODE_KEY, m); } catch {} };
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+
 // ---------- the app ----------
-for (const T of ['G', 'H', 'I']) {
-  def(`r-app-${T.toLowerCase()}`, class extends HTMLElement {
+for (const [tag, T, dark] of [['r-app-g', 'G'], ['r-app-h', 'H'], ['r-app-i', 'I'],
+  ['r-app-j', 'H', 'graphite'], ['r-app-k', 'H', 'ink'], ['r-app-l', 'H', 'dim']]) {
+  def(tag, class extends HTMLElement {
+    applyMode() {
+      const mode = getMode();
+      const isDark = dark && (mode === 'dark' || (mode === 'system' && systemDark.matches));
+      Object.entries({ ...THEMES[T].vars, ...(isDark ? DARK[dark] : {}) }).forEach(([k, v]) => this.style.setProperty(k, v));
+      this.style.colorScheme = isDark ? 'dark' : 'light';
+      this.shadowRoot?.querySelectorAll('.mode button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.mode === mode)));
+      const st = this.shadowRoot?.querySelector('.mode-state');
+      if (st) st.textContent = mode === 'system' ? `System is ${systemDark.matches ? 'dark' : 'light'}` : '';
+    }
+    disconnectedCallback() { systemDark.removeEventListener('change', this._m); }
     connectedCallback() {
       THEME = T;
       filter.groups.clear(); filter.statuses.clear(); filter.consumers.clear();
-      Object.entries(THEMES[T].vars).forEach(([k, v]) => this.style.setProperty(k, v));
+      this._m = () => this.applyMode();
+      systemDark.addEventListener('change', this._m); // System tracks the OS live
+      this.applyMode();
       this.style.display = 'block'; this.style.height = '100%';
       const root = this.shadowRoot ?? this.attachShadow({ mode: 'open' });
       root.adoptedStyleSheets = [sheet(T)];
@@ -330,11 +374,15 @@ for (const T of ['G', 'H', 'I']) {
           <div class="wordmark"><svg viewBox="0 0 22 18" width="22" height="18" aria-hidden="true"><path d="M1 1 L21 5 L1 9 Z"/><path d="M1 9 L21 13 L1 17 Z"/></svg>gale</div>
           <r-capacity></r-capacity>
           <input type="search" placeholder="Filter issues" aria-label="Filter issues">
+          ${dark ? `<div class="mode" role="radiogroup" aria-label="Appearance" title="">
+            ${['light', 'dark', 'system'].map((m) => `<button role="radio" data-mode="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('')}</div>` : ''}
           <button class="add">Add Consumer</button>
         </header>
         <div class="body"><div class="scroll"><r-filter></r-filter><r-list></r-list></div><r-panel></r-panel></div></div>`;
       root.querySelector('input').oninput = (e) => filter.set('text', e.target.value);
       root.querySelector('.add').onclick = () => (location.hash = 'add');
+      root.querySelectorAll('.mode button').forEach((b) => b.onclick = () => { setMode(b.dataset.mode); this.applyMode(); });
+      this.applyMode();
     }
   });
 }
