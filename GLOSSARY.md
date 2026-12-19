@@ -87,6 +87,10 @@ _Avoid_: user, admin
 Who took an action in gale: the **Operator**, or gale itself acting on its own, as in an automatic recover. Every control and change records its Actor.
 _Avoid_: user, principal
 
+**Action**:
+Something an **Actor** did that gale recorded: a control or change by the **Operator**, or a decision gale took on its own, such as launching a **Run**, an automatic recover or a re-**Prepare**. An outcome, such as a **Run** settling or a **Prepare** failing, is not an Action.
+_Avoid_: activity, event
+
 **Host**:
 A machine gale runs **Runs** on. It holds the **Clones**, **Prepares** revisions and has its own **Capacity**. v1 has exactly one, the machine gale itself runs on.
 _Avoid_: node, worker, executor, runner
