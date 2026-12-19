@@ -13,8 +13,39 @@ gale's own clean checkout of a **Consumer**, kept apart from any working copy th
 _Avoid_: checkout, workspace, mirror
 
 **Run**:
-One issue worked end to end for one **Consumer**: a Box does the work, then the merge gate decides the outcome. It is gale's unit of work.
-_Avoid_: job, task, dispatch
+One issue that gale picks from a **Consumer**'s **Queue** and hands to spindrift to work under one **Kind**. It ends when spindrift settles the issue, or when it is stopped. It is gale's unit of work. Working the same issue again is a new Run.
+_Avoid_: job, task, attempt
+
+**Kind**:
+Which spindrift queue a **Run** belongs to, named as spindrift names it: dispatch, research or recover.
+_Avoid_: type, mode, work (for dispatch)
+
+**Queue**:
+A **Consumer**'s issues that spindrift's labels mark as eligible for a **Kind**. The Consumer's repo is the queue, so gale keeps no queue of its own.
+_Avoid_: backlog, inbox
+
+**Blocked**:
+An issue in a **Queue** that has an open blocker. It is not picked, so no **Run** starts for it.
+
+**Touch-gated**:
+An issue in a **Queue** whose declared touches overlap those of an issue already being worked, or of one picked alongside it. It waits without a **Run** until the overlap clears.
+_Avoid_: skipped, deferred
+
+**Declined**:
+How a **Run** ends when spindrift will not take the issue gale picked, for example because someone else claimed it first. Nothing failed, and the issue stays in its **Queue**.
+_Avoid_: skipped, failed
+
+**Startup failure**:
+A **Run** that fails in a way spindrift never records on the issue, such as spindrift being missing, or the same issue being **Declined** three times in a row. gale makes the terminal call for it so the issue is not picked forever.
+
+**Lost**:
+How a **Run** ends when its work stops after spindrift claimed the issue but before spindrift settled it. The issue stays claimed until the **Operator** frees it.
+
+**Stranded**:
+An issue spindrift shows as being worked, but which nothing on this host is working and gale did not start. gale treats it as locked and leaves it for the **Operator**.
+
+**Unhealthy**:
+A **Consumer** gale has stopped launching for after repeated **Startup failures**, until the **Operator** fixes it.
 
 **Operator**:
 The person who drives gale through its web app. v1 has exactly one.
