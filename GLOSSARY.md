@@ -9,7 +9,7 @@ A GitHub repo gale monitors that carries its own spindrift Consumer flake. gale 
 _Avoid_: project, repo, job
 
 **Clone**:
-gale's own clean checkout of a **Consumer**, kept apart from any working copy the **Operator** has.
+gale's own clean checkout of a **Consumer** on one **Host**, kept apart from any working copy the **Operator** has.
 _Avoid_: checkout, workspace, mirror
 
 **Prepare**:
@@ -50,7 +50,7 @@ A **Run** that fails in a way spindrift never records on the issue, such as spin
 How a **Run** ends when its work stops after spindrift claimed the issue but before spindrift settled it. The issue stays claimed until the **Operator** frees it.
 
 **Stranded**:
-An issue spindrift shows as being worked, but which nothing on this host is working and gale did not start. gale treats it as locked and leaves it for the **Operator**.
+An issue spindrift shows as being worked, but which nothing on any **Host** is working and gale did not start. gale treats it as locked and leaves it for the **Operator**.
 
 **Unhealthy**:
 A **Consumer** gale has stopped launching for after repeated **Startup failures**, until the **Operator** fixes it.
@@ -60,7 +60,7 @@ The memory one **Run** is counted as using: its Box's memory limit plus the fixe
 _Avoid_: size, cost, slot
 
 **Capacity**:
-The memory gale may give to **Runs** on its host. gale launches a **Run** only when its **Footprint** fits in the Capacity the running **Runs** leave free.
+The memory gale may give to **Runs** on one **Host**. Each **Host** has its own. gale launches a **Run** only when its **Footprint** fits in the Capacity the running **Runs** leave free.
 _Avoid_: budget (spindrift's Start budget), slots (the daemon's fixed count), headroom
 
 **Secret**:
@@ -82,3 +82,11 @@ _Avoid_: unhealthy, secrets unavailable, offline
 **Operator**:
 The person who drives gale through its web app. v1 has exactly one.
 _Avoid_: user, admin
+
+**Actor**:
+Who took an action in gale: the **Operator**, or gale itself acting on its own, as in an automatic recover. Every control and change records its Actor.
+_Avoid_: user, principal
+
+**Host**:
+A machine gale runs **Runs** on. It holds the **Clones**, **Prepares** revisions and has its own **Capacity**. v1 has exactly one, the machine gale itself runs on.
+_Avoid_: node, worker, executor, runner
