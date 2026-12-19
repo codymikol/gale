@@ -13,7 +13,7 @@ gale's own clean checkout of a **Consumer**, kept apart from any working copy th
 _Avoid_: checkout, workspace, mirror
 
 **Run**:
-One issue that gale picks from a **Consumer**'s **Queue** and hands to spindrift to work under one **Kind**. It ends when spindrift settles the issue, or when it is stopped. It is gale's unit of work. Working the same issue again is a new Run.
+One issue that gale picks from a **Consumer**'s **Queue** and launches spindrift to work under one **Kind**. It ends when spindrift settles the issue, or when it is stopped. It is gale's unit of work. Working the same issue again is a new Run.
 _Avoid_: job, task, attempt
 
 **Kind**:
@@ -46,6 +46,14 @@ An issue spindrift shows as being worked, but which nothing on this host is work
 
 **Unhealthy**:
 A **Consumer** gale has stopped launching for after repeated **Startup failures**, until the **Operator** fixes it.
+
+**Footprint**:
+The memory one **Run** is counted as using: its Box's memory limit plus the fixed overhead of the launcher around it. Every **Run** of a **Consumer** has the same Footprint, whatever its **Kind**.
+_Avoid_: size, cost, slot
+
+**Capacity**:
+The memory gale may give to **Runs** on its host. gale launches a **Run** only when its **Footprint** fits in the Capacity the running **Runs** leave free.
+_Avoid_: budget (spindrift's Start budget), slots (the daemon's fixed count), headroom
 
 **Operator**:
 The person who drives gale through its web app. v1 has exactly one.

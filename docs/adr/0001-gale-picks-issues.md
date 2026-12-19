@@ -11,3 +11,7 @@ spindrift's daemon launches kind children without naming an issue and lets each 
 - If gale's overlap semantics drift from spindrift's, spindrift will decline issues gale judged safe. The port must keep in step with test vectors from spindrift's tests.
 - Selective launches bypass the label filter, so gale must only pick issues that carry the Kind's eligible label.
 - A launch spindrift declines ends the Run as Declined. After three consecutive declines of the same issue, gale records a Startup failure so the issue isn't picked forever.
+
+## Amendment
+
+[ADR 0003](0003-greedy-launch-within-capacity.md) replaces "the largest set of non-overlapping issues" with a greedy walk in priority order. The touch gate across each batch, the Rust port of `glob.Overlap` and the three-declines rule all stand.
