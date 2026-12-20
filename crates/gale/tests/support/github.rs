@@ -1,9 +1,22 @@
 //! A fake GitHub API on a loopback port, and a fake `gh` for Commands.
 //!
 //! The fake answers `GET /rate_limit`: 200 for a token it accepts (with an
-//! expiration header when one is set), 401 for any other.
+//! expiration header when one is set), 401 for any other. It also answers
+//! gale's three GraphQL queries (`POST /graphql`), told apart by operation
+//! name and read through their variables, from repos and issues a test
+//! sets up:
+//!
+//! - `Poll`: per repo `i`, `o{i}`/`n{i}` and, when gale knows its labels,
+//!   `d{i}`/`r{i}`/`t{i}` (dispatch, research, recover trigger), answered
+//!   as `c{i} { defaultBranchRef, dispatch, research, recover }`;
+//! - `Refs`: `x{j}` (`xo/xn/xk`: an issue's state) and `b{j}` (`bo/bn/bk`:
+//!   an issue's native blockers);
+//! - `Reach`: `c{i} { id }`.
+//!
+//! A repo the fake does not know, or has hidden, is `null` with a
+//! `NOT_FOUND` error, as GitHub answers a repo a token cannot see.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,10 +25,85 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
+use serde_json::{Value, json};
 
 /// The token the fake `gh` prints and the fake GitHub accepts by default.
 pub const TOKEN: &str = "gho_fake-test-token";
+
+/// An issue on the fake GitHub.
+#[derive(Debug, Clone)]
+pub struct FakeIssue {
+    pub number: u64,
+    pub title: String,
+    pub labels: Vec<String>,
+    pub body: String,
+    pub open: bool,
+    pub updated_at: String,
+    /// Native "blocked by" links: `(owner/name, number)`.
+    pub blocked_by: Vec<(String, u64)>,
+}
+
+impl FakeIssue {
+    pub fn new(number: u64, title: &str) -> FakeIssue {
+        FakeIssue {
+            number,
+            title: title.into(),
+            labels: Vec::new(),
+            body: String::new(),
+            open: true,
+            updated_at: "2026-12-20T10:00:00Z".into(),
+            blocked_by: Vec::new(),
+        }
+    }
+
+    pub fn label(mut self, label: &str) -> FakeIssue {
+        self.labels.push(label.into());
+        self
+    }
+
+    pub fn body(mut self, body: &str) -> FakeIssue {
+        self.body = body.into();
+        self
+    }
+
+    pub fn closed(mut self) -> FakeIssue {
+        self.open = false;
+        self
+    }
+
+    pub fn blocked_by(mut self, repo: &str, number: u64) -> FakeIssue {
+        self.blocked_by.push((repo.into(), number));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeRepo {
+    hidden: bool,
+    oid: Option<String>,
+    issues: Vec<FakeIssue>,
+}
+
+/// One GraphQL query the fake answered: its operation name and variables.
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub op: String,
+    pub variables: Value,
+}
+
+impl Query {
+    /// The repos (`owner/name`) a `Poll` or `Reach` query asked about.
+    pub fn repos(&self) -> Vec<String> {
+        (0..)
+            .map_while(|i| {
+                let o = self.variables.get(format!("o{i}"))?.as_str()?;
+                let n = self.variables.get(format!("n{i}"))?.as_str()?;
+                Some(format!("{o}/{n}"))
+            })
+            .collect()
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -23,6 +111,8 @@ struct Inner {
     expiration: Option<String>,
     /// Every token sent, in order.
     seen: Vec<String>,
+    repos: HashMap<String, FakeRepo>,
+    queries: Vec<Query>,
 }
 
 #[derive(Clone)]
@@ -37,6 +127,7 @@ impl FakeGitHub {
         inner.lock().unwrap().accepted.insert(TOKEN.to_owned());
         let app = Router::new()
             .route("/rate_limit", get(rate_limit))
+            .route("/graphql", post(graphql))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -61,18 +152,62 @@ impl FakeGitHub {
     pub fn seen(&self) -> Vec<String> {
         self.inner.lock().unwrap().seen.clone()
     }
+
+    /// Makes `owner/name` visible, with no issues yet.
+    pub fn repo(&self, repo: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .repos
+            .entry(repo.to_owned())
+            .or_default();
+    }
+
+    /// The default branch's tip GitHub reports for `repo`.
+    pub fn set_oid(&self, repo: &str, oid: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.repos.entry(repo.to_owned()).or_default().oid = Some(oid.to_owned());
+    }
+
+    /// Adds `issue` to `repo`, replacing any with its number.
+    pub fn issue(&self, repo: &str, issue: FakeIssue) {
+        let mut inner = self.inner.lock().unwrap();
+        let r = inner.repos.entry(repo.to_owned()).or_default();
+        r.issues.retain(|i| i.number != issue.number);
+        r.issues.push(issue);
+    }
+
+    /// Whether the credential can see `repo`.
+    pub fn set_hidden(&self, repo: &str, hidden: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.repos.entry(repo.to_owned()).or_default().hidden = hidden;
+    }
+
+    /// Every GraphQL query answered so far.
+    pub fn queries(&self) -> Vec<Query> {
+        self.inner.lock().unwrap().queries.clone()
+    }
+
+    /// Forgets the queries answered so far.
+    pub fn clear_queries(&self) {
+        self.inner.lock().unwrap().queries.clear();
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> String {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 async fn rate_limit(
     State(inner): State<Arc<Mutex<Inner>>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default()
-        .to_owned();
+    let token = bearer(&headers);
     let mut inner = inner.lock().unwrap();
     inner.seen.push(token.clone());
     if !inner.accepted.contains(&token) {
@@ -84,6 +219,167 @@ async fn rate_limit(
             .insert("github-authentication-token-expiration", e.parse().unwrap());
     }
     res
+}
+
+async fn graphql(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    let token = bearer(&headers);
+    let mut inner = inner.lock().unwrap();
+    inner.seen.push(token.clone());
+    if !inner.accepted.contains(&token) {
+        return (StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials"}"#).into_response();
+    }
+    let req: Value = serde_json::from_str(&body).unwrap();
+    let query = req["query"].as_str().unwrap_or_default();
+    let op = query
+        .trim_start()
+        .strip_prefix("query ")
+        .and_then(|q| q.split(|c: char| !c.is_alphanumeric()).next())
+        .unwrap_or_default()
+        .to_owned();
+    let vars = req["variables"].clone();
+    inner.queries.push(Query {
+        op: op.clone(),
+        variables: vars.clone(),
+    });
+    let mut data = serde_json::Map::new();
+    let mut errors = Vec::new();
+    let s = |k: String| vars.get(&k).and_then(Value::as_str).map(str::to_owned);
+    let visible = |repo: &str| inner.repos.get(repo).filter(|r| !r.hidden);
+    let not_found = |alias: &str, repo: &str| {
+        json!({"type": "NOT_FOUND", "path": [alias],
+               "message": format!("Could not resolve to a Repository with the name '{repo}'.")})
+    };
+    match op.as_str() {
+        "Poll" | "Reach" => {
+            for i in 0.. {
+                let (Some(o), Some(n)) = (s(format!("o{i}")), s(format!("n{i}"))) else {
+                    break;
+                };
+                let name = format!("{o}/{n}");
+                let alias = format!("c{i}");
+                let Some(repo) = visible(&name) else {
+                    data.insert(alias.clone(), Value::Null);
+                    errors.push(not_found(&alias, &name));
+                    continue;
+                };
+                if op == "Reach" {
+                    data.insert(alias, json!({"id": format!("R_{name}")}));
+                    continue;
+                }
+                let mut out = serde_json::Map::new();
+                out.insert(
+                    "defaultBranchRef".into(),
+                    match &repo.oid {
+                        Some(oid) => json!({"name": "main", "target": {"oid": oid}}),
+                        None => Value::Null,
+                    },
+                );
+                for (field, var) in [("dispatch", "d"), ("research", "r"), ("recover", "t")] {
+                    let Some(labels) = vars.get(format!("{var}{i}")).and_then(Value::as_array)
+                    else {
+                        continue;
+                    };
+                    let labels: Vec<&str> = labels.iter().filter_map(Value::as_str).collect();
+                    let mut issues: Vec<&FakeIssue> = repo
+                        .issues
+                        .iter()
+                        .filter(|is| is.open && is.labels.iter().any(|l| labels.contains(&&**l)))
+                        .collect();
+                    issues.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                    let nodes: Vec<Value> = issues
+                        .iter()
+                        .take(50)
+                        .map(|is| {
+                            let open = is
+                                .blocked_by
+                                .iter()
+                                .filter(|(r, k)| is_open(&inner.repos, r, *k))
+                                .count();
+                            json!({
+                                "number": is.number,
+                                "title": is.title,
+                                "updatedAt": is.updated_at,
+                                "body": is.body,
+                                "issueDependenciesSummary": {
+                                    "blockedBy": open,
+                                    "totalBlockedBy": is.blocked_by.len(),
+                                },
+                            })
+                        })
+                        .collect();
+                    out.insert(
+                        field.into(),
+                        json!({"totalCount": issues.len(), "nodes": nodes}),
+                    );
+                }
+                data.insert(alias, Value::Object(out));
+            }
+        }
+        "Refs" => {
+            for (prefix, kind) in [("x", "state"), ("b", "blockers")] {
+                for j in 0.. {
+                    let (Some(o), Some(n)) =
+                        (s(format!("{prefix}o{j}")), s(format!("{prefix}n{j}")))
+                    else {
+                        break;
+                    };
+                    let k = vars[format!("{prefix}k{j}")].as_u64().unwrap();
+                    let name = format!("{o}/{n}");
+                    let alias = format!("{prefix}{j}");
+                    let Some(repo) = visible(&name) else {
+                        data.insert(alias.clone(), Value::Null);
+                        errors.push(not_found(&alias, &name));
+                        continue;
+                    };
+                    let issue = repo.issues.iter().find(|i| i.number == k);
+                    let value = match (issue, kind) {
+                        (None, _) => json!({"issue": null}),
+                        (Some(i), "state") => {
+                            json!({"issue": {"state": if i.open { "OPEN" } else { "CLOSED" }}})
+                        }
+                        (Some(i), _) => {
+                            let nodes: Vec<Value> = i
+                                .blocked_by
+                                .iter()
+                                .map(|(r, k)| {
+                                    json!({
+                                        "number": k,
+                                        "state": if is_open(&inner.repos, r, *k) { "OPEN" } else { "CLOSED" },
+                                        "repository": {"nameWithOwner": r},
+                                    })
+                                })
+                                .collect();
+                            json!({"issue": {"blockedBy": {"nodes": nodes}}})
+                        }
+                    };
+                    data.insert(alias, value);
+                }
+            }
+        }
+        _ => {
+            return (
+                StatusCode::OK,
+                json!({"errors": [{"message": "unknown query"}]}).to_string(),
+            )
+                .into_response();
+        }
+    }
+    let mut res = json!({ "data": data });
+    if !errors.is_empty() {
+        res["errors"] = Value::Array(errors);
+    }
+    (StatusCode::OK, res.to_string()).into_response()
+}
+
+fn is_open(repos: &HashMap<String, FakeRepo>, repo: &str, number: u64) -> bool {
+    repos
+        .get(repo)
+        .and_then(|r| r.issues.iter().find(|i| i.number == number))
+        .is_none_or(|i| i.open)
 }
 
 /// A directory holding a fake `gh` whose `gh auth token` prints the

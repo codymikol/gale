@@ -225,6 +225,10 @@ fn the_run_input_a_real_v0_39_1_consumer_evaluates_to_parses() {
     assert_eq!(input.runtime, "podman");
     assert_eq!(input.labels.dispatch, "ready-for-agent");
     assert_eq!(input.labels.verdicts.len(), 3);
+    // Not settings: spindrift fixes the research label and, since v0.38.2
+    // (renamed from `agent-recover`), the recover trigger (R-SPN-2).
+    assert_eq!(input.labels.research, "agent-research");
+    assert_eq!(input.labels.recover_trigger, "agent-recover-trigger");
     assert_eq!(
         input.image_tag.as_deref(),
         Some("spindrift:p01mzky6kr6h39swmvjz3qz305jdw6a3")

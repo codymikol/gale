@@ -256,6 +256,29 @@ pub struct Labels {
     pub failed: String,
     /// `issues.research.verdicts`, in order.
     pub verdicts: Vec<Verdict>,
+    /// The research queue's label. Not a setting: spindrift fixes it.
+    #[serde(default = "research_label")]
+    pub research: String,
+    /// The recover trigger label the Operator applies to adopt an issue's
+    /// open PR. Not a setting; `agent-recover` before v0.38.2, below gale's
+    /// floor.
+    #[serde(default = "recover_trigger_label")]
+    pub recover_trigger: String,
+}
+
+/// spindrift's research label (`forge/verdict.go`, `Dispatchable`).
+pub const RESEARCH_LABEL: &str = "agent-research";
+
+/// spindrift's recover trigger label (`dispatchkind/kinds_gen.go`,
+/// `TriggerLabel`).
+pub const RECOVER_TRIGGER_LABEL: &str = "agent-recover-trigger";
+
+fn research_label() -> String {
+    RESEARCH_LABEL.into()
+}
+
+fn recover_trigger_label() -> String {
+    RECOVER_TRIGGER_LABEL.into()
 }
 
 /// spindrift's built-in research verdicts, used when the setting is empty.
@@ -345,6 +368,8 @@ impl RunInput {
                 complete: label("COMPLETE_LABEL", "agent-complete"),
                 failed: label("FAILED_LABEL", "agent-failed"),
                 verdicts,
+                research: research_label(),
+                recover_trigger: recover_trigger_label(),
             },
             image_tag: artifact("IMAGE_TAG").map(str::to_owned),
             closure_paths,

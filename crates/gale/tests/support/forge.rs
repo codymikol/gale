@@ -112,6 +112,37 @@ impl FakeForge {
         self.repo(repo, &files);
     }
 
+    /// Pushes a commit adding `path` with `text` onto `owner/name`'s
+    /// `main`. Returns the new tip.
+    pub fn push(&self, repo: &str, path: &str, text: &str) -> String {
+        let root = self.inner.lock().unwrap().root.clone();
+        let work = root.join("work").join(repo);
+        std::fs::write(work.join(path), text).unwrap();
+        git(&work, &["add", "-A"]);
+        git(
+            &work,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "next",
+            ],
+        );
+        let bare = root.join("repos").join(format!("{repo}.git"));
+        git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+        git(&bare, &["update-server-info"]);
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
     pub fn reject(&self, token: &str) {
         self.inner.lock().unwrap().accepted.remove(token);
     }

@@ -18,8 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
 use super::{
-    Built, CloneSpec, Cloned, Host, HostFailure, HostFuture, Inspected, LOCAL, PrepareFailure,
-    PrepareSpec,
+    Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, Inspected, LOCAL,
+    PrepareFailure, PrepareSpec,
 };
 use crate::spindrift;
 
@@ -371,6 +371,25 @@ impl Host for LocalHost {
                 tracing::error!(%err, consumer = %spec.consumer, "could not remove a failed Clone");
             }
             outcome
+        })
+    }
+
+    fn fetch(&self, spec: FetchSpec) -> HostFuture<'_, Result<String, HostFailure>> {
+        Box::pin(async move {
+            let dir = self.clone_dir(&spec.consumer);
+            let mut fetch = self.git(&dir, spec.token.as_ref());
+            fetch.args([
+                "fetch",
+                "--quiet",
+                "--no-recurse-submodules",
+                "--prune",
+                "origin",
+            ]);
+            self.run(fetch, "git fetch").await?;
+            let mut tip = self.git(&dir, None);
+            tip.args(["rev-parse", "--verify", "--end-of-options"])
+                .arg(format!("refs/remotes/origin/{}^{{commit}}", spec.branch));
+            self.run(tip, "Reading the default branch tip").await
         })
     }
 

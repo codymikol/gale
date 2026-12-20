@@ -19,6 +19,7 @@ use crate::events::{Events, Kind};
 use crate::github::{self, GitHub};
 use crate::host::Host;
 use crate::host::local::LocalHost;
+use crate::poll::{self, Poller};
 use crate::prepare::{self, Prepares};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub consumers: Consumers,
     /// The `local` Host's Prepares (R-PRE-1).
     pub prepares: Prepares,
+    /// Polls GitHub and keeps each Consumer's Queue (R-POL-1, R-RUN-1).
+    pub poller: Poller,
 }
 
 impl AppState {
@@ -67,6 +70,9 @@ pub struct Options {
     /// The wait before a failed Prepare's first retry (R-PRE-4); each later
     /// one waits 4 times longer.
     pub prepare_backoff: Duration,
+    /// How often gale polls GitHub; `None` polls only when asked
+    /// ([`Poller::poll_now`]).
+    pub poll_every: Option<Duration>,
 }
 
 impl Default for Options {
@@ -77,6 +83,7 @@ impl Default for Options {
             command_path_prefix: None,
             git_url: consumers::GITHUB.to_owned(),
             prepare_backoff: prepare::BACKOFF,
+            poll_every: Some(poll::EVERY),
         }
     }
 }
@@ -118,6 +125,7 @@ impl App {
             command_path_prefix,
             git_url,
             prepare_backoff,
+            poll_every,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -126,10 +134,11 @@ impl App {
         let path = command_path(command_path_prefix);
         let secrets = Secrets::new(store.clone(), events.clone(), data_dir.secrets_dir())
             .with_command_path(path.clone());
+        let github = GitHub::new(github_api);
         let credential = Credential::new(
             store.clone(),
             data_dir.secrets_dir(),
-            GitHub::new(github_api),
+            github.clone(),
             path.clone(),
         );
         let host: Arc<dyn Host> = Arc::new(LocalHost::new(
@@ -146,7 +155,14 @@ impl App {
             prepares.clone(),
             git_url,
         );
+        let poller = Poller::new(
+            github,
+            credential.clone(),
+            consumers.clone(),
+            events.clone(),
+        );
         let state = AppState {
+            poller,
             store,
             events,
             secrets,
@@ -163,6 +179,10 @@ impl App {
         state.consumers.start().await?;
         tokio::spawn(remeasure(state.clone()));
         tokio::spawn(follow_credential(state.clone()));
+        tokio::spawn(follow_poll(state.clone()));
+        if let Some(every) = poll_every {
+            state.poller.start(every);
+        }
         Ok(App {
             guard: Guard::for_loopback(token, config.port),
             port: config.port,
@@ -306,6 +326,16 @@ async fn follow_prepares(state: AppState, mut changes: broadcast::Receiver<Strin
 /// Publishes `status` whenever the credential's health changes.
 async fn follow_credential(state: AppState) {
     let mut changes = state.credential.changes();
+    while changes.changed().await.is_ok() {
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
+    }
+}
+
+/// Publishes `status` whenever polling's health changes.
+async fn follow_poll(state: AppState) {
+    let mut changes = state.poller.changes();
     while changes.changed().await.is_ok() {
         if let Err(err) = state.refresh_status().await {
             tracing::error!(%err, "could not publish status");

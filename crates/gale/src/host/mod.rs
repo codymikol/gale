@@ -34,6 +34,16 @@ pub struct CloneSpec {
     pub token: Option<Secret>,
 }
 
+/// What a Host needs to fetch a Consumer's Clone.
+#[derive(Debug, Clone)]
+pub struct FetchSpec {
+    pub consumer: String,
+    /// The default branch, whose tip the fetch returns.
+    pub branch: String,
+    /// The Consumer's Forge credential, as for [`CloneSpec::token`].
+    pub token: Option<Secret>,
+}
+
 /// A Clone whose default branch tip carries a root Consumer flake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cloned {
@@ -114,6 +124,10 @@ pub trait Host: Send + Sync + 'static {
     /// default branch tip has a root `flake.nix` using spindrift (R-CON-2).
     /// On any failure the Clone is removed.
     fn clone_consumer(&self, spec: CloneSpec) -> HostFuture<'_, Result<Cloned, HostFailure>>;
+
+    /// `git fetch`es the Consumer's Clone (R-CON-4: never reset, pull or
+    /// clean) and returns `origin/<spec.branch>`'s tip.
+    fn fetch(&self, spec: FetchSpec) -> HostFuture<'_, Result<String, HostFailure>>;
 
     /// Deletes the Consumer's Clone, if there is one.
     fn remove_clone<'a>(&'a self, consumer: &'a str) -> HostFuture<'a, std::io::Result<()>>;
