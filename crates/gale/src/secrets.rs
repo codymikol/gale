@@ -653,11 +653,14 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The shell Commands run in, by absolute path: a service's PATH is minimal.
+const SH: &str = "/bin/sh";
+
 /// Runs a Command with `sh -c`, no stdin and stderr discarded, and takes its
 /// standard output, less trailing newlines, as the value. The reason for a
 /// failure is written here, never taken from the command.
 async fn run_command(command: &str, timeout: Duration) -> Result<Secret, Failure> {
-    let mut child = tokio::process::Command::new("sh")
+    let mut child = tokio::process::Command::new(SH)
         .arg("-c")
         .arg(command)
         .stdin(Stdio::null())
@@ -704,8 +707,9 @@ async fn run_command(command: &str, timeout: Duration) -> Result<Secret, Failure
 /// Kills a timed-out Command's whole process group, so nothing it started
 /// lingers holding the pipe.
 async fn kill_group(pgid: u32) {
-    let _ = tokio::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pgid}")])
+    // The shell's own `kill`: a service's PATH may have no kill binary.
+    let _ = tokio::process::Command::new(SH)
+        .args(["-c", &format!("kill -KILL -- -{pgid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

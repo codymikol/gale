@@ -351,14 +351,11 @@ async fn resolving_a_value_reads_its_file() {
 }
 
 #[tokio::test]
-async fn a_command_that_hangs_times_out() {
+async fn a_command_that_hangs_times_out_and_is_killed_with_its_children() {
     let gale = TestGale::start().await;
-    put(
-        &gale,
-        "API_KEY",
-        json!({ "command": "sleep 30; echo late" }),
-    )
-    .await;
+    let pid_file = gale.data_dir.path().join("pid");
+    let command = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+    put(&gale, "API_KEY", json!({ "command": command })).await;
     let secrets = gale
         .app
         .state()
@@ -375,6 +372,15 @@ async fn a_command_that_hangs_times_out() {
 
     assert_eq!(failure.reason(), "timed out");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{}", pid.trim()));
+    for _ in 0..50 {
+        if !proc.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the Command's child {} is still running", pid.trim());
 }
 
 #[tokio::test]
