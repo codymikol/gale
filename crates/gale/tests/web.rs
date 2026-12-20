@@ -151,6 +151,35 @@ async fn settings_routes_to_a_secrets_tab_in_the_panel() {
 }
 
 #[tokio::test]
+async fn the_github_tab_and_the_first_run_screen_are_served() {
+    let gale = TestGale::start().await;
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+
+    let main = text(get(&gale, "/main.js").await.2);
+    for c in ["gale-github-settings", "gale-first-run"] {
+        assert!(
+            main.contains(&format!("./components/{c}.js")),
+            "main.js lacks {c}"
+        );
+    }
+    let settings = text(get(&gale, "/components/gale-settings.js").await.2);
+    assert!(settings.contains("github: 'gale-github-settings'"));
+    let tab = text(get(&gale, "/components/gale-github-settings.js").await.2);
+    for part in [
+        "Save changes",
+        "Test",
+        "RATE_LIMIT_WARNING",
+        "type=\"password\"",
+    ] {
+        assert!(tab.contains(part), "the GitHub tab lacks {part}");
+    }
+    let app = text(get(&gale, "/components/gale-app.js").await.2);
+    assert!(app.contains("<gale-first-run>"));
+    let (status, _, _) = get(&gale, "/credential.js").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn an_unknown_asset_is_a_404() {
     let gale = TestGale::start().await;
     let (status, _, _) = get(&gale, "/no-such-file.js").await;

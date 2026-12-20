@@ -12,6 +12,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
  * here. Tickets add theirs to `TAB_ELEMENTS`; tabs not built yet say so.
  */
 export const TAB_ELEMENTS = {
+  github: 'gale-github-settings',
   secrets: 'gale-secrets-settings',
   capacity: 'gale-settings-capacity',
   history: 'gale-settings-history',
