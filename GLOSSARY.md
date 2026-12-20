@@ -64,12 +64,16 @@ The memory gale may give to **Runs** on one **Host**. Each **Host** has its own.
 _Avoid_: budget (spindrift's Start budget), slots (the daemon's fixed count), headroom
 
 **Secret**:
-A credential a **Run** needs, such as the forge token or the agent's credential. It is set gale-wide or for one **Consumer**, and the **Consumer**'s own entry wins.
+A credential a **Run** needs, such as a forge token or the agent's credential. It is set gale-wide or for one **Consumer**, and the **Consumer**'s own entry wins.
 _Avoid_: env, token (alone), harness.env
 
 **gale credential**:
-The single token gale itself uses to poll GitHub. It is never a **Secret** and never reaches a **Run**.
+The one GitHub credential gale itself holds, either a personal token or a GitHub App. gale always polls with it. When it is an App, it also gives each **Run** whose **Consumer** it covers a short-lived token of its own. It is never a **Secret**.
 _Avoid_: read token, polling secret
+
+**Forge credential**:
+Where a **Run**'s GitHub access comes from: the **Consumer**'s own token **Secret**, else the **gale credential**'s App, else the gale-wide token **Secret**. The **Consumer**'s Clone fetches use the same one.
+_Avoid_: GH_TOKEN (alone), run token
 
 **Secrets unavailable**:
 A **Consumer** whose **Secrets** gale cannot currently resolve. gale skips it without touching any issue, and it clears on its own once they resolve.
