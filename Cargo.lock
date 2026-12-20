@@ -361,6 +361,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "futures-util",
  "hex",
  "http-body-util",
  "mime_guess",

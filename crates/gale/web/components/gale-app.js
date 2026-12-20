@@ -26,6 +26,7 @@ class GaleApp extends GaleElement {
 
   disconnectedCallback() {
     window.removeEventListener('gale-theme', this.onTheme);
+    super.disconnectedCallback();
   }
 
   render() {
