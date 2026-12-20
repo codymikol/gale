@@ -12,6 +12,12 @@
 //! <what>-end <sha>
 //! ```
 //!
+//! ```text
+//! builder <all its arguments>   the Linux builder check (R-PRE-7)
+//! ```
+//!
+//! The Linux builder check fails while `<bin>/no-linux-builder` exists.
+//!
 //! A step can be held: `.fake/hold-<what>` names a file in `<bin>`, and the
 //! fake waits while that file exists.
 
@@ -24,6 +30,15 @@ const SCRIPT: &str = r#"#!/bin/sh
 bin=$(dirname "$0")
 rev=$(printf '%s\n' "$*" | sed -n 's/.*rev=\([0-9a-f]*\).*/\1/p' | head -n 1)
 show() { git show "$rev:.fake/$1" 2>/dev/null; }
+case "$*" in
+  *" build "*gale-linux-builder-check*)
+    printf 'builder %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$bin/nix.log"
+    if [ -e "$bin/no-linux-builder" ]; then
+      echo "error: a 'x86_64-linux' with features {} is required to build '/nix/store/x-gale-linux-builder-check.drv', but I am a 'aarch64-darwin'" >&2
+      exit 1
+    fi
+    exit 0 ;;
+esac
 case "$*" in
   *" eval "*release-please-manifest*) what=release ;;
   *" eval "*launcher-run-input*) what=input ;;

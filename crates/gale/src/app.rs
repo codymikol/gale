@@ -19,6 +19,7 @@ use crate::events::{Events, Kind};
 use crate::github::{self, GitHub};
 use crate::host::Host;
 use crate::host::local::LocalHost;
+use crate::linux_builder::{self, LinuxBuilder};
 use crate::prepare::{self, Prepares};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub consumers: Consumers,
     /// The `local` Host's Prepares (R-PRE-1).
     pub prepares: Prepares,
+    /// Whether the `local` Host can build Linux derivations (R-PRE-7).
+    pub linux_builder: LinuxBuilder,
 }
 
 impl AppState {
@@ -67,6 +70,8 @@ pub struct Options {
     /// The wait before a failed Prepare's first retry (R-PRE-4); each later
     /// one waits 4 times longer.
     pub prepare_backoff: Duration,
+    /// How often gale checks the Host's Linux builder (R-PRE-7).
+    pub builder_recheck: Duration,
 }
 
 impl Default for Options {
@@ -77,6 +82,7 @@ impl Default for Options {
             command_path_prefix: None,
             git_url: consumers::GITHUB.to_owned(),
             prepare_backoff: prepare::BACKOFF,
+            builder_recheck: linux_builder::RECHECK_EVERY,
         }
     }
 }
@@ -118,6 +124,7 @@ impl App {
             command_path_prefix,
             git_url,
             prepare_backoff,
+            builder_recheck,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -137,7 +144,13 @@ impl App {
             data_dir.askpass_path(),
             path,
         )?);
-        let prepares = Prepares::new(store.clone(), host.clone(), prepare_backoff);
+        let linux_builder = LinuxBuilder::new(host.clone());
+        let prepares = Prepares::new(
+            store.clone(),
+            host.clone(),
+            linux_builder.clone(),
+            prepare_backoff,
+        );
         let consumers = Consumers::new(
             store.clone(),
             events.clone(),
@@ -153,12 +166,15 @@ impl App {
             credential,
             consumers,
             prepares,
+            linux_builder,
             meter: Meter::start(probe).await,
         };
         let first_start = first_start(&state).await?;
         state.refresh_status().await?;
         state.secrets.publish_all().await?;
         tokio::spawn(follow_prepares(state.clone(), state.prepares.changes()));
+        tokio::spawn(follow_linux_builder(state.clone()));
+        state.linux_builder.start(builder_recheck);
         state.prepares.start().await?;
         state.consumers.start().await?;
         tokio::spawn(remeasure(state.clone()));
@@ -297,6 +313,16 @@ async fn follow_prepares(state: AppState, mut changes: broadcast::Receiver<Strin
                 Err(err) => tracing::error!(%err, consumer = %name, "could not publish a Consumer"),
             }
         }
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
+    }
+}
+
+/// Publishes `status` whenever the Linux builder check's finding changes.
+async fn follow_linux_builder(state: AppState) {
+    let mut changes = state.linux_builder.changes();
+    while changes.changed().await.is_ok() {
         if let Err(err) = state.refresh_status().await {
             tracing::error!(%err, "could not publish status");
         }

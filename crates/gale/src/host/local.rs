@@ -404,6 +404,58 @@ impl Host for LocalHost {
     ) -> HostFuture<'_, Result<Built, PrepareFailure>> {
         Box::pin(async move { self.build_now(&spec, &knobs).await })
     }
+
+    fn check_linux_builder(&self) -> HostFuture<'_, Result<(), HostFailure>> {
+        Box::pin(async move {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let mut cmd = self.nix(&self.repos);
+            cmd.args(["build", "--no-link", "--expr"])
+                .arg(linux_builder_expr(&linux_system(), nonce));
+            let child = cmd
+                .spawn()
+                .map_err(|e| HostFailure(format!("could not run nix: {e}")))?;
+            let group = Group(child.id());
+            let out =
+                match tokio::time::timeout(BUILDER_CHECK_TIMEOUT, child.wait_with_output()).await {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(e)) => return Err(HostFailure(format!("could not run nix: {e}"))),
+                    Err(_) => {
+                        return Err(HostFailure(
+                            "Building a trivial Linux derivation timed out.".into(),
+                        ));
+                    }
+                };
+            group.disarm();
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(HostFailure(format!(
+                    "Building a trivial Linux derivation failed: {}",
+                    last_error(&String::from_utf8_lossy(&out.stderr))
+                )))
+            }
+        })
+    }
+}
+
+/// How long the Linux builder check may take before it counts as a miss.
+const BUILDER_CHECK_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
+/// The Linux system of this machine's architecture: `x86_64-linux` on an
+/// x86_64 Linux or Mac, `aarch64-linux` on an Apple silicon Mac.
+fn linux_system() -> String {
+    format!("{}-linux", std::env::consts::ARCH)
+}
+
+/// A derivation for `system` that only writes its output, made new by
+/// `nonce` so the store never already holds it.
+fn linux_builder_expr(system: &str, nonce: u128) -> String {
+    format!(
+        "derivation {{ name = \"gale-linux-builder-check\"; system = \"{system}\"; \
+         builder = \"/bin/sh\"; args = [ \"-c\" \"echo ok > $out\" ]; nonce = \"{nonce}\"; }}"
+    )
 }
 
 fn remove_dir(dir: &Path) -> io::Result<()> {

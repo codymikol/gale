@@ -91,6 +91,15 @@ impl Status {
                     .into(),
             });
         }
+        if state.linux_builder.missing() {
+            conditions.push(Condition {
+                code: "no_linux_builder",
+                sentence: "No Linux builder: this Host cannot build Linux software, so gale \
+                           Prepares and launches nothing here until it can. Runs already going \
+                           are left alone, and gale checks again every 5 minutes."
+                    .into(),
+            });
+        }
         let prepare = state.prepares.running().map(|(consumer, sha)| PrepareUse {
             consumer,
             sha,
