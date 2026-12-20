@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::app::AppState;
 use crate::capacity::{Measurement, Runtime};
 use crate::credential::View;
+use crate::poll::Health;
 use crate::settings;
 use crate::store::StoreError;
 
@@ -22,6 +23,8 @@ pub struct Status {
     pub hosts: Vec<HostStatus>,
     /// The gale credential: its kind, source and health, never a token.
     pub credential: View,
+    /// How polling GitHub is going, and why it stopped if it did (R-POL-5).
+    pub poll: Health,
 }
 
 /// One Host's Capacity and conditions.
@@ -125,6 +128,7 @@ impl Status {
             schema: state.store.schema_version().await?,
             hosts: vec![local],
             credential: state.credential.view().await?,
+            poll: state.poller.health(),
         })
     }
 }

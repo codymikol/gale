@@ -13,7 +13,7 @@
 //! new Consumer. On the state stream a removed Consumer is a tombstone,
 //! `{"name": …, "removed": true}`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{OptionalExtension, Row, params};
@@ -23,7 +23,7 @@ use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::capacity::GIB;
 use crate::events::{Events, Kind};
-use crate::host::{CloneSpec, Host, HostFailure};
+use crate::host::{CloneSpec, FetchSpec, Host, HostFailure};
 use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
 use crate::secrets::{Name, Scope, Secret, Secrets, SecretsError};
 use crate::settings;
@@ -192,6 +192,8 @@ pub enum ConsumersError {
     Secrets(#[from] SecretsError),
     #[error("could not remove the Clone: {0}")]
     Io(#[from] std::io::Error),
+    #[error("fetching failed: {0}")]
+    Fetch(String),
 }
 
 /// Every Consumer. Cheap to clone.
@@ -208,6 +210,30 @@ pub struct Consumers {
     cloning: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Serialises adds, removals and the end of a clone.
     writing: Arc<tokio::sync::Mutex<()>>,
+    /// Consumers the gale credential cannot see (R-POL-5). In memory only:
+    /// the next poll finds out again.
+    unreachable: Arc<Mutex<HashSet<String>>>,
+    /// Consumers with a fetch in flight: at most one each (R-CON-4).
+    fetching: Arc<Mutex<HashSet<String>>>,
+}
+
+/// The tombstone of a removed Consumer's Queue on the state stream.
+#[derive(Debug, Serialize)]
+struct RemovedQueue<'a> {
+    consumer: &'a str,
+    removed: bool,
+}
+
+/// Takes a Consumer's fetch slot until dropped.
+struct FetchSlot {
+    fetching: Arc<Mutex<HashSet<String>>>,
+    name: String,
+}
+
+impl Drop for FetchSlot {
+    fn drop(&mut self) {
+        self.fetching.lock().unwrap().remove(&self.name);
+    }
 }
 
 impl Consumers {
@@ -228,7 +254,87 @@ impl Consumers {
             git_url: git_url.trim_end_matches('/').to_owned(),
             cloning: Arc::default(),
             writing: Arc::default(),
+            unreachable: Arc::default(),
+            fetching: Arc::default(),
         }
+    }
+
+    /// Notes whether the gale credential can see the Consumer's repo
+    /// (R-POL-5), and republishes it when that changed.
+    pub async fn set_reachable(&self, name: &str, reachable: bool) -> Result<(), ConsumersError> {
+        let changed = {
+            let mut set = self.unreachable.lock().unwrap();
+            if reachable {
+                set.remove(name)
+            } else {
+                set.insert(name.to_owned())
+            }
+        };
+        if changed {
+            if reachable {
+                tracing::info!(consumer = %name, "the Consumer is reachable again");
+            } else {
+                tracing::warn!(consumer = %name, "the gale credential cannot see the Consumer");
+            }
+            match self.publish(name).await {
+                Ok(_) | Err(ConsumersError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the Consumer is Unreachable.
+    pub fn is_unreachable(&self, name: &str) -> bool {
+        self.unreachable.lock().unwrap().contains(name)
+    }
+
+    /// Fetches the Consumer's Clone with its Forge credential (R-CON-4,
+    /// R-CON-5) and, when its default branch moved, records the new tip and
+    /// Prepares it. Returns the new tip, or `None` when it did not move or a
+    /// fetch was already in flight.
+    pub async fn fetch(&self, name: &str) -> Result<Option<String>, ConsumersError> {
+        if !self.fetching.lock().unwrap().insert(name.to_owned()) {
+            return Ok(None);
+        }
+        let _slot = FetchSlot {
+            fetching: self.fetching.clone(),
+            name: name.to_owned(),
+        };
+        let snapshot = self.get(name).await?;
+        let (CloneState::Cloned, Some(branch)) =
+            (snapshot.clone.state, snapshot.clone.default_branch.clone())
+        else {
+            return Ok(None);
+        };
+        let token = self
+            .forge_credential()
+            .await
+            .map_err(|f| ConsumersError::Fetch(f.0))?;
+        let tip = self
+            .host
+            .fetch(FetchSpec {
+                consumer: name.to_owned(),
+                branch,
+                token,
+            })
+            .await
+            .map_err(|f| ConsumersError::Fetch(f.0))?;
+        if snapshot.clone.tip.as_deref() == Some(tip.as_str()) {
+            return Ok(None);
+        }
+        self.record(
+            name,
+            Actor::Gale,
+            "fetch",
+            format!(
+                "Fetched {name}: its default branch moved to {}, which gale Prepares.",
+                short(&tip)
+            ),
+        )
+        .await?;
+        self.tip_moved(name, &tip).await?;
+        Ok(Some(tip))
     }
 
     /// Publishes every Consumer, restarts any clone a restart cut short and
@@ -328,6 +434,19 @@ impl Consumers {
             _ => None,
         };
         snapshot.conditions = conditions(&snapshot);
+        if self.is_unreachable(&snapshot.name) {
+            snapshot.conditions.insert(
+                0,
+                Condition {
+                    code: "unreachable",
+                    sentence: format!(
+                        "Unreachable: the gale credential cannot see {}, so gale does not poll \
+                         its Queue. This clears on its own once it can.",
+                        snapshot.repo
+                    ),
+                },
+            );
+        }
         snapshot
     }
 
@@ -432,6 +551,15 @@ impl Consumers {
             ),
         )
         .await?;
+        self.unreachable.lock().unwrap().remove(name);
+        self.events.remove(
+            Kind::Queue,
+            name,
+            &RemovedQueue {
+                consumer: name,
+                removed: true,
+            },
+        );
         self.events.remove(
             Kind::Consumer,
             name,

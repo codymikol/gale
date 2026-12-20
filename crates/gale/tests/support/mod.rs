@@ -140,6 +140,7 @@ impl TestGale {
             command_path_prefix: Some(bin.clone()),
             git_url: forge.url.clone(),
             prepare_backoff: std::time::Duration::from_millis(20),
+            poll_every: None,
             ..Options::default()
         };
         tune(&bin, &mut options);

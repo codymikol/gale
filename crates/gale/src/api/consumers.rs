@@ -7,6 +7,7 @@
 //! PATCH  /api/consumers/{name}   {"cap": n | null}
 //! DELETE /api/consumers/{name}   204; its Clone goes, its Actions stay
 //! POST   /api/consumers/{name}/retry-prepare   202 snapshot; 409 not_failed
+//! GET    /api/consumers/{name}/queue   the Queue as last polled (R-RUN-1)
 //! ```
 
 use axum::body::Bytes;
@@ -21,15 +22,25 @@ use crate::actor::Actor;
 use crate::app::AppState;
 use crate::consumers::{ConsumersError, Repo, Snapshot};
 use crate::error::ApiError;
+use crate::poll::Queue;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/consumers", get(list).post(add))
         .route("/consumers/{name}", get(one).patch(patch).delete(remove))
+        .route("/consumers/{name}/queue", get(queue))
         .route(
             "/consumers/{name}/retry-prepare",
             axum::routing::post(retry_prepare),
         )
+}
+
+async fn queue(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Queue>, ApiError> {
+    state.consumers.get(&name).await?;
+    Ok(Json(state.poller.queue(&name)))
 }
 
 async fn retry_prepare(

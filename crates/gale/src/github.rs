@@ -1,11 +1,16 @@
-//! gale's GitHub REST client: the one place that talks to GitHub's API.
+//! gale's GitHub client: the one place that talks to GitHub's API.
 //!
-//! So far it only checks a token (the gale credential's Test). Polling and
-//! the App's installation calls grow here.
+//! It checks a token (the gale credential's Test) over REST, and polls
+//! (R-POL-1 to R-POL-3) over GraphQL with three queries: `Poll` (per batch
+//! of Consumers, their label lists and default branch tips), `Refs`
+//! (issues' states and native blockers, aliased per 100) and `Reach`
+//! (whether an Unreachable Consumer can be seen again). The App's
+//! installation calls grow here.
 
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use serde_json::{Value, json};
 
 use crate::secrets::Secret;
 
@@ -77,6 +82,402 @@ impl GitHub {
             },
             s => Check::Failed(format!("GitHub answered {}", s.as_u16())),
         }
+    }
+}
+
+/// The most Consumers one `Poll` query asks about (R-POL-1).
+pub const POLL_BATCH: usize = 50;
+
+/// The most issues one `Refs` query asks about (R-POL-3).
+pub const REFS_BATCH: usize = 100;
+
+/// How many issues of each label list one poll reads.
+pub const LIST_FIRST: usize = 50;
+
+/// How many native blockers gale reads to name them.
+pub const BLOCKERS_FIRST: usize = 10;
+
+/// Why a GraphQL query got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// GitHub answered 401: the token is bad, revoked or expired.
+    Rejected,
+    /// Something else went wrong, in words gale wrote.
+    Failed(String),
+}
+
+/// The labels of a Consumer's three Queue lists (R-POL-2). An issue is in a
+/// list when it carries any of its labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lists {
+    pub dispatch: Vec<String>,
+    pub research: Vec<String>,
+    pub recover: Vec<String>,
+}
+
+/// One repo to poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollTarget {
+    /// `owner/name`.
+    pub repo: String,
+    /// The lists to read; `None` reads only the default branch (a Consumer
+    /// with no Prepared revision has no labels yet).
+    pub lists: Option<Lists>,
+}
+
+/// An open issue as a poll reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolledIssue {
+    pub number: u64,
+    pub title: String,
+    pub updated_at: String,
+    pub body: String,
+    /// Open native blockers.
+    pub blocked_by: u64,
+    /// Native blockers, open and closed.
+    pub total_blocked_by: u64,
+}
+
+/// A repo the credential can see, as polled.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolledRepo {
+    /// The default branch's name and tip, when it has one.
+    pub default_branch: Option<(String, String)>,
+    pub dispatch: Vec<PolledIssue>,
+    pub research: Vec<PolledIssue>,
+    pub recover: Vec<PolledIssue>,
+}
+
+/// What a poll learned about one repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Polled {
+    Repo(PolledRepo),
+    /// The credential cannot see it (R-POL-5).
+    Unreachable,
+    /// GitHub answered for the others but not this one, in words gale wrote.
+    Failed(String),
+}
+
+/// An issue somewhere: `owner/name` and its number.
+pub type IssueRef = (String, u64);
+
+/// A native blocker: where it is and whether it is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeBlocker {
+    pub repo: String,
+    pub number: u64,
+    pub open: bool,
+}
+
+/// What a `Refs` query learned.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Resolved {
+    /// Per asked state: `Some(open)`, or `None` when gale cannot see it.
+    pub states: Vec<Option<bool>>,
+    /// Per asked issue: its native blockers, or `None` when unseen.
+    pub blockers: Vec<Option<Vec<NativeBlocker>>>,
+}
+
+const ISSUE_FIELDS: &str = "totalCount nodes { number title updatedAt body issueDependenciesSummary { blockedBy totalBlockedBy } }";
+
+fn split_repo(repo: &str) -> (&str, &str) {
+    repo.split_once('/').unwrap_or((repo, ""))
+}
+
+/// The `Poll` query and its variables for one batch.
+fn poll_query(targets: &[PollTarget]) -> (String, serde_json::Map<String, Value>) {
+    let mut params = Vec::new();
+    let mut body = String::new();
+    let mut vars = serde_json::Map::new();
+    for (i, t) in targets.iter().enumerate() {
+        let (owner, name) = split_repo(&t.repo);
+        params.push(format!("$o{i}: String!, $n{i}: String!"));
+        vars.insert(format!("o{i}"), owner.into());
+        vars.insert(format!("n{i}"), name.into());
+        body.push_str(&format!(
+            " c{i}: repository(owner: $o{i}, name: $n{i}) {{ defaultBranchRef {{ name target {{ oid }} }}"
+        ));
+        if let Some(lists) = &t.lists {
+            for (field, var, labels) in [
+                ("dispatch", "d", &lists.dispatch),
+                ("research", "r", &lists.research),
+                ("recover", "t", &lists.recover),
+            ] {
+                params.push(format!("${var}{i}: [String!]"));
+                vars.insert(format!("{var}{i}"), json!(labels));
+                body.push_str(&format!(
+                    " {field}: issues(states: OPEN, labels: ${var}{i}, first: {LIST_FIRST}, \
+                     orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ {ISSUE_FIELDS} }}"
+                ));
+            }
+        }
+        body.push_str(" }");
+    }
+    (
+        format!("query Poll({}) {{{body} }}", params.join(", ")),
+        vars,
+    )
+}
+
+fn parse_issues(v: &Value) -> Vec<PolledIssue> {
+    v["nodes"]
+        .as_array()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|n| {
+                    Some(PolledIssue {
+                        number: n["number"].as_u64()?,
+                        title: n["title"].as_str().unwrap_or_default().to_owned(),
+                        updated_at: n["updatedAt"].as_str().unwrap_or_default().to_owned(),
+                        body: n["body"].as_str().unwrap_or_default().to_owned(),
+                        blocked_by: n["issueDependenciesSummary"]["blockedBy"]
+                            .as_u64()
+                            .unwrap_or(0),
+                        total_blocked_by: n["issueDependenciesSummary"]["totalBlockedBy"]
+                            .as_u64()
+                            .unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The GraphQL errors' types for each top-level alias.
+fn error_types(errors: &Value) -> std::collections::HashMap<String, String> {
+    errors
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let alias = e["path"].as_array()?.first()?.as_str()?.to_owned();
+            let kind = e["type"].as_str().unwrap_or("ERROR").to_owned();
+            Some((alias, kind))
+        })
+        .collect()
+}
+
+/// A null alias: unreachable when GitHub says it cannot find it or may not
+/// show it.
+fn unseen(alias: &str, types: &std::collections::HashMap<String, String>) -> Polled {
+    match types.get(alias).map(String::as_str) {
+        Some("NOT_FOUND" | "FORBIDDEN") => Polled::Unreachable,
+        Some(other) => Polled::Failed(format!("GitHub answered {other}")),
+        None => Polled::Failed("GitHub did not answer for it".into()),
+    }
+}
+
+impl GitHub {
+    /// Sends one GraphQL query; the answer's `data` and `errors`.
+    async fn graphql(
+        &self,
+        token: &Secret,
+        query: String,
+        variables: serde_json::Map<String, Value>,
+    ) -> Result<(Value, Value), QueryError> {
+        let res = self
+            .http
+            .post(format!("{}/graphql", self.api))
+            .bearer_auth(token.expose())
+            .json(&json!({ "query": query, "variables": variables }))
+            .send()
+            .await;
+        let res = match res {
+            Ok(res) => res,
+            Err(e) if e.is_timeout() => {
+                return Err(QueryError::Failed("GitHub did not answer".into()));
+            }
+            Err(_) => return Err(QueryError::Failed("could not reach GitHub".into())),
+        };
+        match res.status() {
+            StatusCode::UNAUTHORIZED => return Err(QueryError::Rejected),
+            s if !s.is_success() => {
+                return Err(QueryError::Failed(format!(
+                    "GitHub answered {}",
+                    s.as_u16()
+                )));
+            }
+            _ => {}
+        }
+        let mut doc: Value = res
+            .json()
+            .await
+            .map_err(|_| QueryError::Failed("GitHub's answer was not JSON".into()))?;
+        let data = doc["data"].take();
+        let errors = doc["errors"].take();
+        if !data.is_object() {
+            let why = errors[0]["message"]
+                .as_str()
+                .map(|m| m.chars().take(200).collect::<String>())
+                .unwrap_or_else(|| "no data".into());
+            return Err(QueryError::Failed(format!("GitHub's answer had {why}")));
+        }
+        Ok((data, errors))
+    }
+
+    /// Polls `targets` (R-POL-1, R-POL-2): one `Poll` query per
+    /// [`POLL_BATCH`] or fewer, one after another. The answer is in the
+    /// same order as `targets`.
+    pub async fn poll(
+        &self,
+        token: &Secret,
+        targets: &[PollTarget],
+    ) -> Result<Vec<Polled>, QueryError> {
+        let mut out = Vec::with_capacity(targets.len());
+        for batch in targets.chunks(POLL_BATCH) {
+            let (query, vars) = poll_query(batch);
+            let (data, errors) = self.graphql(token, query, vars).await?;
+            let types = error_types(&errors);
+            for (i, t) in batch.iter().enumerate() {
+                let alias = format!("c{i}");
+                let repo = &data[&alias];
+                if repo.is_null() {
+                    out.push(unseen(&alias, &types));
+                    continue;
+                }
+                let branch = &repo["defaultBranchRef"];
+                let default_branch =
+                    match (branch["name"].as_str(), branch["target"]["oid"].as_str()) {
+                        (Some(name), Some(oid)) => Some((name.to_owned(), oid.to_owned())),
+                        _ => None,
+                    };
+                let lists = t.lists.is_some();
+                out.push(Polled::Repo(PolledRepo {
+                    default_branch,
+                    dispatch: if lists {
+                        parse_issues(&repo["dispatch"])
+                    } else {
+                        Vec::new()
+                    },
+                    research: if lists {
+                        parse_issues(&repo["research"])
+                    } else {
+                        Vec::new()
+                    },
+                    recover: if lists {
+                        parse_issues(&repo["recover"])
+                    } else {
+                        Vec::new()
+                    },
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves issues' states (body-declared blockers) and native blockers
+    /// (to name them) with aliased `Refs` queries, [`REFS_BATCH`] issues
+    /// per query (R-POL-3).
+    pub async fn resolve(
+        &self,
+        token: &Secret,
+        states: &[IssueRef],
+        blockers: &[IssueRef],
+    ) -> Result<Resolved, QueryError> {
+        let asks: Vec<(bool, &IssueRef)> = states
+            .iter()
+            .map(|r| (true, r))
+            .chain(blockers.iter().map(|r| (false, r)))
+            .collect();
+        let mut out = Resolved::default();
+        for batch in asks.chunks(REFS_BATCH) {
+            let mut params = Vec::new();
+            let mut body = String::new();
+            let mut vars = serde_json::Map::new();
+            let (mut x, mut b) = (0, 0);
+            let mut aliases = Vec::new();
+            for (is_state, (repo, number)) in batch {
+                let (owner, name) = split_repo(repo);
+                let (p, j) = if *is_state {
+                    ("x", &mut x)
+                } else {
+                    ("b", &mut b)
+                };
+                let fields = if *is_state {
+                    "state".to_owned()
+                } else {
+                    format!(
+                        "blockedBy(first: {BLOCKERS_FIRST}) {{ nodes {{ number state repository {{ nameWithOwner }} }} }}"
+                    )
+                };
+                params.push(format!(
+                    "${p}o{j}: String!, ${p}n{j}: String!, ${p}k{j}: Int!"
+                ));
+                vars.insert(format!("{p}o{j}"), owner.into());
+                vars.insert(format!("{p}n{j}"), name.into());
+                vars.insert(format!("{p}k{j}"), (*number).into());
+                body.push_str(&format!(
+                    " {p}{j}: repository(owner: ${p}o{j}, name: ${p}n{j}) {{ issue(number: ${p}k{j}) {{ {fields} }} }}"
+                ));
+                aliases.push((*is_state, format!("{p}{j}")));
+                *j += 1;
+            }
+            let query = format!("query Refs({}) {{{body} }}", params.join(", "));
+            let (data, _) = self.graphql(token, query, vars).await?;
+            for (is_state, alias) in aliases {
+                let issue = &data[&alias]["issue"];
+                if is_state {
+                    out.states
+                        .push(issue["state"].as_str().map(|s| s == "OPEN"));
+                } else {
+                    out.blockers
+                        .push(issue["blockedBy"]["nodes"].as_array().map(|nodes| {
+                            nodes
+                                .iter()
+                                .filter_map(|n| {
+                                    Some(NativeBlocker {
+                                        repo: n["repository"]["nameWithOwner"].as_str()?.to_owned(),
+                                        number: n["number"].as_u64()?,
+                                        open: n["state"].as_str() == Some("OPEN"),
+                                    })
+                                })
+                                .collect()
+                        }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the credential can see each repo (`owner/name`), with
+    /// `Reach` queries of [`POLL_BATCH`] repos each: how an Unreachable
+    /// Consumer clears without being polled.
+    pub async fn reachable(
+        &self,
+        token: &Secret,
+        repos: &[String],
+    ) -> Result<Vec<Option<bool>>, QueryError> {
+        let mut out = Vec::new();
+        for batch in repos.chunks(POLL_BATCH) {
+            let mut params = Vec::new();
+            let mut body = String::new();
+            let mut vars = serde_json::Map::new();
+            for (i, repo) in batch.iter().enumerate() {
+                let (owner, name) = split_repo(repo);
+                params.push(format!("$o{i}: String!, $n{i}: String!"));
+                vars.insert(format!("o{i}"), owner.into());
+                vars.insert(format!("n{i}"), name.into());
+                body.push_str(&format!(
+                    " c{i}: repository(owner: $o{i}, name: $n{i}) {{ id }}"
+                ));
+            }
+            let query = format!("query Reach({}) {{{body} }}", params.join(", "));
+            let (data, errors) = self.graphql(token, query, vars).await?;
+            let types = error_types(&errors);
+            for i in 0..batch.len() {
+                let alias = format!("c{i}");
+                out.push(if !data[&alias].is_null() {
+                    Some(true)
+                } else {
+                    match unseen(&alias, &types) {
+                        Polled::Unreachable => Some(false),
+                        _ => None,
+                    }
+                });
+            }
+        }
+        Ok(out)
     }
 }
 

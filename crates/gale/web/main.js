@@ -4,6 +4,7 @@ import './components/gale-capacity.js';
 import './components/gale-secrets-settings.js';
 import './components/gale-github-settings.js';
 import './components/gale-first-run.js';
+import './components/gale-state-filter.js';
 import './components/gale-issue-list.js';
 import './components/gale-add-consumer.js';
 import './components/gale-consumer-detail.js';
