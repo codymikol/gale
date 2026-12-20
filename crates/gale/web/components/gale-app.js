@@ -8,13 +8,15 @@ import { applyTheme } from '../theme.js';
  */
 class GaleApp extends GaleElement {
   static styles = sheet(`
-    :host { display: block; min-height: 100vh; }
+    :host { display: flex; flex-direction: column; min-height: 100vh; }
     header {
       display: grid; grid-template-columns: auto 1fr auto auto;
       gap: 24px; align-items: center; padding: 18px 40px 16px;
     }
     .wordmark { font: 700 22px/1 var(--display); letter-spacing: -.03em; margin: 0; }
     nav { display: contents; }
+    .body { flex: 1; display: grid; grid-template-columns: 1fr; border-top: 1px solid var(--line); }
+    .body:has(gale-panel:not([hidden])) { grid-template-columns: 1fr minmax(360px, 520px); }
   `);
 
   connectedCallback() {
@@ -37,7 +39,7 @@ class GaleApp extends GaleElement {
         <button type="button" data-go="settings=github">Settings</button>
         <button type="button" class="primary" data-go="add">Add Consumer</button>
       </header>
-      <main></main>`;
+      <div class="body"><main></main><gale-panel hidden></gale-panel></div>`;
     for (const b of this.shadowRoot.querySelectorAll('[data-go]')) {
       b.addEventListener('click', () => { location.hash = b.dataset.go; });
     }
