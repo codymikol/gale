@@ -121,6 +121,36 @@ async fn nothing_in_the_web_app_is_fetched_from_another_origin() {
 }
 
 #[tokio::test]
+async fn settings_routes_to_a_secrets_tab_in_the_panel() {
+    let gale = TestGale::start().await;
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+
+    let main = text(get(&gale, "/main.js").await.2);
+    for c in ["gale-panel", "gale-settings", "gale-secrets-settings"] {
+        assert!(
+            main.contains(&format!("./components/{c}.js")),
+            "main.js lacks {c}"
+        );
+        let (status, _, _) = get(&gale, &format!("/components/{c}.js")).await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+    }
+    let app = text(get(&gale, "/components/gale-app.js").await.2);
+    assert!(app.contains("<gale-panel>"));
+    let settings = text(get(&gale, "/components/gale-settings.js").await.2);
+    assert!(settings.contains("secrets: 'gale-secrets-settings'"));
+    let tab = text(get(&gale, "/components/gale-secrets-settings.js").await.2);
+    for part in [
+        "Save changes",
+        "Test",
+        "Delete",
+        "Add a gale-wide Secret",
+        "type=\"password\"",
+    ] {
+        assert!(tab.contains(part), "the Secrets tab lacks {part}");
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_asset_is_a_404() {
     let gale = TestGale::start().await;
     let (status, _, _) = get(&gale, "/no-such-file.js").await;
