@@ -5,6 +5,7 @@ import './variant-b.js';
 import './variant-c.js';
 import './lists.js';
 import './refined.js';
+import './settings.js';
 
 const VARIANTS = [
   ['A', 'Sidebar + pages', 'va-app'],
@@ -19,6 +20,9 @@ const VARIANTS = [
   ['J', 'H + dark: graphite', 'r-app-j'],
   ['K', 'H + dark: ink', 'r-app-k'],
   ['L', 'H + dark: dim', 'r-app-l'],
+  ['M', 'Settings: one panel, tabbed forms', 's-app-m'],
+  ['N', 'Settings: where they apply, autosave', 's-app-n'],
+  ['O', 'Settings: a ledger of sentences', 's-app-o'],
 ];
 const app = document.getElementById('app');
 

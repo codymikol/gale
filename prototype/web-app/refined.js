@@ -276,7 +276,7 @@ const THEMES = {
   },
 };
 const sheets = {};
-const sheet = (t) => {
+export const sheet = (t) => {
   if (!sheets[t]) {
     const s = new CSSStyleSheet(); s.replaceSync(shared + layout + THEMES[t].css); sheets[t] = s;
   }
@@ -416,7 +416,7 @@ def('r-list', class extends R {
       return `<section class="consumer">
         <div class="ch ${bad ? '' : 'quiet'}">
           <a class="name" data-open="consumer=${c.name}">${c.name}</a>
-          <span class="facts"><span>${c.repo}</span><span class="tnum">${live} of ${c.cap} Runs</span><span>${c.footprint} GiB each</span></span>
+          <span class="facts"><span>${c.repo}</span><span class="tnum">${c.cap === Infinity ? `${live} Runs, no cap` : `${live} of ${c.cap} Runs`}</span><span>${c.footprint} GiB each</span></span>
           <span class="spacer"></span>
           ${conds.length ? `<span class="cond">${condSentence(c)[0]}</span>` : ''}
           ${c.paused || c.unhealthy ? `<button data-act="resume" data-consumer="${c.name}">Resume</button>` : `<button data-act="pause" data-consumer="${c.name}">Pause</button>`}
