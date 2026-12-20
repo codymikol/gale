@@ -25,6 +25,48 @@ async fn add(gale: &TestGale, repo: &str) {
     assert_eq!(res.status(), StatusCode::ACCEPTED);
 }
 
+#[tokio::test]
+async fn a_dispatch_issue_off_the_consumers_issue_route_is_not_in_its_queue() {
+    let gale = TestGale::start().await;
+    let mut doc: Value = serde_json::from_str(
+        &support::nix::Spindrift::default().run_input.unwrap(),
+    )
+    .unwrap();
+    doc["settings"]["ISSUE_ROUTE"] = "label=team-b".into();
+    let spindrift = support::nix::Spindrift {
+        run_input: Some(doc.to_string()),
+        ..support::nix::Spindrift::default()
+    };
+    gale.forge.spindrift_repo("acme/api", &spindrift);
+    gale.github.repo("acme/api");
+    let res = gale
+        .send_authed(request_json(
+            "POST",
+            "/api/consumers",
+            json!({ "repo": "acme/api" }),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let c = prepared(&gale, "api").await;
+    assert_eq!(c["prepared"]["labels"]["route"], json!(["team-b"]));
+    gale.github.issue(
+        "acme/api",
+        FakeIssue::new(1, "On route").label(DISPATCH).label("team-b"),
+    );
+    gale.github
+        .issue("acme/api", FakeIssue::new(2, "Off route").label(DISPATCH));
+    gale.github.issue(
+        "acme/api",
+        FakeIssue::new(3, "Research ignores the route").label("agent-research"),
+    );
+
+    poll(&gale).await;
+
+    // spindrift dispatches an off-route issue under `--yes`, so gale must
+    // never pick it.
+    assert_eq!(numbers(&queue(&gale, "api").await), vec![1, 3]);
+}
+
 /// The dispatch label the fake Consumer flake configures (`LABEL`), read by
 /// Prepare: gale never assumes `ready-for-agent` (R-CON-8).
 const DISPATCH: &str = "agent-ready";

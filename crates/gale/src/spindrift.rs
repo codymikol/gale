@@ -264,6 +264,95 @@ pub struct Labels {
     /// floor.
     #[serde(default = "recover_trigger_label")]
     pub recover_trigger: String,
+    /// The route labels (`ISSUE_ROUTE`'s `label=` selectors): a dispatch
+    /// issue is on this Consumer's route only when it carries every one,
+    /// besides [`Labels::dispatch`]. gale must keep off-route issues out of
+    /// its picks: it launches with `--yes`, which would dispatch them anyway.
+    #[serde(default)]
+    pub route: Vec<String>,
+}
+
+impl Labels {
+    /// Whether an issue carrying `labels` is on the route.
+    pub fn on_route<S: AsRef<str>>(&self, labels: &[S]) -> bool {
+        self.route
+            .iter()
+            .all(|r| labels.iter().any(|l| l.as_ref() == r))
+    }
+}
+
+/// `ISSUE_ROUTE`'s label selectors (ADR 0075 in spindrift, `lib/issue-route.nix`
+/// and `tracker.RouteLabels`): comma-joined `kind=value` pairs. On GitHub
+/// only `label` is a kind, and spindrift itself refuses any other, so gale
+/// refuses it too. The error is a sentence.
+pub fn route_labels(route: &str) -> Result<Vec<String>, String> {
+    if route.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    route
+        .split(',')
+        .map(|pair| {
+            let (kind, value) = pair
+                .split_once('=')
+                .map(|(k, v)| (k.trim(), v.trim()))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .ok_or_else(|| {
+                    format!("Its issue route {route:?} has {:?}, which is not kind=value.", pair.trim())
+                })?;
+            if kind != "label" {
+                return Err(format!(
+                    "Its issue route selects by {kind:?}; on GitHub a route can only select by label."
+                ));
+            }
+            Ok(value.to_owned())
+        })
+        .collect()
+}
+
+/// The arguments after `nix run <flakeref># --` that launch one Run
+/// (R-SUP-1): one Box, no image build (Prepare built it), `--yes` since no
+/// terminal confirms, and the memory limit per R-ADM-1 (5g when the flake
+/// leaves it unset, G-1).
+pub fn launch_args(kind: &str, issue: u64, memory_limit: Option<u64>) -> Vec<String> {
+    let limit = memory_limit.map_or_else(|| "5g".to_owned(), size_flag);
+    [
+        kind,
+        &issue.to_string(),
+        "--max-jobs",
+        "1",
+        "--max-parallel",
+        "1",
+        "--no-build",
+        "--yes",
+        "--memory-limit",
+        &limit,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// A byte count as a docker-style size: `6g`, `1536m`, or plain bytes.
+fn size_flag(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes.is_multiple_of(GIB) {
+        format!("{}g", bytes / GIB)
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{}m", bytes / MIB)
+    } else {
+        bytes.to_string()
+    }
+}
+
+/// The Secrets a Driver's credential may be in, any of which the Run gets
+/// (R-SEC-2). Unknown Drivers get none from gale.
+pub fn driver_credentials(driver: &str) -> &'static [&'static str] {
+    match driver {
+        // `CLAUDE_CODE_OAUTH_TOKEN`: "set this or ANTHROPIC_API_KEY"
+        // (`lib/env-schema.nix`).
+        "claude" => &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+        _ => &[],
+    }
 }
 
 /// spindrift's research label (`forge/verdict.go`, `Dispatchable`).
@@ -370,6 +459,7 @@ impl RunInput {
                 verdicts,
                 research: research_label(),
                 recover_trigger: recover_trigger_label(),
+                route: route_labels(setting("ISSUE_ROUTE").unwrap_or_default())?,
             },
             image_tag: artifact("IMAGE_TAG").map(str::to_owned),
             closure_paths,

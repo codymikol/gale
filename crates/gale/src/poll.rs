@@ -42,6 +42,7 @@ use crate::github::{
     QueryError, Resolved,
 };
 use crate::secrets::Secret;
+use crate::spindrift::Labels;
 
 /// How often gale polls (R-POL-1).
 pub const EVERY: Duration = Duration::from_secs(60);
@@ -456,7 +457,10 @@ impl Poller {
         }
 
         // What blockers need resolving (R-POL-3).
-        let plans: Vec<Vec<Planned>> = seen.iter().map(|(c, repo)| plan(&c.repo, repo)).collect();
+        let plans: Vec<Vec<Planned>> = seen
+            .iter()
+            .map(|(c, repo)| plan(&c.repo, repo, c.prepared.as_ref().map(|p| &p.labels)))
+            .collect();
         let (states, natives) = {
             let m = self.inner.memory.lock().unwrap();
             let mut states: Vec<IssueRef> = Vec::new();
@@ -588,8 +592,9 @@ struct Planned {
 }
 
 /// One item per open issue, in the first list it is in: recover, then
-/// research, then dispatch.
-fn plan(repo: &str, polled: &PolledRepo) -> Vec<Planned> {
+/// research, then dispatch. A dispatch issue off the Consumer's issue route
+/// is left out: launched with `--yes`, spindrift would dispatch it anyway.
+fn plan(repo: &str, polled: &PolledRepo, labels: Option<&Labels>) -> Vec<Planned> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (kind, issues) in [
@@ -598,6 +603,9 @@ fn plan(repo: &str, polled: &PolledRepo) -> Vec<Planned> {
         (QueueKind::Dispatch, &polled.dispatch),
     ] {
         for issue in issues {
+            if kind == QueueKind::Dispatch && labels.is_some_and(|l| !l.on_route(&issue.labels)) {
+                continue;
+            }
             if !seen.insert(issue.number) {
                 continue;
             }

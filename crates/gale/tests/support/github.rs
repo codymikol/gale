@@ -304,6 +304,8 @@ async fn graphql(
                                 "title": is.title,
                                 "updatedAt": is.updated_at,
                                 "body": is.body,
+                                "labels": {"nodes": is.labels.iter()
+                                    .map(|l| json!({"name": l})).collect::<Vec<_>>()},
                                 "issueDependenciesSummary": {
                                     "blockedBy": open,
                                     "totalBlockedBy": is.blocked_by.len(),
