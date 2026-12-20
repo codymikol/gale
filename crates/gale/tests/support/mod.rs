@@ -13,16 +13,21 @@ use tower::ServiceExt;
 use gale::app::App;
 use gale::config::Config;
 
+pub mod leaks;
+
 pub const PORT: u16 = 7314;
 pub const HOST: &str = "127.0.0.1:7314";
 
 pub struct TestGale {
     pub app: App,
     pub data_dir: tempfile::TempDir,
+    /// Every non-streaming response body sent so far, for the NF-4 check.
+    pub responses: leaks::Responses,
 }
 
 impl TestGale {
     pub async fn start() -> TestGale {
+        leaks::capture_logs();
         let data_dir = tempfile::tempdir().unwrap();
         let config = Config {
             data_dir: Some(data_dir.path().join(".gale")),
@@ -30,7 +35,11 @@ impl TestGale {
             log_level: "info".into(),
         };
         let app = App::boot(&config).await.unwrap();
-        TestGale { app, data_dir }
+        TestGale {
+            app,
+            data_dir,
+            responses: leaks::Responses::default(),
+        }
     }
 
     pub fn router(&self) -> Router {
@@ -52,7 +61,8 @@ impl TestGale {
     }
 
     pub async fn send(&self, req: Request<Body>) -> Response<Body> {
-        self.router().oneshot(req).await.unwrap()
+        let res = self.router().oneshot(req).await.unwrap();
+        self.responses.record(res).await
     }
 
     /// Sends a logged-in request.
@@ -74,6 +84,15 @@ pub fn request(method: &str, uri: &str) -> Request<Body> {
         b = b.header(header::ORIGIN, format!("http://{HOST}"));
     }
     b.body(Body::empty()).unwrap()
+}
+
+/// Like [`request`], with a JSON body.
+pub fn request_json(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
+    let (mut parts, _) = request(method, uri).into_parts();
+    parts
+        .headers
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    Request::from_parts(parts, Body::from(body.to_string()))
 }
 
 pub async fn body_bytes(res: Response<Body>) -> Vec<u8> {

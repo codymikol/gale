@@ -34,6 +34,12 @@ impl DataDir {
         self.root.join("gale.db")
     }
 
+    /// `<data-dir>/secrets/`, where Value Secrets live in `0600` files
+    /// (R-SEC-1). Created on demand by [`crate::secrets`].
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
     /// `<data-dir>/token` (R-AUTH-2).
     pub fn token_path(&self) -> PathBuf {
         self.root.join("token")

@@ -10,6 +10,7 @@ pub mod config;
 pub mod data_dir;
 pub mod error;
 pub mod events;
+pub mod secrets;
 pub mod server;
 pub mod status;
 pub mod store;
