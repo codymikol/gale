@@ -30,6 +30,7 @@ pub const SWEEP: &[&str] = &[
     "/api/secrets",
     "/api/credential",
     "/api/settings",
+    "/api/consumers",
     "/api/activity?consumer=",
 ];
 

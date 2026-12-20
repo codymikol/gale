@@ -13,6 +13,12 @@ export const PANELS = {
     el.setAttribute('tab', route.tab);
     return el;
   },
+  add: () => document.createElement('gale-add-consumer'),
+  consumer: (route) => {
+    const el = document.createElement('gale-consumer-detail');
+    el.setAttribute('name', route.consumer);
+    return el;
+  },
 };
 
 class GalePanel extends GaleElement {

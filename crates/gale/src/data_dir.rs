@@ -40,6 +40,18 @@ impl DataDir {
         self.root.join("secrets")
     }
 
+    /// `<data-dir>/repos/`, which holds the `local` Host's Clones, one per
+    /// Consumer at `repos/<name>` (R-CON-1).
+    pub fn repos_dir(&self) -> PathBuf {
+        self.root.join("repos")
+    }
+
+    /// `<data-dir>/git-askpass`, the `GIT_ASKPASS` helper that hands git the
+    /// Forge credential from its environment (R-CON-5). It holds no secret.
+    pub fn askpass_path(&self) -> PathBuf {
+        self.root.join("git-askpass")
+    }
+
     /// `<data-dir>/token` (R-AUTH-2).
     pub fn token_path(&self) -> PathBuf {
         self.root.join("token")
