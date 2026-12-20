@@ -16,35 +16,50 @@ use gale::app::App;
 use gale::capacity::{FixedProbe, GIB, Measurement, MemoryProbe, Runtime};
 use gale::config::Config;
 
+pub mod leaks;
+
 pub const PORT: u16 = 7314;
 pub const HOST: &str = "127.0.0.1:7314";
 
 pub struct TestGale {
     pub app: App,
     pub data_dir: tempfile::TempDir,
+    /// Every non-streaming response body sent so far, for the NF-4 check.
+    pub responses: leaks::Responses,
 }
 
 impl TestGale {
     /// Boots on a fresh data dir, on a Host whose podman has 32 GiB.
     pub async fn start() -> TestGale {
-        TestGale::start_on(tempfile::tempdir().unwrap()).await
+        TestGale::start_on(tempfile::tempdir().unwrap(), leaks::Responses::default()).await
     }
 
     /// Boots on a fresh data dir, measuring Capacity with `probe`.
     pub async fn start_with_probe(probe: Arc<dyn MemoryProbe>) -> TestGale {
+        leaks::capture_logs();
         let data_dir = tempfile::tempdir().unwrap();
         let app = App::boot_with(&config(&data_dir), probe).await.unwrap();
-        TestGale { app, data_dir }
+        TestGale {
+            app,
+            data_dir,
+            responses: leaks::Responses::default(),
+        }
     }
 
-    /// Stops this gale and boots another on the same data dir.
+    /// Stops this gale and boots another on the same data dir. Responses
+    /// recorded so far are kept for the NF-4 check.
     pub async fn restart(self) -> TestGale {
-        let TestGale { app, data_dir } = self;
+        let TestGale {
+            app,
+            data_dir,
+            responses,
+        } = self;
         drop(app);
-        TestGale::start_on(data_dir).await
+        TestGale::start_on(data_dir, responses).await
     }
 
-    async fn start_on(data_dir: tempfile::TempDir) -> TestGale {
+    async fn start_on(data_dir: tempfile::TempDir, responses: leaks::Responses) -> TestGale {
+        leaks::capture_logs();
         let podman_32_gib = Arc::new(FixedProbe(Measurement::Runtime {
             runtime: Runtime::Podman,
             total_bytes: 32 * GIB,
@@ -52,7 +67,11 @@ impl TestGale {
         let app = App::boot_with(&config(&data_dir), podman_32_gib)
             .await
             .unwrap();
-        TestGale { app, data_dir }
+        TestGale {
+            app,
+            data_dir,
+            responses,
+        }
     }
 
     pub fn router(&self) -> Router {
@@ -74,7 +93,8 @@ impl TestGale {
     }
 
     pub async fn send(&self, req: Request<Body>) -> Response<Body> {
-        self.router().oneshot(req).await.unwrap()
+        let res = self.router().oneshot(req).await.unwrap();
+        self.responses.record(res).await
     }
 
     /// Sends a logged-in request.
@@ -104,6 +124,15 @@ pub fn request(method: &str, uri: &str) -> Request<Body> {
         b = b.header(header::ORIGIN, format!("http://{HOST}"));
     }
     b.body(Body::empty()).unwrap()
+}
+
+/// Like [`request`], with a JSON body.
+pub fn request_json(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
+    let (mut parts, _) = request(method, uri).into_parts();
+    parts
+        .headers
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    Request::from_parts(parts, Body::from(body.to_string()))
 }
 
 pub async fn body_bytes(res: Response<Body>) -> Vec<u8> {

@@ -11,6 +11,7 @@ pub mod config;
 pub mod data_dir;
 pub mod error;
 pub mod events;
+pub mod secrets;
 pub mod server;
 pub mod settings;
 pub mod status;

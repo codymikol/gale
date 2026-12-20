@@ -9,6 +9,7 @@ use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
+use crate::secrets::Secrets;
 use crate::status::Status;
 use crate::store::Store;
 use crate::{api, web};
@@ -21,6 +22,8 @@ pub struct AppState {
     pub events: Events,
     /// The `local` Host's measured memory (R-ADM-2).
     pub meter: Meter,
+    /// Gale-wide and per-Consumer Secrets (R-SEC-1).
+    pub secrets: Secrets,
 }
 
 impl AppState {
@@ -53,12 +56,16 @@ impl App {
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
         let store = Store::open(&data_dir.db_path()).await?;
+        let events = Events::new();
+        let secrets = Secrets::new(store.clone(), events.clone(), data_dir.secrets_dir());
         let state = AppState {
             store,
-            events: Events::new(),
+            events,
+            secrets,
             meter: Meter::start(probe).await,
         };
         state.refresh_status().await?;
+        state.secrets.publish_all().await?;
         tokio::spawn(remeasure(state.clone()));
         Ok(App {
             guard: Guard::for_loopback(token, config.port),

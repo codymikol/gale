@@ -1,6 +1,7 @@
 // Entry point: defines every gale element. Children before the app so the
 // app's first render upgrades them immediately.
 import './components/gale-capacity.js';
+import './components/gale-secrets-settings.js';
 import './components/gale-settings.js';
 import './components/gale-panel.js';
 import './components/gale-app.js';

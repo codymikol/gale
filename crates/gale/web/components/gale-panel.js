@@ -1,13 +1,19 @@
 import { GaleElement, sheet } from './base.js';
+import { parseRoute } from '../routes.js';
 
 /**
- * The right-hand panel (R-WEB-1, R-WEB-4), addressed by the URL hash. Each
- * route maps a hash prefix to the element it shows, given the rest of the
- * hash as its attribute; tickets add theirs here. No match, no panel.
+ * The right-hand panel (R-WEB-1, R-WEB-4). It follows the URL hash, parsed
+ * by `parseRoute` in routes.js, and shows the element `PANELS` gives for the
+ * route's name; tickets add theirs there. No route, or a route with no
+ * element yet (such as `#capacity` today), and the panel is hidden.
  */
-export const ROUTES = [
-  ['settings=', (rest) => `<gale-settings tab="${encodeURIComponent(rest)}"></gale-settings>`],
-];
+export const PANELS = {
+  settings: (route) => {
+    const el = document.createElement('gale-settings');
+    el.setAttribute('tab', route.tab);
+    return el;
+  },
+};
 
 class GalePanel extends GaleElement {
   static styles = sheet(`
@@ -15,7 +21,7 @@ class GalePanel extends GaleElement {
     :host([hidden]) { display: none; }
     .bar { display: flex; justify-content: flex-end; padding: 12px 16px 0; }
     .body { padding: 4px 28px 28px; }
-    button { border: none; background: none; color: var(--muted); }
+    .close { border: none; background: none; color: var(--muted); }
   `);
 
   connectedCallback() {
@@ -30,20 +36,29 @@ class GalePanel extends GaleElement {
   }
 
   render() {
-    const hash = decodeURIComponent(location.hash.replace(/^#/, ''));
-    const match = ROUTES.find(([prefix]) => hash.startsWith(prefix));
-    this.hidden = !match;
-    if (!match) {
+    const route = parseRoute(location.hash);
+    const make = route && PANELS[route.name];
+    this.hidden = !make;
+    if (!make) {
       this.shadowRoot.innerHTML = '';
       return;
     }
-    const [prefix, make] = match;
-    this.shadowRoot.innerHTML = `<div class="bar"><button type="button" aria-label="Close">Close</button></div>
-      <div class="body">${make(hash.slice(prefix.length))}</div>`;
-    this.shadowRoot.querySelector('button').addEventListener('click', () => {
+    // Moving between Settings tabs keeps the element and switches its tab.
+    const current = this.shadowRoot.querySelector('gale-settings');
+    if (route.name === 'settings' && current) {
+      current.setAttribute('tab', route.tab);
+      return;
+    }
+    this.shadowRoot.innerHTML = `
+      <aside aria-label="Panel">
+        <div class="bar"><button type="button" class="close" aria-label="Close">Close</button></div>
+        <div class="body"></div>
+      </aside>`;
+    this.shadowRoot.querySelector('.close').addEventListener('click', () => {
       history.pushState(null, '', location.pathname + location.search);
       this.render();
     });
+    this.shadowRoot.querySelector('.body').append(make(route));
   }
 }
 

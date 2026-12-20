@@ -1,18 +1,21 @@
 import { GaleElement, sheet } from './base.js';
 import { FIELDS, toInputs, fromInputs, isChanged } from '../settings-form.js';
 import { gib } from '../capacity.js';
+import { SETTINGS_TABS } from '../routes.js';
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /**
- * The Settings panel (R-WEB-5): tabbed forms, addressed as
- * `#settings=<tab>`. Each tab is its own element; tickets add theirs here.
- * An unknown tab shows the first.
+ * Settings (R-WEB-5): one panel of tabbed forms, at `#settings=<tab>`. The
+ * tabs, their order and labels are `SETTINGS_TABS` in routes.js (which also
+ * maps an unknown tab to the first); each tab is its own element, named
+ * here. Tickets add theirs to `TAB_ELEMENTS`; tabs not built yet say so.
  */
-export const TABS = [
-  ['capacity', 'Capacity', 'gale-settings-capacity'],
-  ['history', 'History', 'gale-settings-history'],
-];
+export const TAB_ELEMENTS = {
+  secrets: 'gale-secrets-settings',
+  capacity: 'gale-settings-capacity',
+  history: 'gale-settings-history',
+};
 
 const formStyles = sheet(`
   :host { display: block; }
@@ -168,7 +171,7 @@ class GaleSettingsHistory extends SettingsForm {
 customElements.define('gale-settings-capacity', GaleSettingsCapacity);
 customElements.define('gale-settings-history', GaleSettingsHistory);
 
-/** `<gale-settings tab="capacity">`: the tab strip and the chosen tab. */
+/** `<gale-settings tab="secrets">`: the tab strip and the chosen tab. */
 class GaleSettings extends GaleElement {
   static styles = sheet(`
     :host { display: block; }
@@ -179,6 +182,8 @@ class GaleSettings extends GaleElement {
       border-bottom: 2px solid transparent; margin-bottom: -1px;
     }
     nav a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--ink); }
+    nav a:focus-visible { outline: 2px solid var(--live); outline-offset: 2px; }
+    .muted { color: var(--muted); }
   `);
 
   static observedAttributes = ['tab'];
@@ -189,10 +194,12 @@ class GaleSettings extends GaleElement {
 
   render() {
     const want = this.getAttribute('tab');
-    const [tab, , element] = TABS.find(([k]) => k === want) ?? TABS[0];
+    const [tab] = SETTINGS_TABS.find(([id]) => id === want) ?? SETTINGS_TABS[0];
+    const element = TAB_ELEMENTS[tab];
     this.shadowRoot.innerHTML = `<h2>Settings</h2>
-      <nav>${TABS.map(([k, label]) => `<a href="#settings=${k}"${k === tab ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav>
-      <${element}></${element}>`;
+      <nav aria-label="Settings tabs">${SETTINGS_TABS.map(([id, label]) =>
+        `<a href="#settings=${id}"${id === tab ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav>
+      <section>${element ? `<${element}></${element}>` : '<p class="muted">Not available yet.</p>'}</section>`;
   }
 }
 

@@ -65,6 +65,16 @@ impl Stream {
         }
     }
 
+    /// Reads every event already waiting (a fresh connect's snapshots of
+    /// everything) and returns the last, which has the highest id.
+    async fn drain(&mut self) -> Frame {
+        let mut last = self.next_event().await;
+        while let Some(f) = self.try_next_event().await {
+            last = f;
+        }
+        last
+    }
+
     /// The next event, or `None` if none arrives within a short while.
     async fn try_next_event(&mut self) -> Option<Frame> {
         tokio::time::timeout(std::time::Duration::from_millis(200), self.next_event())
@@ -143,7 +153,7 @@ fn publish_status(gale: &TestGale, status: serde_json::Value) -> u64 {
 async fn a_change_to_status_pushes_a_new_snapshot() {
     let gale = TestGale::start().await;
     let mut stream = connect(&gale, None).await;
-    let first = stream.next_event().await;
+    let first = stream.drain().await;
 
     publish_status(&gale, json!({"version": "x", "schema": 99}));
 
@@ -157,7 +167,7 @@ async fn a_change_to_status_pushes_a_new_snapshot() {
 async fn an_unchanged_snapshot_is_not_sent_again() {
     let gale = TestGale::start().await;
     let mut stream = connect(&gale, None).await;
-    stream.next_event().await;
+    stream.drain().await;
 
     gale.app.state().refresh_status().await.unwrap();
 
@@ -168,7 +178,7 @@ async fn an_unchanged_snapshot_is_not_sent_again() {
 async fn resuming_with_last_event_id_replays_what_was_missed() {
     let gale = TestGale::start().await;
     let mut stream = connect(&gale, None).await;
-    let seen = stream.next_event().await.id.unwrap();
+    let seen = stream.drain().await.id.unwrap();
     drop(stream);
     let a = publish_status(&gale, json!({"n": 1}));
     let b = publish_status(&gale, json!({"n": 2}));
@@ -186,7 +196,7 @@ async fn resuming_with_last_event_id_replays_what_was_missed() {
 async fn a_client_too_far_behind_gets_reset_then_everything() {
     let gale = TestGale::start().await;
     let mut stream = connect(&gale, None).await;
-    let seen = stream.next_event().await.id.unwrap();
+    let seen = stream.drain().await.id.unwrap();
     drop(stream);
     let mut last = 0;
     for n in 0..=gale::events::RING {
@@ -196,7 +206,7 @@ async fn a_client_too_far_behind_gets_reset_then_everything() {
     let mut stream = connect(&gale, Some(seen)).await;
 
     assert_eq!(stream.next_event().await.event.as_deref(), Some("reset"));
-    let snapshot = stream.next_event().await;
+    let snapshot = stream.drain().await;
     assert_eq!(snapshot.event.as_deref(), Some("status"));
     assert_eq!(snapshot.id, Some(last));
     assert!(stream.try_next_event().await.is_none());
@@ -206,8 +216,11 @@ async fn a_client_too_far_behind_gets_reset_then_everything() {
 async fn a_keepalive_arrives_every_15_seconds() {
     let gale = TestGale::start().await;
     let mut stream = connect(&gale, None).await;
-    stream.next_event().await;
+    stream.drain().await;
     tokio::time::pause();
+    // Draining took a moment of real time, so time from the first keepalive.
+    let frame = stream.next().await;
+    assert_eq!(frame.comment.as_deref(), Some("keepalive"));
 
     for _ in 0..2 {
         let start = tokio::time::Instant::now();

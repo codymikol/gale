@@ -19,12 +19,15 @@ use crate::error::ApiError;
 use crate::settings::{self, Settings};
 use crate::status::Status;
 
+mod secrets;
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/status", get(status))
         .route("/events", get(events))
         .route("/activity", get(activity))
         .route("/settings", get(get_settings).put(put_settings))
+        .merge(secrets::router())
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
 }
