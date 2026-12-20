@@ -16,6 +16,7 @@ use crate::actions::{self, Action, Scope};
 use crate::actor::Actor;
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::events::Kind;
 use crate::settings::{self, Settings};
 use crate::status::Status;
 
@@ -68,6 +69,12 @@ async fn put_settings(
         .map_err(ApiError::internal)?;
     if changed {
         state.refresh_status().await.map_err(ApiError::internal)?;
+        // A Consumer's Footprint includes the per-Run overhead.
+        for consumer in state.consumers.list().await? {
+            state
+                .events
+                .publish(Kind::Consumer, &consumer.name, &consumer);
+        }
     }
     Ok(Json(saved))
 }

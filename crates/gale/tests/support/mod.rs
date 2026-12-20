@@ -20,6 +20,7 @@ use gale::config::Config;
 pub mod forge;
 pub mod github;
 pub mod leaks;
+pub mod nix;
 
 use forge::FakeForge;
 use github::FakeGitHub;
@@ -37,7 +38,8 @@ pub struct TestGale {
     /// The git forge Clones come from, in place of `https://github.com`.
     pub forge: FakeForge,
     /// Searched first for Commands; holds a fake `gh` (see
-    /// [`github::fake_gh`]) whose `gh auth token` prints [`github::TOKEN`].
+    /// [`github::fake_gh`]) whose `gh auth token` prints [`github::TOKEN`],
+    /// and a fake `nix` (see [`nix`]).
     pub bin: PathBuf,
 }
 
@@ -103,11 +105,13 @@ impl TestGale {
     ) -> TestGale {
         leaks::capture_logs();
         let bin = data_dir.path().join("bin");
+        nix::fake_nix(&bin);
         let options = Options {
             probe,
             github_api: github.url.clone(),
             command_path_prefix: Some(bin.clone()),
             git_url: forge.url.clone(),
+            prepare_backoff: std::time::Duration::from_millis(20),
         };
         let mut app = App::boot_with_options(&config(&data_dir), options)
             .await

@@ -22,7 +22,52 @@ export function parseRepo(text) {
 }
 
 /** Conditions that need the Operator, shown in the attention colour. */
-const ATTENTION = new Set(['add_failed']);
+const ATTENTION = new Set(['add_failed', 'tip_failed']);
+
+const GIB = 1024 ** 3;
+const gib = (bytes) => String(Math.round((bytes / GIB) * 10) / 10);
+const short = (sha) => String(sha ?? '').slice(0, 12);
+
+/** Words for a Prepare's state. */
+const PREPARE_STATE = {
+  queued: 'queued for Prepare',
+  evaluating: 'evaluating',
+  building: 'building',
+  retrying: 'waiting to retry Prepare',
+  failed: 'failed Prepare',
+};
+
+/**
+ * The Consumer panel's facts (R-WEB-4): the Prepared revision, the tip,
+ * the spindrift release (with an untested warning) and the Footprint, as
+ * `{label, value, warning?}`.
+ */
+export function prepareFacts(consumer) {
+  const prepared = consumer?.prepared;
+  const tip = consumer?.clone?.tip;
+  const facts = [{ label: 'Prepared revision', value: prepared ? short(prepared.sha) : 'none yet' }];
+  if (tip) {
+    const p = consumer.prepare;
+    const state = p ? PREPARE_STATE[p.state] ?? p.state : prepared?.sha === tip ? 'Prepared' : null;
+    facts.push({ label: 'Tip', value: state ? `${short(tip)}, ${state}` : short(tip) });
+  }
+  if (prepared) {
+    const release = { label: 'spindrift', value: prepared.release };
+    if (prepared.untested) release.warning = 'untested spindrift';
+    facts.push(release);
+    const limit = `${gib(prepared.memory_limit_bytes)} GiB ${prepared.memory_limit_assumed ? 'assumed ' : ''}memory limit`;
+    facts.push({
+      label: 'Footprint',
+      value: `${gib(prepared.footprint_bytes)} GiB: ${limit} plus the per-Run overhead`,
+    });
+  }
+  return facts;
+}
+
+/** Retry prepare is offered only when the tip has failed Prepare (G-4). */
+export function canRetryPrepare(consumer) {
+  return consumer?.prepare?.state === 'failed';
+}
 
 /** The condition a Consumer header shows: its first, or `null`. */
 export function firstCondition(consumer) {
@@ -66,6 +111,8 @@ const at = (name) => `/api/consumers/${encodeURIComponent(name)}`;
 /** Adds `repo` (`owner/name`). Resolves to the new Consumer's snapshot. */
 export const add = (repo) => call('POST', '/api/consumers', { repo });
 export const remove = (name) => call('DELETE', at(name));
+/** Starts the failed tip's Prepare again. Resolves to the snapshot. */
+export const retryPrepare = (name) => call('POST', `${at(name)}/retry-prepare`);
 /** The Consumer's Actions, newest first. */
 export const activity = async (name) =>
   (await call('GET', `/api/activity?consumer=${encodeURIComponent(name)}`)).actions;

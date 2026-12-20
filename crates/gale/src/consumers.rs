@@ -3,10 +3,12 @@
 //! The Operator adds a Consumer by its GitHub repo, `owner/name`. gale
 //! records it at once, then clones it in the background on the Host (the
 //! [`Host`] seam) with the Consumer's Forge credential, and checks the
-//! default branch tip for a root Consumer flake. Until the Prepare ticket
-//! lands, a cloned Consumer is "not prepared".
+//! default branch tip for a root Consumer flake. Then it Prepares the tip
+//! ([`crate::prepare`]); the Consumer is ready once it has a Prepared
+//! revision (R-CON-3), and adding it fails if that first Prepare fails.
 //!
-//! Removing a Consumer deletes its Clone, its row and its Secrets. Its
+//! Removing a Consumer deletes its Clone, its row, its revisions and its
+//! Secrets. Its
 //! Actions stay, attributed to its name, and re-adding the same repo makes a
 //! new Consumer. On the state stream a removed Consumer is a tombstone,
 //! `{"name": …, "removed": true}`.
@@ -19,11 +21,18 @@ use serde::Serialize;
 
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
+use crate::capacity::GIB;
 use crate::events::{Events, Kind};
 use crate::host::{CloneSpec, Host, HostFailure};
+use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
 use crate::secrets::{Name, Scope, Secret, Secrets, SecretsError};
+use crate::settings;
+use crate::spindrift::{Labels, TESTED};
 use crate::status::Condition;
 use crate::store::{Store, StoreError};
+
+/// The Box memory limit gale assumes when a flake leaves it unset (G-1).
+pub const ASSUMED_MEMORY_LIMIT: u64 = 5 * GIB;
 
 /// Where Consumers' repos live, unless gale is told otherwise.
 pub const GITHUB: &str = "https://github.com";
@@ -115,9 +124,51 @@ pub struct Snapshot {
     /// The most Runs at once; `None` for no limit (R-CON-6).
     pub cap: Option<u32>,
     pub clone: CloneView,
+    /// The newest Prepared revision, which Runs use (R-WEB-4's facts).
+    pub prepared: Option<PreparedView>,
+    /// The tip's Prepare, while the tip is not Prepared.
+    pub prepare: Option<PrepareView>,
     /// What stops or explains the Consumer's work, most important first,
     /// each with a sentence for the app.
     pub conditions: Vec<Condition>,
+}
+
+/// A Prepared revision's facts, as the Consumer panel shows them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PreparedView {
+    pub sha: String,
+    /// The locked spindrift's release, `v0.39.1`.
+    pub release: String,
+    /// The release is newer than gale was tested with.
+    pub untested: bool,
+    pub spindrift_rev: String,
+    /// The Box memory limit: the flake's, or the assumed 5g.
+    pub memory_limit_bytes: u64,
+    /// The flake leaves the limit unset, so gale assumes 5g (G-1).
+    pub memory_limit_assumed: bool,
+    /// Every Run's Footprint: the memory limit plus the per-Run overhead.
+    pub footprint_bytes: u64,
+    pub driver: String,
+    pub runtime: String,
+    pub nix_in_box: bool,
+    pub labels: Labels,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    pub prepared_at: String,
+}
+
+/// The tip's Prepare.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PrepareView {
+    pub sha: String,
+    pub state: Phase,
+    /// Failed attempts so far.
+    pub attempts: u32,
+    /// The last failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// What the state stream carries for a removed Consumer.
@@ -133,6 +184,8 @@ pub enum ConsumersError {
     NotFound,
     #[error("{0} is already a Consumer")]
     Exists(String),
+    #[error("the tip has not failed Prepare")]
+    NotFailed,
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -148,6 +201,7 @@ pub struct Consumers {
     events: Events,
     secrets: Secrets,
     host: Arc<dyn Host>,
+    prepares: Prepares,
     /// The forge repos are cloned from: `https://github.com`.
     git_url: String,
     /// Each Consumer's clone in progress.
@@ -162,6 +216,7 @@ impl Consumers {
         events: Events,
         secrets: Secrets,
         host: Arc<dyn Host>,
+        prepares: Prepares,
         git_url: String,
     ) -> Consumers {
         Consumers {
@@ -169,13 +224,15 @@ impl Consumers {
             events,
             secrets,
             host,
+            prepares,
             git_url: git_url.trim_end_matches('/').to_owned(),
             cloning: Arc::default(),
             writing: Arc::default(),
         }
     }
 
-    /// Publishes every Consumer and restarts any clone a restart cut short.
+    /// Publishes every Consumer, restarts any clone a restart cut short and
+    /// queues a Prepare for every tip that is neither Prepared nor failed.
     pub async fn start(&self) -> Result<(), ConsumersError> {
         for snapshot in self.list().await? {
             self.events
@@ -184,6 +241,14 @@ impl Consumers {
                 && let Some(repo) = Repo::parse(&snapshot.repo)
             {
                 self.spawn_clone(snapshot.name, repo);
+            } else if snapshot.clone.state == CloneState::Cloned
+                && let Some(tip) = &snapshot.clone.tip
+                && snapshot
+                    .prepare
+                    .as_ref()
+                    .is_some_and(|p| p.state != Phase::Failed)
+            {
+                self.prepares.request(&snapshot.name, tip);
             }
         }
         Ok(())
@@ -191,29 +256,79 @@ impl Consumers {
 
     /// Every Consumer, by name.
     pub async fn list(&self) -> Result<Vec<Snapshot>, ConsumersError> {
-        let host = self.host.name();
-        let rows = self
-            .store
-            .call(move |conn| {
-                conn.prepare_cached(&select("ORDER BY c.name"))?
-                    .query_map([host], from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .await?;
-        Ok(rows)
+        self.query(None).await
     }
 
     /// One Consumer.
     pub async fn get(&self, name: &str) -> Result<Snapshot, ConsumersError> {
-        let host = self.host.name();
-        let name = name.to_owned();
-        self.store
-            .call(move |conn| {
-                conn.query_row(&select("WHERE c.name = ?2"), params![host, name], from_row)
-                    .optional()
-            })
+        self.query(Some(name.to_owned()))
             .await?
+            .pop()
             .ok_or(ConsumersError::NotFound)
+    }
+
+    async fn query(&self, name: Option<String>) -> Result<Vec<Snapshot>, ConsumersError> {
+        let host = self.host.name();
+        let overhead = settings::load(&self.store).await?.overhead_bytes;
+        let rows = self
+            .store
+            .call(move |conn| {
+                let mut out = Vec::new();
+                let mut stmt = match name {
+                    Some(_) => conn.prepare_cached(&select("WHERE c.name = ?2"))?,
+                    None => conn.prepare_cached(&select("ORDER BY c.name"))?,
+                };
+                let rows = match &name {
+                    Some(n) => stmt.query_map(params![host, n], from_row)?,
+                    None => stmt.query_map(params![host], from_row)?,
+                };
+                for row in rows {
+                    let (snapshot, tip) = row?;
+                    let revisions = prepare::load(conn, &snapshot.name, host, tip.as_deref())?;
+                    out.push((snapshot, revisions));
+                }
+                Ok(out)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(snapshot, revisions)| self.complete(snapshot, revisions, overhead))
+            .collect())
+    }
+
+    /// Adds the revisions, the Prepare in progress and the conditions.
+    fn complete(&self, mut snapshot: Snapshot, revisions: Revisions, overhead: u64) -> Snapshot {
+        snapshot.prepared = revisions.prepared.map(|p| prepared_view(p, overhead));
+        let tip = snapshot.clone.tip.as_deref();
+        let tip_prepared = snapshot.prepared.as_ref().map(|p| p.sha.as_str()) == tip;
+        let phase = self.prepares.phase(&snapshot.name);
+        snapshot.prepare = match (tip, tip_prepared, revisions.tip) {
+            (Some(_), false, Some(row)) => Some(PrepareView {
+                state: if row.failed {
+                    Phase::Failed
+                } else {
+                    phase
+                        .filter(|(sha, _)| *sha == row.sha)
+                        .map_or(Phase::Queued, |(_, p)| p)
+                },
+                sha: row.sha,
+                attempts: row.attempts,
+                reason: row.reason,
+            }),
+            (Some(tip), false, None) if snapshot.clone.state == CloneState::Cloned => {
+                Some(PrepareView {
+                    sha: tip.to_owned(),
+                    state: phase
+                        .filter(|(sha, _)| sha == tip)
+                        .map_or(Phase::Queued, |(_, p)| p),
+                    attempts: 0,
+                    reason: None,
+                })
+            }
+            _ => None,
+        };
+        snapshot.conditions = conditions(&snapshot);
+        snapshot
     }
 
     /// Records `repo` as a new Consumer and starts cloning it.
@@ -292,11 +407,13 @@ impl Consumers {
             task.abort();
             let _ = task.await;
         }
+        self.prepares.forget(name);
         self.host.remove_clone(name).await?;
         let owned = name.to_owned();
         self.store
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                prepare::delete(&tx, &owned)?;
                 tx.execute("DELETE FROM clones WHERE consumer = ?1", [&owned])?;
                 tx.execute("DELETE FROM consumers WHERE name = ?1", [&owned])?;
                 tx.commit()
@@ -352,6 +469,56 @@ impl Consumers {
             None => format!("Removed {name}'s limit on Runs at once."),
         };
         self.record(name, actor, "consumer_cap", detail).await?;
+        self.publish(name).await
+    }
+
+    /// The Consumer's Clone now holds `tip` as its default branch's tip
+    /// (after a fetch): records it and Prepares it (R-PRE-1).
+    pub async fn tip_moved(&self, name: &str, tip: &str) -> Result<Snapshot, ConsumersError> {
+        let host = self.host.name();
+        let (owned, sha) = (name.to_owned(), tip.to_owned());
+        let updated = self
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE clones SET tip = ?1 WHERE consumer = ?2 AND host = ?3 \
+                     AND state = 'cloned'",
+                    params![sha, owned, host],
+                )
+            })
+            .await?;
+        if updated == 0 {
+            return Err(ConsumersError::NotFound);
+        }
+        self.prepares.request(name, tip);
+        self.publish(name).await
+    }
+
+    /// Starts the failed tip's Prepare again (R-PRE-4, G-4).
+    pub async fn retry_prepare(
+        &self,
+        name: &str,
+        actor: Actor,
+    ) -> Result<Snapshot, ConsumersError> {
+        let snapshot = self.get(name).await?;
+        let Some(failed) = snapshot
+            .prepare
+            .as_ref()
+            .filter(|p| p.state == Phase::Failed)
+        else {
+            return Err(ConsumersError::NotFailed);
+        };
+        let sha = failed.sha.clone();
+        if !self.prepares.retry(name, &sha).await? {
+            return Err(ConsumersError::NotFailed);
+        }
+        self.record(
+            name,
+            actor,
+            "retry_prepare",
+            format!("Retried the Prepare of {}.", short(&sha)),
+        )
+        .await?;
         self.publish(name).await
     }
 
@@ -420,6 +587,7 @@ impl Consumers {
                 (CloneState::Failed, Some(f.0), None, None)
             }
         };
+        let tip_now = tip.clone();
         let updated = self
             .store
             .call(move |conn| {
@@ -431,12 +599,16 @@ impl Consumers {
             })
             .await?;
         if updated > 0 {
+            if let Some(tip) = &tip_now {
+                self.prepares.request(name, tip);
+            }
             self.publish(name).await?;
         }
         Ok(())
     }
 
-    async fn publish(&self, name: &str) -> Result<Snapshot, ConsumersError> {
+    /// Publishes the Consumer's current snapshot.
+    pub async fn publish(&self, name: &str) -> Result<Snapshot, ConsumersError> {
         let snapshot = self.get(name).await?;
         self.events.publish(Kind::Consumer, name, &snapshot);
         Ok(snapshot)
@@ -473,9 +645,8 @@ fn select(tail: &str) -> String {
     )
 }
 
-fn from_row(row: &Row<'_>) -> rusqlite::Result<Snapshot> {
-    let name: String = row.get(0)?;
-    let repo: String = row.get(1)?;
+/// The Consumer's row, without its revisions or conditions, and its tip.
+fn from_row(row: &Row<'_>) -> rusqlite::Result<(Snapshot, Option<String>)> {
     let host: Option<String> = row.get(4)?;
     let state = CloneState::parse(&row.get::<_, Option<String>>(5)?.unwrap_or_default());
     let clone = CloneView {
@@ -485,35 +656,132 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Snapshot> {
         default_branch: row.get(7)?,
         tip: row.get(8)?,
     };
-    let conditions = conditions(&repo, &clone);
-    Ok(Snapshot {
-        name,
-        repo,
-        added_at: row.get(2)?,
-        cap: row.get(3)?,
-        clone,
-        conditions,
-    })
+    let tip = clone.tip.clone();
+    Ok((
+        Snapshot {
+            name: row.get(0)?,
+            repo: row.get(1)?,
+            added_at: row.get(2)?,
+            cap: row.get(3)?,
+            clone,
+            prepared: None,
+            prepare: None,
+            conditions: Vec::new(),
+        },
+        tip,
+    ))
+}
+
+fn prepared_view(p: PreparedRevision, overhead: u64) -> PreparedView {
+    let limit = p.memory_limit_bytes.unwrap_or(ASSUMED_MEMORY_LIMIT);
+    PreparedView {
+        sha: p.sha,
+        release: p.release,
+        untested: p.untested,
+        spindrift_rev: p.spindrift_rev,
+        memory_limit_bytes: limit,
+        memory_limit_assumed: p.memory_limit_bytes.is_none(),
+        footprint_bytes: limit.saturating_add(overhead),
+        driver: p.driver,
+        runtime: p.runtime,
+        nix_in_box: p.nix_in_box,
+        labels: p.labels,
+        image_tag: p.image_tag,
+        generation: p.generation,
+        prepared_at: p.prepared_at,
+    }
+}
+
+/// The first 12 hex of a commit.
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
 }
 
 /// The Consumer's conditions, most important first.
-fn conditions(repo: &str, clone: &CloneView) -> Vec<Condition> {
-    let condition = match clone.state {
-        CloneState::Cloning => Condition {
+fn conditions(s: &Snapshot) -> Vec<Condition> {
+    let clone = &s.clone;
+    let mut out = Vec::new();
+    match clone.state {
+        CloneState::Cloning => out.push(Condition {
             code: "cloning",
-            sentence: format!("gale is cloning {repo}."),
-        },
-        CloneState::Failed => Condition {
+            sentence: format!("gale is cloning {}.", s.repo),
+        }),
+        CloneState::Failed => out.push(Condition {
             code: "add_failed",
             sentence: format!(
                 "Adding it failed: {}",
                 clone.reason.as_deref().unwrap_or("gale does not know why.")
             ),
-        },
-        CloneState::Cloned => Condition {
-            code: "not_prepared",
-            sentence: "Not ready: it has no Prepared revision yet.".into(),
-        },
-    };
-    vec![condition]
+        }),
+        CloneState::Cloned => {}
+    }
+    let reason = |p: &PrepareView| p.reason.clone().unwrap_or_default();
+    match (&s.prepared, &s.prepare) {
+        (None, Some(p)) if p.state == Phase::Failed => out.push(Condition {
+            code: "add_failed",
+            sentence: format!(
+                "Adding it failed: the Prepare of {} failed. {}",
+                short(&p.sha),
+                reason(p)
+            ),
+        }),
+        (None, Some(p)) => out.push(Condition {
+            code: "preparing",
+            sentence: format!(
+                "Not ready: gale is Preparing {} ({}).{}",
+                short(&p.sha),
+                phase_words(p),
+                retry_note(p)
+            ),
+        }),
+        (Some(r), Some(p)) if p.state == Phase::Failed => out.push(Condition {
+            code: "tip_failed",
+            sentence: format!(
+                "The tip {} failed Prepare: {} Runs use {}, the newest Prepared revision.",
+                short(&p.sha),
+                reason(p),
+                short(&r.sha)
+            ),
+        }),
+        (Some(r), Some(p)) => out.push(Condition {
+            code: "preparing_tip",
+            sentence: format!(
+                "gale is Preparing the tip {} ({}); Runs use {} until it is Prepared.{}",
+                short(&p.sha),
+                phase_words(p),
+                short(&r.sha),
+                retry_note(p)
+            ),
+        }),
+        _ => {}
+    }
+    if let Some(r) = s.prepared.as_ref().filter(|r| r.untested) {
+        out.push(Condition {
+            code: "untested_spindrift",
+            sentence: format!(
+                "Untested spindrift: {} is newer than {}, the newest release gale was tested with.",
+                r.release, TESTED
+            ),
+        });
+    }
+    out
+}
+
+fn phase_words(p: &PrepareView) -> &'static str {
+    match p.state {
+        Phase::Queued => "queued",
+        Phase::Evaluating => "evaluating",
+        Phase::Building => "building",
+        Phase::Retrying => "waiting to retry",
+        Phase::Failed => "failed",
+    }
+}
+
+fn retry_note(p: &PrepareView) -> String {
+    match (&p.reason, p.attempts) {
+        (Some(reason), n) if n > 0 => {
+            format!(" Attempt {n} of {} failed: {reason}", prepare::ATTEMPTS)
+        }
+        _ => String::new(),
+    }
 }

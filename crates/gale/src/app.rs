@@ -2,20 +2,24 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
+use tokio::sync::broadcast;
 
 use crate::actor::Actor;
 use crate::auth::{Guard, LOGIN_PATH, Token};
 use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
-use crate::consumers::{self, Consumers};
+use crate::consumers::{self, Consumers, ConsumersError};
 use crate::credential::Credential;
 use crate::credential::FIRST_START_COMMAND;
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
 use crate::github::{self, GitHub};
+use crate::host::Host;
 use crate::host::local::LocalHost;
+use crate::prepare::{self, Prepares};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
 use crate::store::Store;
@@ -35,6 +39,8 @@ pub struct AppState {
     pub credential: Credential,
     /// The Consumers and their Clones (R-CON-1).
     pub consumers: Consumers,
+    /// The `local` Host's Prepares (R-PRE-1).
+    pub prepares: Prepares,
 }
 
 impl AppState {
@@ -58,6 +64,9 @@ pub struct Options {
     /// The forge Consumers are cloned from, `https://github.com`; a repo
     /// `owner/name` is cloned from `<git_url>/owner/name.git`.
     pub git_url: String,
+    /// The wait before a failed Prepare's first retry (R-PRE-4); each later
+    /// one waits 4 times longer.
+    pub prepare_backoff: Duration,
 }
 
 impl Default for Options {
@@ -67,6 +76,7 @@ impl Default for Options {
             github_api: github::API.to_owned(),
             command_path_prefix: None,
             git_url: consumers::GITHUB.to_owned(),
+            prepare_backoff: prepare::BACKOFF,
         }
     }
 }
@@ -107,6 +117,7 @@ impl App {
             github_api,
             command_path_prefix,
             git_url,
+            prepare_backoff,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -121,12 +132,18 @@ impl App {
             GitHub::new(github_api),
             path.clone(),
         );
-        let host = LocalHost::new(data_dir.repos_dir(), data_dir.askpass_path(), path)?;
+        let host: Arc<dyn Host> = Arc::new(LocalHost::new(
+            data_dir.repos_dir(),
+            data_dir.askpass_path(),
+            path,
+        )?);
+        let prepares = Prepares::new(store.clone(), host.clone(), prepare_backoff);
         let consumers = Consumers::new(
             store.clone(),
             events.clone(),
             secrets.clone(),
-            Arc::new(host),
+            host,
+            prepares.clone(),
             git_url,
         );
         let state = AppState {
@@ -135,11 +152,14 @@ impl App {
             secrets,
             credential,
             consumers,
+            prepares,
             meter: Meter::start(probe).await,
         };
         let first_start = first_start(&state).await?;
         state.refresh_status().await?;
         state.secrets.publish_all().await?;
+        tokio::spawn(follow_prepares(state.clone(), state.prepares.changes()));
+        state.prepares.start().await?;
         state.consumers.start().await?;
         tokio::spawn(remeasure(state.clone()));
         tokio::spawn(follow_credential(state.clone()));
@@ -250,6 +270,37 @@ async fn first_start(state: &AppState) -> anyhow::Result<Option<tokio::task::Joi
             tracing::error!(%err, "could not publish status");
         }
     })))
+}
+
+/// Publishes a Consumer, and `status` (the Prepare reservation), whenever
+/// its Prepare changes.
+async fn follow_prepares(state: AppState, mut changes: broadcast::Receiver<String>) {
+    loop {
+        let name = match changes.recv().await {
+            Ok(name) => Some(name),
+            Err(broadcast::error::RecvError::Lagged(_)) => None,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let names = match name {
+            Some(name) => vec![name],
+            None => match state.consumers.list().await {
+                Ok(all) => all.into_iter().map(|c| c.name).collect(),
+                Err(err) => {
+                    tracing::error!(%err, "could not list Consumers");
+                    Vec::new()
+                }
+            },
+        };
+        for name in names {
+            match state.consumers.publish(&name).await {
+                Ok(_) | Err(ConsumersError::NotFound) => {}
+                Err(err) => tracing::error!(%err, consumer = %name, "could not publish a Consumer"),
+            }
+        }
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
+    }
 }
 
 /// Publishes `status` whenever the credential's health changes.

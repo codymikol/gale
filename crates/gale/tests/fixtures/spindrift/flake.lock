@@ -1,0 +1,18 @@
+{
+  "nodes": {
+    "flake-parts": {
+      "locked": { "lastModified": 1, "narHash": "sha256-x", "owner": "hercules-ci", "repo": "flake-parts", "rev": "1111111111111111111111111111111111111111", "type": "github" },
+      "original": { "owner": "hercules-ci", "repo": "flake-parts", "type": "github" }
+    },
+    "core": {
+      "inputs": { "flake-parts": "flake-parts" },
+      "locked": { "dir": "core", "lastModified": 2, "narHash": "sha256-y", "owner": "jordansmall", "repo": "spindrift", "rev": "99acc6e390204b10a25f1dc84399e9b47623bced", "type": "github" },
+      "original": { "dir": "core", "owner": "jordansmall", "repo": "spindrift", "type": "github" }
+    },
+    "root": {
+      "inputs": { "core": "core", "flake-parts": "flake-parts" }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
