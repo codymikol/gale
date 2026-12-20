@@ -149,7 +149,7 @@ pub enum Health {
 pub struct Failure(String);
 
 impl Failure {
-    fn new(reason: impl Into<String>) -> Failure {
+    pub(crate) fn new(reason: impl Into<String>) -> Failure {
         Failure(reason.into())
     }
 
@@ -226,6 +226,8 @@ pub struct Secrets {
     events: Events,
     root: PathBuf,
     timeout: Duration,
+    /// The `PATH` Commands run with.
+    path: std::ffi::OsString,
     memory: Arc<Mutex<HashMap<Key, Memory>>>,
     /// Serialises changes, so a Value file and its row never disagree.
     writing: Arc<tokio::sync::Mutex<()>>,
@@ -247,6 +249,7 @@ impl Secrets {
             events,
             root,
             timeout: COMMAND_TIMEOUT,
+            path: crate::capacity::service_path(),
             memory: Arc::default(),
             writing: Arc::default(),
         }
@@ -261,6 +264,12 @@ impl Secrets {
     /// The same Secrets with another Command timeout (for tests).
     pub fn with_timeout(mut self, timeout: Duration) -> Secrets {
         self.timeout = timeout;
+        self
+    }
+
+    /// The same Secrets running Commands with `path` as their `PATH`.
+    pub fn with_command_path(mut self, path: std::ffi::OsString) -> Secrets {
+        self.path = path;
         self
     }
 
@@ -491,7 +500,7 @@ impl Secrets {
             .await?
             .ok_or(SecretsError::NotFound)?;
         let outcome = match stored {
-            Stored::Command(command) => run_command(&command, self.timeout).await,
+            Stored::Command(command) => run_command(&command, self.timeout, &self.path).await,
             Stored::Value => read_value(&self.value_path(scope, name)),
         };
         if let Err(failure) = &outcome {
@@ -602,7 +611,7 @@ impl Secrets {
 }
 
 /// The store's clock, so timestamps match the Actions' format.
-async fn now(store: &Store) -> Result<String, StoreError> {
+pub(crate) async fn now(store: &Store) -> Result<String, StoreError> {
     store
         .call(|conn| {
             conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
@@ -614,7 +623,7 @@ async fn now(store: &Store) -> Result<String, StoreError> {
 
 /// Writes a Value to `path` as a `0600` file, replacing any old one by
 /// atomic rename. Its directories are created `0700`.
-fn write_value(path: &Path, value: &Secret) -> std::io::Result<()> {
+pub(crate) fn write_value(path: &Path, value: &Secret) -> std::io::Result<()> {
     let dir = path.parent().expect("a Value file has a directory");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -635,7 +644,7 @@ fn write_value(path: &Path, value: &Secret) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-fn read_value(path: &Path) -> Result<Secret, Failure> {
+pub(crate) fn read_value(path: &Path) -> Result<Secret, Failure> {
     match std::fs::read_to_string(path) {
         Ok(v) if v.is_empty() => Err(Failure::new("empty value")),
         Ok(v) => Ok(Secret(v)),
@@ -646,7 +655,7 @@ fn read_value(path: &Path) -> Result<Secret, Failure> {
     }
 }
 
-fn remove_if_present(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_if_present(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -659,10 +668,15 @@ const SH: &str = "/bin/sh";
 /// Runs a Command with `sh -c`, no stdin and stderr discarded, and takes its
 /// standard output, less trailing newlines, as the value. The reason for a
 /// failure is written here, never taken from the command.
-async fn run_command(command: &str, timeout: Duration) -> Result<Secret, Failure> {
+pub(crate) async fn run_command(
+    command: &str,
+    timeout: Duration,
+    path: &std::ffi::OsStr,
+) -> Result<Secret, Failure> {
     let mut child = tokio::process::Command::new(SH)
         .arg("-c")
         .arg(command)
+        .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

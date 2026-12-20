@@ -75,7 +75,7 @@ async fn each_changed_setting_is_an_action_by_the_operator() {
     put_settings(&gale, new.clone()).await;
 
     let store = &gale.app.state().store;
-    let acts = actions::list(store, Scope::GaleWide, 50).await.unwrap();
+    let acts = settings_actions(store).await;
     let details: Vec<_> = acts.iter().map(|a| a.detail.as_str()).collect();
     assert_eq!(
         details,
@@ -91,13 +91,7 @@ async fn each_changed_setting_is_an_action_by_the_operator() {
 
     // Saving the same values again changes nothing, so records nothing.
     put_settings(&gale, new.clone()).await;
-    assert_eq!(
-        actions::list(store, Scope::GaleWide, 50)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(settings_actions(store).await.len(), 2);
 
     new["capacity_bytes"] = Value::Null;
     put_settings(&gale, new).await;
@@ -249,4 +243,15 @@ async fn gale_measures_again_and_publishes_a_changed_capacity() {
         16 * GIB - 512 * 1024 * 1024
     );
     assert_eq!(local(&status)["runtime"], "podman_machine");
+}
+
+/// The gale-wide Actions about settings, newest first (the first start's
+/// credential Actions left out).
+async fn settings_actions(store: &gale::store::Store) -> Vec<actions::Action> {
+    actions::list(store, Scope::GaleWide, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.what == "settings")
+        .collect()
 }

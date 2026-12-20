@@ -10,13 +10,17 @@ use axum::http::{Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use gale::app::App;
+use gale::app::{App, Options};
 use gale::capacity::{FixedProbe, GIB, Measurement, MemoryProbe, Runtime};
 use gale::config::Config;
 
+pub mod github;
 pub mod leaks;
+
+use github::FakeGitHub;
 
 pub const PORT: u16 = 7314;
 pub const HOST: &str = "127.0.0.1:7314";
@@ -26,24 +30,47 @@ pub struct TestGale {
     pub data_dir: tempfile::TempDir,
     /// Every non-streaming response body sent so far, for the NF-4 check.
     pub responses: leaks::Responses,
+    /// The GitHub this gale talks to.
+    pub github: FakeGitHub,
+    /// Searched first for Commands; holds a fake `gh` (see
+    /// [`github::fake_gh`]) whose `gh auth token` prints [`github::TOKEN`].
+    pub bin: PathBuf,
 }
 
 impl TestGale {
-    /// Boots on a fresh data dir, on a Host whose podman has 32 GiB.
+    /// Boots on a fresh data dir, on a Host whose podman has 32 GiB, with a
+    /// logged-in fake `gh` and a fake GitHub that accepts its token. Waits
+    /// for the first start's checks (R-SEC-7).
     pub async fn start() -> TestGale {
-        TestGale::start_on(tempfile::tempdir().unwrap(), leaks::Responses::default()).await
+        TestGale::start_with_gh(Some(github::TOKEN)).await
+    }
+
+    /// Like [`TestGale::start`], with the fake `gh auth token` printing
+    /// `token`, or failing when `None`.
+    pub async fn start_with_gh(token: Option<&str>) -> TestGale {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin = github::fake_gh(&data_dir.path().join("bin"));
+        github::set_gh_token(&bin, token);
+        TestGale::start_on(
+            data_dir,
+            leaks::Responses::default(),
+            FakeGitHub::start().await,
+            podman_32_gib(),
+        )
+        .await
     }
 
     /// Boots on a fresh data dir, measuring Capacity with `probe`.
     pub async fn start_with_probe(probe: Arc<dyn MemoryProbe>) -> TestGale {
-        leaks::capture_logs();
         let data_dir = tempfile::tempdir().unwrap();
-        let app = App::boot_with(&config(&data_dir), probe).await.unwrap();
-        TestGale {
-            app,
+        github::fake_gh(&data_dir.path().join("bin"));
+        TestGale::start_on(
             data_dir,
-            responses: leaks::Responses::default(),
-        }
+            leaks::Responses::default(),
+            FakeGitHub::start().await,
+            probe,
+        )
+        .await
     }
 
     /// Stops this gale and boots another on the same data dir. Responses
@@ -53,24 +80,36 @@ impl TestGale {
             app,
             data_dir,
             responses,
+            github,
+            ..
         } = self;
         drop(app);
-        TestGale::start_on(data_dir, responses).await
+        TestGale::start_on(data_dir, responses, github, podman_32_gib()).await
     }
 
-    async fn start_on(data_dir: tempfile::TempDir, responses: leaks::Responses) -> TestGale {
+    async fn start_on(
+        data_dir: tempfile::TempDir,
+        responses: leaks::Responses,
+        github: FakeGitHub,
+        probe: Arc<dyn MemoryProbe>,
+    ) -> TestGale {
         leaks::capture_logs();
-        let podman_32_gib = Arc::new(FixedProbe(Measurement::Runtime {
-            runtime: Runtime::Podman,
-            total_bytes: 32 * GIB,
-        }));
-        let app = App::boot_with(&config(&data_dir), podman_32_gib)
+        let bin = data_dir.path().join("bin");
+        let options = Options {
+            probe,
+            github_api: github.url.clone(),
+            command_path_prefix: Some(bin.clone()),
+        };
+        let mut app = App::boot_with_options(&config(&data_dir), options)
             .await
             .unwrap();
+        app.settled().await;
         TestGale {
             app,
             data_dir,
             responses,
+            github,
+            bin,
         }
     }
 
@@ -104,6 +143,13 @@ impl TestGale {
             .insert(header::COOKIE, cookie.parse().unwrap());
         self.send(req).await
     }
+}
+
+fn podman_32_gib() -> Arc<dyn MemoryProbe> {
+    Arc::new(FixedProbe(Measurement::Runtime {
+        runtime: Runtime::Podman,
+        total_bytes: 32 * GIB,
+    }))
 }
 
 fn config(data_dir: &tempfile::TempDir) -> Config {
