@@ -19,6 +19,7 @@ use crate::error::ApiError;
 use crate::settings::{self, Settings};
 use crate::status::Status;
 
+mod consumers;
 mod credential;
 mod secrets;
 
@@ -28,6 +29,7 @@ pub fn router() -> Router<AppState> {
         .route("/events", get(events))
         .route("/activity", get(activity))
         .route("/settings", get(get_settings).put(put_settings))
+        .merge(consumers::router())
         .merge(secrets::router())
         .merge(credential::router())
         .fallback(|| async { ApiError::not_found() })

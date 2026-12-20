@@ -428,6 +428,31 @@ impl Secrets {
         Ok(())
     }
 
+    /// Deletes every entry of `scope` and its Values, as when its Consumer
+    /// is removed (R-CON-7). Records no Action of its own: the removal is
+    /// the Action. The stream gets a `{"scope", "removed": true}` tombstone.
+    pub async fn remove_scope(&self, scope: &Scope) -> Result<(), SecretsError> {
+        let _writing = self.writing.lock().await;
+        let key = scope.key();
+        self.store
+            .call({
+                let key = key.clone();
+                move |conn| conn.execute("DELETE FROM secrets WHERE scope = ?1", [key])
+            })
+            .await?;
+        match std::fs::remove_dir_all(scope.dir(&self.root)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        self.memory.lock().unwrap().retain(|(k, _), _| k != &key);
+        self.events.remove(
+            Kind::Secrets,
+            &key,
+            &serde_json::json!({ "scope": key, "removed": true }),
+        );
+        Ok(())
+    }
+
     /// Test: drops the cached value, resolves the entry afresh and records
     /// the outcome as an Action. The entry's `status` says how it went.
     pub async fn test(

@@ -73,7 +73,9 @@ export class Store extends EventTarget {
   #apply(kind, snapshot) {
     let byKey = this.#cache.get(kind);
     if (!byKey) this.#cache.set(kind, (byKey = new Map()));
-    byKey.set(keyOf(kind, snapshot), snapshot);
+    // A removed resource arrives as a tombstone: its key and `removed: true`.
+    if (snapshot.removed) byKey.delete(keyOf(kind, snapshot));
+    else byKey.set(keyOf(kind, snapshot), snapshot);
     this.dispatchEvent(new CustomEvent(kind, { detail: snapshot }));
   }
 }

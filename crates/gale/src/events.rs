@@ -135,6 +135,20 @@ impl Events {
         Some(event.id)
     }
 
+    /// Publishes `tombstone` (by convention the resource's key field plus
+    /// `"removed": true`) for a resource that no longer exists, and forgets
+    /// `(kind, key)`: streams that connect afterwards never hear of it, and
+    /// clients that do drop it from their cache.
+    pub fn remove(&self, kind: Kind, key: &str, tombstone: &impl Serialize) -> Option<u64> {
+        let id = self.publish(kind, key, tombstone);
+        self.inner
+            .lock()
+            .unwrap()
+            .latest
+            .remove(&(kind, key.to_owned()));
+        id
+    }
+
     /// The items a client should get first, given the last event id it saw,
     /// and a receiver for everything published afterwards.
     pub fn subscribe(

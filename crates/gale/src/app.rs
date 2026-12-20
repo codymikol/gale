@@ -9,11 +9,13 @@ use crate::actor::Actor;
 use crate::auth::{Guard, LOGIN_PATH, Token};
 use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
+use crate::consumers::{self, Consumers};
 use crate::credential::Credential;
 use crate::credential::FIRST_START_COMMAND;
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
 use crate::github::{self, GitHub};
+use crate::host::local::LocalHost;
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
 use crate::store::Store;
@@ -31,6 +33,8 @@ pub struct AppState {
     pub secrets: Secrets,
     /// The gale credential (R-SEC-5).
     pub credential: Credential,
+    /// The Consumers and their Clones (R-CON-1).
+    pub consumers: Consumers,
 }
 
 impl AppState {
@@ -51,6 +55,9 @@ pub struct Options {
     /// A directory searched before the usual `PATH` when gale runs a
     /// Command (a Secret's or the credential's).
     pub command_path_prefix: Option<PathBuf>,
+    /// The forge Consumers are cloned from, `https://github.com`; a repo
+    /// `owner/name` is cloned from `<git_url>/owner/name.git`.
+    pub git_url: String,
 }
 
 impl Default for Options {
@@ -59,6 +66,7 @@ impl Default for Options {
             probe: Arc::new(LocalProbe::default()),
             github_api: github::API.to_owned(),
             command_path_prefix: None,
+            git_url: consumers::GITHUB.to_owned(),
         }
     }
 }
@@ -98,6 +106,7 @@ impl App {
             probe,
             github_api,
             command_path_prefix,
+            git_url,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -110,18 +119,28 @@ impl App {
             store.clone(),
             data_dir.secrets_dir(),
             GitHub::new(github_api),
-            path,
+            path.clone(),
+        );
+        let host = LocalHost::new(data_dir.repos_dir(), data_dir.askpass_path(), path)?;
+        let consumers = Consumers::new(
+            store.clone(),
+            events.clone(),
+            secrets.clone(),
+            Arc::new(host),
+            git_url,
         );
         let state = AppState {
             store,
             events,
             secrets,
             credential,
+            consumers,
             meter: Meter::start(probe).await,
         };
         let first_start = first_start(&state).await?;
         state.refresh_status().await?;
         state.secrets.publish_all().await?;
+        state.consumers.start().await?;
         tokio::spawn(remeasure(state.clone()));
         tokio::spawn(follow_credential(state.clone()));
         Ok(App {

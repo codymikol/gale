@@ -43,8 +43,12 @@
           # nixpkgs links rusqlite's libsqlite3-sys against the system SQLite.
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.sqlite ];
-          # The web app's JavaScript tests run under Node (tests/web_js.rs).
-          nativeCheckInputs = [ pkgs.nodejs ];
+          # The web app's JavaScript tests run under Node (tests/web_js.rs);
+          # the Consumer tests clone from a fake forge with git.
+          nativeCheckInputs = [
+            pkgs.nodejs
+            pkgs.git
+          ];
           meta.mainProgram = "gale";
         };
       });
@@ -61,6 +65,7 @@
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
           packages = with pkgs; [
             clippy
+            git
             nodejs
             rustfmt
             rust-analyzer

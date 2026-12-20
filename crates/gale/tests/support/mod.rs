@@ -17,9 +17,11 @@ use gale::app::{App, Options};
 use gale::capacity::{FixedProbe, GIB, Measurement, MemoryProbe, Runtime};
 use gale::config::Config;
 
+pub mod forge;
 pub mod github;
 pub mod leaks;
 
+use forge::FakeForge;
 use github::FakeGitHub;
 
 pub const PORT: u16 = 7314;
@@ -32,6 +34,8 @@ pub struct TestGale {
     pub responses: leaks::Responses,
     /// The GitHub this gale talks to.
     pub github: FakeGitHub,
+    /// The git forge Clones come from, in place of `https://github.com`.
+    pub forge: FakeForge,
     /// Searched first for Commands; holds a fake `gh` (see
     /// [`github::fake_gh`]) whose `gh auth token` prints [`github::TOKEN`].
     pub bin: PathBuf,
@@ -55,6 +59,7 @@ impl TestGale {
             data_dir,
             leaks::Responses::default(),
             FakeGitHub::start().await,
+            FakeForge::start().await,
             podman_32_gib(),
         )
         .await
@@ -68,6 +73,7 @@ impl TestGale {
             data_dir,
             leaks::Responses::default(),
             FakeGitHub::start().await,
+            FakeForge::start().await,
             probe,
         )
         .await
@@ -81,16 +87,18 @@ impl TestGale {
             data_dir,
             responses,
             github,
+            forge,
             ..
         } = self;
         drop(app);
-        TestGale::start_on(data_dir, responses, github, podman_32_gib()).await
+        TestGale::start_on(data_dir, responses, github, forge, podman_32_gib()).await
     }
 
     async fn start_on(
         data_dir: tempfile::TempDir,
         responses: leaks::Responses,
         github: FakeGitHub,
+        forge: FakeForge,
         probe: Arc<dyn MemoryProbe>,
     ) -> TestGale {
         leaks::capture_logs();
@@ -99,6 +107,7 @@ impl TestGale {
             probe,
             github_api: github.url.clone(),
             command_path_prefix: Some(bin.clone()),
+            git_url: forge.url.clone(),
         };
         let mut app = App::boot_with_options(&config(&data_dir), options)
             .await
@@ -109,6 +118,7 @@ impl TestGale {
             data_dir,
             responses,
             github,
+            forge,
             bin,
         }
     }
