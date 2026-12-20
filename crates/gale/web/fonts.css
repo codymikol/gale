@@ -1,0 +1,20 @@
+/* The two embedded faces (R-WEB-7). Declared at document level because
+   @font-face inside a shadow root is not reliably honoured. Both are
+   variable fonts, latin subset, under the SIL OFL (see fonts/*-OFL.txt). */
+
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Bricolage Grotesque";
+  src: url("/fonts/bricolage-grotesque.woff2") format("woff2");
+  font-weight: 200 800;
+  font-stretch: 75% 100%;
+  font-style: normal;
+  font-display: swap;
+}
