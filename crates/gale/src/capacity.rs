@@ -114,9 +114,46 @@ impl LocalProbe {
         LocalProbe { path: Some(path) }
     }
 
+    /// Where to look for runtimes: the given `PATH`, or gale's own followed
+    /// by the usual Nix, Homebrew and system locations, since a user service
+    /// starts with a minimal `PATH`.
+    fn search_path(&self) -> OsString {
+        if let Some(path) = &self.path {
+            return path.clone();
+        }
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let user = std::env::var("USER").ok();
+        let mut usual: Vec<PathBuf> = vec!["/run/wrappers/bin".into()];
+        if let Some(home) = &home {
+            usual.push(home.join(".nix-profile/bin"));
+        }
+        if let Some(user) = &user {
+            usual.push(format!("/etc/profiles/per-user/{user}/bin").into());
+        }
+        usual.extend(
+            [
+                "/run/current-system/sw/bin",
+                "/nix/var/nix/profiles/default/bin",
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+            ]
+            .map(PathBuf::from),
+        );
+        for dir in usual {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        std::env::join_paths(dirs).unwrap_or_default()
+    }
+
     fn find(&self, name: &str) -> Option<PathBuf> {
-        let path = self.path.clone().or_else(|| std::env::var_os("PATH"))?;
-        std::env::split_paths(&path)
+        std::env::split_paths(&self.search_path())
             .map(|dir| dir.join(name))
             .find(|p| is_executable(p))
     }
@@ -127,9 +164,7 @@ impl LocalProbe {
         cmd.args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
-        if let Some(path) = &self.path {
-            cmd.env("PATH", path);
-        }
+        cmd.env("PATH", self.search_path());
         let out = match tokio::time::timeout(COMMAND_TIMEOUT, cmd.output()).await {
             Ok(Ok(out)) => out,
             Ok(Err(err)) => {
