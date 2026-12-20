@@ -10,7 +10,10 @@ use axum::http::{Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use std::sync::Arc;
+
 use gale::app::App;
+use gale::capacity::{FixedProbe, GIB, Measurement, MemoryProbe, Runtime};
 use gale::config::Config;
 
 pub const PORT: u16 = 7314;
@@ -22,14 +25,33 @@ pub struct TestGale {
 }
 
 impl TestGale {
+    /// Boots on a fresh data dir, on a Host whose podman has 32 GiB.
     pub async fn start() -> TestGale {
+        TestGale::start_on(tempfile::tempdir().unwrap()).await
+    }
+
+    /// Boots on a fresh data dir, measuring Capacity with `probe`.
+    pub async fn start_with_probe(probe: Arc<dyn MemoryProbe>) -> TestGale {
         let data_dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            data_dir: Some(data_dir.path().join(".gale")),
-            port: PORT,
-            log_level: "info".into(),
-        };
-        let app = App::boot(&config).await.unwrap();
+        let app = App::boot_with(&config(&data_dir), probe).await.unwrap();
+        TestGale { app, data_dir }
+    }
+
+    /// Stops this gale and boots another on the same data dir.
+    pub async fn restart(self) -> TestGale {
+        let TestGale { app, data_dir } = self;
+        drop(app);
+        TestGale::start_on(data_dir).await
+    }
+
+    async fn start_on(data_dir: tempfile::TempDir) -> TestGale {
+        let podman_32_gib = Arc::new(FixedProbe(Measurement::Runtime {
+            runtime: Runtime::Podman,
+            total_bytes: 32 * GIB,
+        }));
+        let app = App::boot_with(&config(&data_dir), podman_32_gib)
+            .await
+            .unwrap();
         TestGale { app, data_dir }
     }
 
@@ -61,6 +83,14 @@ impl TestGale {
         req.headers_mut()
             .insert(header::COOKIE, cookie.parse().unwrap());
         self.send(req).await
+    }
+}
+
+fn config(data_dir: &tempfile::TempDir) -> Config {
+    Config {
+        data_dir: Some(data_dir.path().join(".gale")),
+        port: PORT,
+        log_level: "info".into(),
     }
 }
 

@@ -1,0 +1,14 @@
+{
+  "Containers": 28,
+  "ContainersRunning": 13,
+  "Driver": "overlay2",
+  "CgroupDriver": "systemd",
+  "CgroupVersion": "2",
+  "KernelVersion": "6.18.66",
+  "OperatingSystem": "NixOS 27.05 (Axolotl)",
+  "OSType": "linux",
+  "Architecture": "x86_64",
+  "NCPU": 32,
+  "MemTotal": 134952677376,
+  "ServerVersion": "29.9.3"
+}

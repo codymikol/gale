@@ -54,6 +54,8 @@ pub enum Scope {
     Issue { consumer: String, issue: u64 },
     /// Every Action on a Consumer, its issues' included.
     Consumer(String),
+    /// gale-wide Actions, such as Settings changes: those on no Consumer.
+    GaleWide,
 }
 
 const COLUMNS: &str = "id, at, actor, consumer, issue, run, what, detail";
@@ -99,6 +101,13 @@ pub async fn list(store: &Store, scope: Scope, limit: u32) -> Result<Vec<Action>
                      ORDER BY id DESC LIMIT ?2"
                 ))?
                 .query_map(params![consumer, limit], from_row)?
+                .collect(),
+            Scope::GaleWide => conn
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM actions WHERE consumer IS NULL \
+                     ORDER BY id DESC LIMIT ?1"
+                ))?
+                .query_map(params![limit], from_row)?
                 .collect(),
         })
         .await

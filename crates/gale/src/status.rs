@@ -3,26 +3,98 @@
 
 use serde::Serialize;
 
-use crate::store::{Store, StoreError};
+use crate::app::AppState;
+use crate::capacity::{Measurement, Runtime};
+use crate::settings;
+use crate::store::StoreError;
 
-/// The status document. Later tickets grow it into the whole `status`
-/// snapshot of R-API-1 (Capacity per Host, credential and poll health, Host
-/// conditions), and call [`crate::app::AppState::refresh_status`] whenever
-/// something it holds changes.
+/// The status document. Later tickets keep growing it (credential and poll
+/// health, live Run Footprints, the Prepare reservation, held Capacity), and
+/// call [`AppState::refresh_status`] whenever something it holds changes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
     /// gale's own version.
     pub version: &'static str,
     /// The database's schema version.
     pub schema: u32,
+    /// Capacity and conditions per Host. v1 has one, `local`.
+    pub hosts: Vec<HostStatus>,
+}
+
+/// One Host's Capacity and conditions.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HostStatus {
+    pub name: &'static str,
+    /// The runtime Capacity was measured from; `None` when none answered.
+    pub runtime: Option<Runtime>,
+    /// The measured Capacity: the runtime's total minus the 512 MiB reserve.
+    pub measured_bytes: Option<u64>,
+    /// The Capacity in force: the Operator's figure, else the measured one.
+    /// `None` when there is neither.
+    pub capacity_bytes: Option<u64>,
+    pub capacity_source: CapacitySource,
+    /// The sum of the live Runs' Footprints (and later, the Prepare
+    /// reservation and held Capacity).
+    pub used_bytes: u64,
+    /// Each live Run and its Footprint. Filled once gale launches Runs.
+    pub runs: Vec<RunUse>,
+    /// Host conditions, each with a sentence for the app (R-WEB-9).
+    pub conditions: Vec<Condition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacitySource {
+    Measured,
+    Operator,
+}
+
+/// A live Run's share of Capacity.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RunUse {
+    pub run: String,
+    pub footprint_bytes: u64,
+}
+
+/// Something wrong with a Host, in words.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Condition {
+    pub code: &'static str,
+    pub sentence: String,
 }
 
 impl Status {
     /// The status as it stands now.
-    pub async fn current(store: &Store) -> Result<Status, StoreError> {
+    pub async fn current(state: &AppState) -> Result<Status, StoreError> {
+        let settings = settings::load(&state.store).await?;
+        let measured = state.meter.latest();
+        let mut conditions = Vec::new();
+        if measured == Measurement::NoRuntime {
+            conditions.push(Condition {
+                code: "no_container_runtime",
+                sentence: "gale found no container runtime on this Host: it looked for podman, \
+                           docker, nerdctl and bwrap."
+                    .into(),
+            });
+        }
+        let local = HostStatus {
+            name: "local",
+            runtime: measured.runtime(),
+            measured_bytes: measured.capacity_bytes(),
+            capacity_bytes: settings.capacity_bytes.or(measured.capacity_bytes()),
+            capacity_source: if settings.capacity_bytes.is_some() {
+                CapacitySource::Operator
+            } else {
+                CapacitySource::Measured
+            },
+            used_bytes: 0,
+            runs: Vec::new(),
+            conditions,
+        };
         Ok(Status {
             version: env!("CARGO_PKG_VERSION"),
-            schema: store.schema_version().await?,
+            schema: state.store.schema_version().await?,
+            hosts: vec![local],
         })
     }
 }
