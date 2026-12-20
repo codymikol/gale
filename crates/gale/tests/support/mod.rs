@@ -141,6 +141,10 @@ impl TestGale {
             git_url: forge.url.clone(),
             prepare_backoff: std::time::Duration::from_millis(20),
             poll_every: None,
+            observe_every: std::time::Duration::from_millis(20),
+            // Tests that launch Runs turn it on (`start_tuned`), so a poll
+            // elsewhere never starts one.
+            admit: false,
             ..Options::default()
         };
         tune(&bin, &mut options);

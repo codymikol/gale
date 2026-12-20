@@ -234,3 +234,64 @@ fn the_run_input_a_real_v0_39_1_consumer_evaluates_to_parses() {
         Some("spindrift:p01mzky6kr6h39swmvjz3qz305jdw6a3")
     );
 }
+
+#[test]
+fn an_issue_route_adds_labels_every_dispatch_issue_must_carry() {
+    // `ISSUE_ROUTE` (v0.34.0+): comma-joined kind=value pairs; on GitHub only
+    // `label` selectors, ANDed with the dispatch label (`tracker.RouteLabels`).
+    assert!(run_input("run-input-v0.39.1.json").labels.route.is_empty());
+    let mut doc: serde_json::Value = serde_json::from_str(&fixture("run-input-oci.json")).unwrap();
+    doc["settings"]["ISSUE_ROUTE"] = " label=orders-api , label = team-b".into();
+    let input = RunInput::parse(&doc).unwrap();
+    assert_eq!(input.labels.route, vec!["orders-api", "team-b"]);
+    assert!(
+        input
+            .labels
+            .on_route(&["agent-ready", "team-b", "orders-api"])
+    );
+    assert!(!input.labels.on_route(&["agent-ready", "orders-api"]));
+}
+
+#[test]
+fn an_issue_route_github_cannot_filter_is_refused() {
+    for route in ["milestone=v2", "label=", "orders-api"] {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&fixture("run-input-oci.json")).unwrap();
+        doc["settings"]["ISSUE_ROUTE"] = route.into();
+        let err = RunInput::parse(&doc).unwrap_err();
+        assert!(err.contains("route"), "{route}: {err}");
+    }
+}
+
+#[test]
+fn a_dispatch_launch_pins_one_box_skips_the_build_and_confirms() {
+    assert_eq!(
+        spindrift::launch_args("dispatch", 12, Some(6 * GIB)),
+        [
+            "dispatch",
+            "12",
+            "--max-jobs",
+            "1",
+            "--max-parallel",
+            "1",
+            "--no-build",
+            "--yes",
+            "--memory-limit",
+            "6g"
+        ]
+    );
+    // G-1: a flake with no limit runs at the assumed 5g.
+    let args = spindrift::launch_args("dispatch", 3, None);
+    assert_eq!(&args[args.len() - 2..], ["--memory-limit", "5g"]);
+    let odd = spindrift::launch_args("dispatch", 3, Some(1536 * 1024 * 1024));
+    assert_eq!(odd.last().unwrap(), "1536m");
+}
+
+#[test]
+fn a_driver_names_the_secrets_its_credential_may_be_in() {
+    assert_eq!(
+        spindrift::driver_credentials("claude"),
+        ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+    );
+    assert!(spindrift::driver_credentials("something-new").is_empty());
+}

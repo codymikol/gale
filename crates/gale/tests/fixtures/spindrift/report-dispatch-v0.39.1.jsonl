@@ -1,0 +1,8 @@
+{"event":"image_build","state":"started"}
+{"event":"image_build","state":"finished"}
+{"event":"box","issue":"12","phase":"initial","pass_log":".spindrift/logs/issue-12.log","record_id":"r-20261220T101500.123Z-12"}
+{"event":"model","issue":"12","model":"claude-sonnet-5-5","model_role":"worker"}
+{"event":"ci_wait","issue":"12","pr_url":"https://github.com/acme/api/pull/40","run_url":"https://github.com/acme/api/actions/runs/7"}
+{"event":"box","issue":"12","phase":"fix-pass-1","pass_log":".spindrift/logs/issue-12-fix-1.log","record_id":"r-20261220T101500.123Z-12"}
+{"event":"ci_wait","issue":"12","pr_url":"https://github.com/acme/api/pull/40"}
+{"event":"settled","issue":"12","state":"complete","record_id":"r-20261220T101500.123Z-12","pr_url":"https://github.com/acme/api/pull/40"}

@@ -151,6 +151,23 @@ async fn remove(
     Extension(actor): Extension<Actor>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    // No Run may start while it goes (R-CON-7).
+    let _launching = state.runs.hold_launches().await;
+    let live = state.runs.live_for(&name);
+    if !live.is_empty() {
+        let named: Vec<String> = live
+            .iter()
+            .map(|r| format!("#{} (Run {}, {})", r.issue, r.id, r.status))
+            .collect();
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "has_live_runs",
+            format!(
+                "{name} has live Runs: {}. Remove it once they have ended.",
+                named.join(", ")
+            ),
+        ));
+    }
     state.consumers.remove(&name, actor).await?;
     Ok(StatusCode::NO_CONTENT)
 }

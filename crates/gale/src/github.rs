@@ -136,6 +136,8 @@ pub struct PolledIssue {
     pub blocked_by: u64,
     /// Native blockers, open and closed.
     pub total_blocked_by: u64,
+    /// Its label names (the first 50), for the issue route.
+    pub labels: Vec<String>,
 }
 
 /// A repo the credential can see, as polled.
@@ -178,7 +180,7 @@ pub struct Resolved {
     pub blockers: Vec<Option<Vec<NativeBlocker>>>,
 }
 
-const ISSUE_FIELDS: &str = "totalCount nodes { number title updatedAt body issueDependenciesSummary { blockedBy totalBlockedBy } }";
+const ISSUE_FIELDS: &str = "totalCount nodes { number title updatedAt body labels(first: 50) { nodes { name } } issueDependenciesSummary { blockedBy totalBlockedBy } }";
 
 fn split_repo(repo: &str) -> (&str, &str) {
     repo.split_once('/').unwrap_or((repo, ""))
@@ -237,6 +239,12 @@ fn parse_issues(v: &Value) -> Vec<PolledIssue> {
                         total_blocked_by: n["issueDependenciesSummary"]["totalBlockedBy"]
                             .as_u64()
                             .unwrap_or(0),
+                        labels: n["labels"]["nodes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|l| l["name"].as_str().map(str::to_owned))
+                            .collect(),
                     })
                 })
                 .collect()

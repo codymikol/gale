@@ -114,6 +114,63 @@ impl PrepareFailure {
     }
 }
 
+/// Everything a Host needs to launch one Run, fully resolved by the
+/// scheduler (R-HOST-1, R-SUP-1).
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    /// The Run's id: its directory on the Host.
+    pub run: String,
+    /// The Consumer whose Clone the Run starts from (its root is the cwd).
+    pub consumer: String,
+    /// The Prepared revision the Run is pinned to.
+    pub sha: String,
+    /// The arguments after `nix run <flakeref># --`.
+    pub args: Vec<String>,
+    /// The resolved Secrets, which reach the child only through its
+    /// environment (R-SEC-2).
+    pub env: Vec<(String, Secret)>,
+    /// Names kept out of the child's environment: the revision's knobs
+    /// (a knob set as an env var makes spindrift exit 6) and any Secret
+    /// name gale did not resolve.
+    pub unset: Vec<String>,
+}
+
+/// The processes of a launched Run (ADR 0006): spindrift's, which signals
+/// go to, and its shell wrapper's, which writes `exit_code`. A start time is
+/// `None` when the process was gone before the Host could read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunProcess {
+    pub run: String,
+    pub pid: Option<u32>,
+    pub pid_start: Option<String>,
+    pub wrapper_pid: u32,
+    pub wrapper_start: Option<String>,
+}
+
+/// What [`Host::observe`] found in a Run's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Observed {
+    /// `report.jsonl` from the asked offset on (at most [`OBSERVE_LIMIT`]).
+    pub report: Vec<u8>,
+    /// spindrift's exit status, once `exit_code` exists. Read before the
+    /// report, so a report read after it is complete.
+    pub exit_code: Option<i32>,
+    /// No `exit_code`, and the wrapper is gone or not the process it was:
+    /// the Run is Lost (R-SUP-4).
+    pub gone: bool,
+}
+
+/// The most of `report.jsonl` one [`Host::observe`] returns.
+pub const OBSERVE_LIMIT: usize = 256 * 1024;
+
+/// The last line a Run's spindrift printed to stdout and to stderr, at most
+/// 300 characters each, for its ending's reason.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunOutput {
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
 /// A machine gale runs Runs on.
 pub trait Host: Send + Sync + 'static {
     /// The Host's name: `local` in v1.
@@ -158,4 +215,28 @@ pub trait Host: Send + Sync + 'static {
     /// trivial derivation for the Host's Linux system, new each time so no
     /// earlier result answers for it.
     fn check_linux_builder(&self) -> HostFuture<'_, Result<(), HostFailure>>;
+
+    /// Launches a Run (R-SUP-1, R-SUP-2): makes its directory and starts
+    /// `nix run <Clone at spec.sha># -- <spec.args>` from the Clone root
+    /// under a detached shell wrapper, which sends stdout and stderr to
+    /// files, relays the fd-3 report pipe into `report.jsonl` and writes
+    /// spindrift's exit status to `exit_code`. Returns once spindrift's pid
+    /// is known; the Run then lives on without gale.
+    fn launch(&self, spec: LaunchSpec) -> HostFuture<'_, Result<RunProcess, HostFailure>>;
+
+    /// Looks at a Run's directory: its exit status if it exited, the report
+    /// from `offset` on, and whether it is gone without one.
+    fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, std::io::Result<Observed>>;
+
+    /// The last lines of a Run's stdout and stderr.
+    fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput>;
+
+    /// The failure reason spindrift recorded in the Consumer's Dispatch
+    /// Record `record_id` (`.spindrift/dispatch-records.db`, R-SUP-3), if
+    /// there is one.
+    fn dispatch_reason<'a>(
+        &'a self,
+        consumer: &'a str,
+        record_id: &'a str,
+    ) -> HostFuture<'a, Option<String>>;
 }

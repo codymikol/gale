@@ -75,6 +75,8 @@ pub struct PreparedRevision {
     pub generation: Option<String>,
     /// On bwrap without in-Box Nix, the store paths to check before a launch.
     pub closure_paths: Vec<String>,
+    /// Every knob name, stripped from a Run's environment (R-SUP-1).
+    pub knobs: Vec<String>,
     pub prepared_at: String,
 }
 
@@ -108,7 +110,7 @@ pub fn load(
     let prepared = conn
         .prepare_cached(
             "SELECT sha, release, spindrift_rev, memory_limit_bytes, driver, runtime, \
-             nix_in_box, labels, image_tag, generation, closure_paths, prepared_at \
+             nix_in_box, labels, image_tag, generation, closure_paths, prepared_at, knobs \
              FROM revisions WHERE consumer = ?1 AND host = ?2 AND state = 'prepared' \
              ORDER BY prepared_at DESC LIMIT 1",
         )?
@@ -117,6 +119,7 @@ pub fn load(
             let release = Release::parse(&release);
             let labels: String = row.get(7)?;
             let paths: Option<String> = row.get(10)?;
+            let knobs: Option<String> = row.get(12)?;
             Ok(PreparedRevision {
                 sha: row.get(0)?,
                 release: release.map(|r| r.to_string()).unwrap_or_default(),
@@ -134,6 +137,10 @@ pub fn load(
                     None => Vec::new(),
                 },
                 prepared_at: row.get(11)?,
+                knobs: match knobs {
+                    Some(k) => serde_json::from_str(&k).map_err(json_err)?,
+                    None => Vec::new(),
+                },
             })
         })
         .optional()?;
@@ -564,13 +571,14 @@ impl Prepares {
                 let paths = (!input.closure_paths.is_empty())
                     .then(|| serde_json::to_string(&input.closure_paths).expect("paths serialise"));
                 let release = format!("{}.{}.{}", release.0, release.1, release.2);
+                let knobs = serde_json::to_string(&input.knobs).expect("knobs serialise");
                 self.store
                     .call(move |conn| {
                         conn.execute(
                             "UPDATE revisions SET state = 'prepared', reason = NULL, \
                              release = ?1, spindrift_rev = ?2, memory_limit_bytes = ?3, \
                              driver = ?4, runtime = ?5, nix_in_box = ?6, labels = ?7, \
-                             image_tag = ?8, generation = ?9, closure_paths = ?10, \
+                             image_tag = ?8, generation = ?9, closure_paths = ?10, knobs = ?14, \
                              prepared_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
                              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                              WHERE consumer = ?11 AND host = ?12 AND sha = ?13",
@@ -587,7 +595,8 @@ impl Prepares {
                                 paths,
                                 c,
                                 host,
-                                s
+                                s,
+                                knobs
                             ],
                         )
                     })

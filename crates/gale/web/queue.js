@@ -16,7 +16,7 @@ export const GROUPS = [
 
 /** Each status's group (R-WEB-3). */
 const GROUP_OF = {
-  stranded: 'attention', 'startup-failed': 'attention', failed: 'attention',
+  stranded: 'attention', 'startup-failed': 'attention', startup_failed: 'attention', failed: 'attention',
   ambiguous: 'attention', recoverable: 'attention', lost: 'attention',
   starting: 'live', running: 'live', gating: 'live', stopping: 'live', cancelling: 'live',
   eligible: 'queued', recover: 'queued',

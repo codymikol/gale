@@ -419,6 +419,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "libc",
  "mime_guess",
  "rand 0.9.5",
  "reqwest",
