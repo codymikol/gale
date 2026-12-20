@@ -62,6 +62,8 @@ pub enum CapacitySource {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunUse {
     pub run: String,
+    pub consumer: String,
+    pub issue: u64,
     pub footprint_bytes: u64,
 }
 
@@ -108,6 +110,18 @@ impl Status {
             sha,
             reservation_bytes: settings.prepare_reservation_bytes,
         });
+        let runs: Vec<RunUse> = state
+            .runs
+            .live()
+            .into_iter()
+            .map(|r| RunUse {
+                run: r.id,
+                consumer: r.consumer,
+                issue: r.issue,
+                footprint_bytes: r.footprint_bytes,
+            })
+            .collect();
+        let runs_bytes: u64 = runs.iter().map(|r| r.footprint_bytes).sum();
         let local = HostStatus {
             name: "local",
             runtime: measured.runtime(),
@@ -118,9 +132,9 @@ impl Status {
             } else {
                 CapacitySource::Measured
             },
-            used_bytes: prepare.as_ref().map_or(0, |p| p.reservation_bytes),
+            used_bytes: runs_bytes + prepare.as_ref().map_or(0, |p| p.reservation_bytes),
             prepare,
-            runs: Vec::new(),
+            runs,
             conditions,
         };
         Ok(Status {

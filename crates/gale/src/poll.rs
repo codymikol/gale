@@ -41,6 +41,7 @@ use crate::github::{
     self, GitHub, IssueRef, Lists, NativeBlocker, PollTarget, Polled, PolledIssue, PolledRepo,
     QueryError, Resolved,
 };
+use crate::runs::{Run, RunState, Runs};
 use crate::secrets::Secret;
 use crate::spindrift::Labels;
 
@@ -59,14 +60,18 @@ pub enum QueueKind {
     Recover,
 }
 
-/// A Queue item's status (R-RUN-1). Touch-gated and Stranded come with
-/// admission and Runs.
+/// A Queue item's status (R-RUN-1), or its live Run's state (R-WEB-3:
+/// rows are issues, and an issue being worked shows its Run). Touch-gated
+/// and Stranded come later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {
     Eligible,
     Recover,
     Blocked,
+    Starting,
+    Running,
+    Gating,
 }
 
 /// One issue in a Consumer's Queue.
@@ -81,6 +86,9 @@ pub struct Item {
     /// The open blockers, as the app names them: `#12`, `acme/web#6`.
     pub blockers: Vec<String>,
     pub updated_at: String,
+    /// The live Run working it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -90,6 +98,10 @@ pub struct Queue {
     /// When it was last polled; `None` before the first poll.
     pub polled_at: Option<String>,
     pub items: Vec<Item>,
+    /// Which poll this is, counting up across all Consumers: admission
+    /// launches an issue at most once per poll that shows it eligible.
+    #[serde(skip)]
+    pub poll: u64,
 }
 
 impl Queue {
@@ -98,7 +110,43 @@ impl Queue {
             consumer: consumer.to_owned(),
             polled_at: None,
             items: Vec::new(),
+            poll: 0,
         }
+    }
+
+    /// The Queue with each live Run shown on its issue, adding the issue
+    /// when the poll no longer lists it (spindrift swapped its label on
+    /// claiming it).
+    fn with_runs(mut self, live: &[Run]) -> Queue {
+        for run in live.iter().filter(|r| r.consumer == self.consumer) {
+            let status = match run.state {
+                RunState::Starting => ItemStatus::Starting,
+                RunState::Gating => ItemStatus::Gating,
+                _ => ItemStatus::Running,
+            };
+            let item = match self.items.iter_mut().find(|i| i.number == run.issue) {
+                Some(item) => item,
+                None => {
+                    self.items.push(Item {
+                        number: run.issue,
+                        title: run.title.clone(),
+                        kind: run.kind,
+                        status,
+                        reason: String::new(),
+                        blockers: Vec::new(),
+                        updated_at: run.created_at.clone(),
+                        run: None,
+                    });
+                    self.items.last_mut().expect("just pushed")
+                }
+            };
+            item.status = status;
+            item.reason = run.describe();
+            item.blockers.clear();
+            item.run = Some(run.id.clone());
+        }
+        self.items.sort_by_key(|i| i.number);
+        self
     }
 }
 
@@ -132,6 +180,8 @@ struct Memory {
     closed: HashSet<IssueRef>,
     /// When Unreachable Consumers are next checked; `None` for now.
     next_recheck: Option<Instant>,
+    /// Queues published so far, numbering each one's poll.
+    polls: u64,
 }
 
 struct Inner {
@@ -139,10 +189,14 @@ struct Inner {
     credential: Credential,
     consumers: Consumers,
     events: Events,
+    /// Live Runs show on their issues' rows.
+    runs: Runs,
     /// One poll at a time.
     running: tokio::sync::Mutex<()>,
     memory: Mutex<Memory>,
     changed: watch::Sender<u64>,
+    /// Ticks after every poll, for the admission pass (R-ADM-6).
+    polled: watch::Sender<u64>,
 }
 
 /// The poller. Cheap to clone.
@@ -166,6 +220,7 @@ impl Poller {
         credential: Credential,
         consumers: Consumers,
         events: Events,
+        runs: Runs,
     ) -> Poller {
         Poller {
             inner: Arc::new(Inner {
@@ -173,6 +228,7 @@ impl Poller {
                 credential,
                 consumers,
                 events,
+                runs,
                 running: tokio::sync::Mutex::new(()),
                 memory: Mutex::new(Memory {
                     queues: HashMap::new(),
@@ -183,8 +239,10 @@ impl Poller {
                     },
                     closed: HashSet::new(),
                     next_recheck: None,
+                    polls: 0,
                 }),
                 changed: watch::channel(0).0,
+                polled: watch::channel(0).0,
             }),
         }
     }
@@ -214,16 +272,32 @@ impl Poller {
         self.inner.memory.lock().unwrap().next_recheck = None;
     }
 
-    /// The Consumer's Queue as last polled.
+    /// The Consumer's Queue as last polled, with its live Runs shown.
     pub fn queue(&self, consumer: &str) -> Queue {
-        self.inner
+        let polled = self
+            .inner
             .memory
             .lock()
             .unwrap()
             .queues
             .get(consumer)
             .cloned()
-            .unwrap_or_else(|| Queue::empty(consumer))
+            .unwrap_or_else(|| Queue::empty(consumer));
+        polled.with_runs(&self.inner.runs.live_for(consumer))
+    }
+
+    /// Publishes the Consumer's Queue again, as its live Runs changed.
+    pub async fn republish(&self, consumer: &str) {
+        let queue = self.queue(consumer);
+        if let Err(ConsumersError::NotFound) = self.inner.consumers.get(consumer).await {
+            return;
+        }
+        self.inner.events.publish(Kind::Queue, consumer, &queue);
+    }
+
+    /// Ticks after every poll.
+    pub fn polls(&self) -> watch::Receiver<u64> {
+        self.inner.polled.subscribe()
     }
 
     /// How polling is going.
@@ -255,6 +329,12 @@ impl Poller {
     }
 
     async fn poll_once(&self) -> Vec<JoinHandle<()>> {
+        let fetches = self.poll_inner().await;
+        self.inner.polled.send_modify(|n| *n += 1);
+        fetches
+    }
+
+    async fn poll_inner(&self) -> Vec<JoinHandle<()>> {
         let _running = self.inner.running.lock().await;
         let mut fetches = Vec::new();
         let consumers = match self.inner.consumers.list().await {
@@ -438,6 +518,7 @@ impl Poller {
                         consumer: c.name.clone(),
                         polled_at: Some(polled_at.clone()),
                         items: Vec::new(),
+                        poll: 0,
                     })
                     .await;
                 }
@@ -533,6 +614,7 @@ impl Poller {
                 consumer: c.name.clone(),
                 polled_at: Some(polled_at.clone()),
                 items,
+                poll: 0,
             })
             .await;
         }
@@ -545,20 +627,22 @@ impl Poller {
         }
     }
 
-    async fn publish(&self, queue: Queue) {
+    async fn publish(&self, mut queue: Queue) {
         // A Consumer removed meanwhile keeps its tombstone.
         if let Err(ConsumersError::NotFound) = self.inner.consumers.get(&queue.consumer).await {
             return;
         }
+        {
+            let mut m = self.inner.memory.lock().unwrap();
+            m.polls += 1;
+            queue.poll = m.polls;
+            m.queues.insert(queue.consumer.clone(), queue.clone());
+        }
+        let live = self.inner.runs.live_for(&queue.consumer);
+        let shown = queue.with_runs(&live);
         self.inner
             .events
-            .publish(Kind::Queue, &queue.consumer, &queue);
-        self.inner
-            .memory
-            .lock()
-            .unwrap()
-            .queues
-            .insert(queue.consumer.clone(), queue);
+            .publish(Kind::Queue, &shown.consumer, &shown);
     }
 
     fn spawn_fetch(&self, name: String) -> JoinHandle<()> {
@@ -744,6 +828,7 @@ impl Planned {
             reason,
             blockers,
             updated_at: self.polled.updated_at,
+            run: None,
         }
     }
 }

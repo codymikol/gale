@@ -8,6 +8,7 @@ use axum::Router;
 use tokio::sync::broadcast;
 
 use crate::actor::Actor;
+use crate::admission::Admission;
 use crate::auth::{Guard, LOGIN_PATH, Token};
 use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
@@ -22,6 +23,7 @@ use crate::host::local::LocalHost;
 use crate::linux_builder::{self, LinuxBuilder};
 use crate::poll::{self, Poller};
 use crate::prepare::{self, Prepares};
+use crate::runs::{self, Runs};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
 use crate::store::Store;
@@ -47,6 +49,10 @@ pub struct AppState {
     pub poller: Poller,
     /// Whether the `local` Host can build Linux derivations (R-PRE-7).
     pub linux_builder: LinuxBuilder,
+    /// The Runs on the `local` Host (R-RUN-3, R-SUP-1 to R-SUP-4).
+    pub runs: Runs,
+    /// Launches what fits (R-ADM-1, R-ADM-6).
+    pub admission: Admission,
 }
 
 impl AppState {
@@ -78,6 +84,11 @@ pub struct Options {
     pub poll_every: Option<Duration>,
     /// How often gale checks the Host's Linux builder (R-PRE-7).
     pub builder_recheck: Duration,
+    /// How often gale looks at each live Run's directory.
+    pub observe_every: Duration,
+    /// Whether admission passes run on their own (after polls and Run
+    /// endings); `false` runs them only when asked ([`Admission::pass`]).
+    pub admit: bool,
 }
 
 impl Default for Options {
@@ -90,6 +101,8 @@ impl Default for Options {
             prepare_backoff: prepare::BACKOFF,
             poll_every: Some(poll::EVERY),
             builder_recheck: linux_builder::RECHECK_EVERY,
+            observe_every: runs::OBSERVE_EVERY,
+            admit: true,
         }
     }
 }
@@ -133,6 +146,8 @@ impl App {
             prepare_backoff,
             poll_every,
             builder_recheck,
+            observe_every,
+            admit,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -150,6 +165,7 @@ impl App {
         );
         let host: Arc<dyn Host> = Arc::new(LocalHost::new(
             data_dir.repos_dir(),
+            data_dir.runs_dir(),
             data_dir.askpass_path(),
             path,
         )?);
@@ -164,17 +180,37 @@ impl App {
             store.clone(),
             events.clone(),
             secrets.clone(),
-            host,
+            host.clone(),
             prepares.clone(),
             git_url,
+        );
+        let runs = Runs::new(
+            store.clone(),
+            events.clone(),
+            host,
+            secrets.clone(),
+            observe_every,
         );
         let poller = Poller::new(
             github,
             credential.clone(),
             consumers.clone(),
             events.clone(),
+            runs.clone(),
+        );
+        let meter = Meter::start(probe).await;
+        let admission = Admission::new(
+            store.clone(),
+            meter.clone(),
+            consumers.clone(),
+            poller.clone(),
+            prepares.clone(),
+            runs.clone(),
+            linux_builder.clone(),
         );
         let state = AppState {
+            runs,
+            admission,
             poller,
             store,
             events,
@@ -183,7 +219,7 @@ impl App {
             consumers,
             prepares,
             linux_builder,
-            meter: Meter::start(probe).await,
+            meter,
         };
         let first_start = first_start(&state).await?;
         state.refresh_status().await?;
@@ -193,6 +229,12 @@ impl App {
         state.linux_builder.start(builder_recheck);
         state.prepares.start().await?;
         state.consumers.start().await?;
+        tokio::spawn(follow_runs(state.clone(), state.runs.changes()));
+        tokio::spawn(follow_polls(state.clone()));
+        state.runs.start().await?;
+        if admit {
+            state.admission.start();
+        }
         tokio::spawn(remeasure(state.clone()));
         tokio::spawn(follow_credential(state.clone()));
         tokio::spawn(follow_poll(state.clone()));
@@ -336,6 +378,47 @@ async fn follow_prepares(state: AppState, mut changes: broadcast::Receiver<Strin
         if let Err(err) = state.refresh_status().await {
             tracing::error!(%err, "could not publish status");
         }
+    }
+}
+
+/// Follows every Run change: the Consumer's Queue shows its live Runs,
+/// `status` its Footprints, and a Run that ended frees Capacity for an
+/// admission pass (R-ADM-6).
+async fn follow_runs(state: AppState, mut changes: broadcast::Receiver<runs::Change>) {
+    loop {
+        let changed = match changes.recv().await {
+            Ok(change) => vec![change],
+            Err(broadcast::error::RecvError::Lagged(_)) => state
+                .consumers
+                .list()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| runs::Change {
+                    consumer: c.name,
+                    run: String::new(),
+                    ended: true,
+                })
+                .collect(),
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        for change in &changed {
+            state.poller.republish(&change.consumer).await;
+        }
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
+        if changed.iter().any(|c| c.ended) {
+            state.admission.kick();
+        }
+    }
+}
+
+/// An admission pass after every poll (R-ADM-6).
+async fn follow_polls(state: AppState) {
+    let mut polls = state.poller.polls();
+    while polls.changed().await.is_ok() {
+        state.admission.kick();
     }
 }
 

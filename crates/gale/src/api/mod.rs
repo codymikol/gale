@@ -22,6 +22,7 @@ use crate::status::Status;
 
 mod consumers;
 mod credential;
+mod runs;
 mod secrets;
 
 pub fn router() -> Router<AppState> {
@@ -33,6 +34,7 @@ pub fn router() -> Router<AppState> {
         .merge(consumers::router())
         .merge(secrets::router())
         .merge(credential::router())
+        .merge(runs::router())
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
 }

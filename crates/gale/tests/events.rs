@@ -239,5 +239,12 @@ async fn an_id_from_before_a_restart_gets_reset() {
     let mut stream = connect(&gale, Some(1_000_000)).await;
 
     assert_eq!(stream.next_event().await.event.as_deref(), Some("reset"));
-    assert_eq!(stream.next_event().await.event.as_deref(), Some("status"));
+    // Then everything, by id: `status` may have been republished after
+    // `secrets` (the Linux builder check finishing), so it is not always
+    // first.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(stream.next_event().await.event.unwrap_or_default());
+    }
+    assert!(seen.iter().any(|e| e == "status"), "{seen:?}");
 }

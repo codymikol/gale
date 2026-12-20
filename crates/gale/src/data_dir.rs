@@ -46,6 +46,12 @@ impl DataDir {
         self.root.join("repos")
     }
 
+    /// `<data-dir>/runs/`, which holds the `local` Host's Run directories,
+    /// `runs/<run-id>` (R-STO-2).
+    pub fn runs_dir(&self) -> PathBuf {
+        self.root.join("runs")
+    }
+
     /// `<data-dir>/git-askpass`, the `GIT_ASKPASS` helper that hands git the
     /// Forge credential from its environment (R-CON-5). It holds no secret.
     pub fn askpass_path(&self) -> PathBuf {

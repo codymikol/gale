@@ -19,9 +19,13 @@ use tokio::process::Command;
 
 use super::{
     Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, Inspected, LOCAL,
-    PrepareFailure, PrepareSpec,
+    LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
 };
 use crate::spindrift;
+
+mod run;
+
+pub use run::process_start;
 
 /// How long one `nix eval` of Prepare may take.
 const EVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -39,27 +43,38 @@ esac\n";
 
 pub struct LocalHost {
     repos: PathBuf,
+    /// Where Run directories live (R-STO-2).
+    runs: PathBuf,
     askpass: PathBuf,
     /// The `PATH` git runs with.
     path: OsString,
 }
 
 impl LocalHost {
-    /// A Host keeping Clones under `repos`, writing its askpass helper to
-    /// `askpass` (no secret goes in it), and running git with `path`.
-    pub fn new(repos: PathBuf, askpass: PathBuf, path: OsString) -> io::Result<LocalHost> {
+    /// A Host keeping Clones under `repos` and Run directories under
+    /// `runs`, writing its askpass helper to `askpass` (no secret goes in
+    /// it), and running git, nix and Runs with `path`.
+    pub fn new(
+        repos: PathBuf,
+        runs: PathBuf,
+        askpass: PathBuf,
+        path: OsString,
+    ) -> io::Result<LocalHost> {
         std::fs::create_dir_all(&repos)?;
+        std::fs::create_dir_all(&runs)?;
         // Flakerefs need an absolute path.
         let repos = std::path::absolute(&repos)?;
+        let runs = std::path::absolute(&runs)?;
         write_askpass(&askpass)?;
         Ok(LocalHost {
             repos,
+            runs,
             askpass,
             path,
         })
     }
 
-    fn clone_dir(&self, consumer: &str) -> PathBuf {
+    pub(super) fn clone_dir(&self, consumer: &str) -> PathBuf {
         self.repos.join(consumer)
     }
 
@@ -456,6 +471,26 @@ impl Host for LocalHost {
                 )))
             }
         })
+    }
+
+    fn launch(&self, spec: LaunchSpec) -> HostFuture<'_, Result<RunProcess, HostFailure>> {
+        Box::pin(self.launch_now(spec))
+    }
+
+    fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, io::Result<Observed>> {
+        Box::pin(async move { self.observe_now(&run, offset) })
+    }
+
+    fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput> {
+        Box::pin(async move { self.run_output_now(run) })
+    }
+
+    fn dispatch_reason<'a>(
+        &'a self,
+        consumer: &'a str,
+        record_id: &'a str,
+    ) -> HostFuture<'a, Option<String>> {
+        Box::pin(self.dispatch_reason_now(consumer, record_id))
     }
 }
 

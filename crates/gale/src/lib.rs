@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod actor;
+pub mod admission;
 pub mod api;
 pub mod app;
 pub mod auth;
@@ -20,6 +21,7 @@ pub mod linux_builder;
 pub mod poll;
 pub mod prepare;
 pub mod report;
+pub mod runs;
 pub mod secrets;
 pub mod server;
 pub mod settings;

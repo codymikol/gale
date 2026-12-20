@@ -1,0 +1,945 @@
+//! **Runs**: gale's unit of work (R-RUN-3, R-SUP-1 to R-SUP-4, ADR 0006).
+//!
+//! # The Run model
+//!
+//! A Run is one issue of one Consumer, worked under one Kind by one
+//! spindrift child pinned to the Consumer's newest Prepared revision. Its
+//! row in `runs` is kept forever; its id is a ULID, which also names its
+//! directory on the Host. Its [`RunState`]:
+//!
+//! ```text
+//! starting ──► running ──► gating ──► settled(complete | failed | recoverable | ambiguous)
+//!    │            └ phase: initial, fix-pass-N, conflict-resolve (from `box` records)
+//!    ├──► declined        (exit 0 or 3 before any Box: spindrift would not take it)
+//!    └──► startup_failed  (any other exit before a Box; labelling it is #46)
+//! any live ──► cancelled (exit 7) | lost (wrapper gone with no exit_code,
+//!                                       or exit after a Box with no `settled`)
+//! ```
+//!
+//! gale owns `starting` and every ending that is not `settled`; it observes
+//! `running` (a `box` record), `gating` (a `ci_wait` record, or a `recover`
+//! box) and the outcome (the `settled` record) from the fd-3 report. The
+//! outcome never comes from the exit code. The state stays live until the
+//! Run's `exit_code` exists, so a Run counts against Capacity until its
+//! process is gone. A failed, recoverable or ambiguous outcome takes its
+//! reason from the Dispatch Record named by `record_id`, else the
+//! `settled` note.
+//!
+//! # Supervision
+//!
+//! [`Runs::launch`] resolves the Secrets the Run needs, records the Run as
+//! `starting`, and hands the Host a fully resolved [`LaunchSpec`]. A
+//! supervisor task per live Run then calls [`Host::observe`] every
+//! `observe_every`: it reads `exit_code` first, then `report.jsonl` from
+//! the saved offset through a [`Tail`], applies the records, and saves the
+//! offset. On startup, [`Runs::start`] supervises every live Run again from
+//! its saved offset, so exit detection is the same before and after a
+//! restart.
+//!
+//! Every change is published as a `run` snapshot and announced on
+//! [`Runs::changes`] with the Consumer's name, which app.rs turns into a
+//! Queue republish, a `status` refresh and (when a Run ended) an admission
+//! pass.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::{OptionalExtension, Row, params};
+use serde::Serialize;
+use tokio::sync::broadcast;
+
+use crate::actions::{self, NewAction};
+use crate::actor::Actor;
+use crate::consumers::{ASSUMED_MEMORY_LIMIT, FORGE_SECRET};
+use crate::events::{Events, Kind};
+use crate::host::{Host, HostFailure, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess};
+use crate::poll::QueueKind;
+use crate::prepare::PreparedRevision;
+use crate::report::{Record, SettledState, Tail};
+use crate::secrets::{Name, Scope, Secret, Secrets, SecretsError};
+use crate::spindrift;
+use crate::store::{Store, StoreError};
+
+/// How often a live Run's directory is looked at.
+pub const OBSERVE_EVERY: Duration = Duration::from_secs(1);
+
+/// The most Runs one `GET /api/runs` page holds.
+pub const MAX_PAGE: u32 = 200;
+
+/// A Run's state (R-RUN-3). Overlays (stopping, cancelling) come with the
+/// Run controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Starting,
+    Running,
+    Gating,
+    Settled,
+    Declined,
+    StartupFailed,
+    Cancelled,
+    Lost,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunState::Starting => "starting",
+            RunState::Running => "running",
+            RunState::Gating => "gating",
+            RunState::Settled => "settled",
+            RunState::Declined => "declined",
+            RunState::StartupFailed => "startup_failed",
+            RunState::Cancelled => "cancelled",
+            RunState::Lost => "lost",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<RunState> {
+        Some(match text {
+            "starting" => RunState::Starting,
+            "running" => RunState::Running,
+            "gating" => RunState::Gating,
+            "settled" => RunState::Settled,
+            "declined" => RunState::Declined,
+            "startup_failed" => RunState::StartupFailed,
+            "cancelled" => RunState::Cancelled,
+            "lost" => RunState::Lost,
+            _ => return None,
+        })
+    }
+
+    /// Whether the Run's process is still going and counts against
+    /// Capacity.
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            RunState::Starting | RunState::Running | RunState::Gating
+        )
+    }
+}
+
+pub fn kind_str(kind: QueueKind) -> &'static str {
+    match kind {
+        QueueKind::Dispatch => "dispatch",
+        QueueKind::Research => "research",
+        QueueKind::Recover => "recover",
+    }
+}
+
+fn parse_kind(text: &str) -> QueueKind {
+    match text {
+        "research" => QueueKind::Research,
+        "recover" => QueueKind::Recover,
+        _ => QueueKind::Dispatch,
+    }
+}
+
+/// The `run` snapshot (R-API-1) and `GET /api/runs/{id}`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Run {
+    pub id: String,
+    /// The Consumer's name; kept after the Consumer is removed (R-CON-7).
+    pub consumer: String,
+    pub host: String,
+    pub kind: QueueKind,
+    pub issue: u64,
+    /// The issue's title when gale picked it.
+    pub title: String,
+    /// The Prepared revision the Run is pinned to.
+    pub sha: String,
+    /// Who launched it.
+    pub actor: Actor,
+    pub footprint_bytes: u64,
+    pub state: RunState,
+    /// The word a row shows (R-WEB-3): the outcome once settled, else the
+    /// state.
+    pub status: &'static str,
+    /// Whether the Run's process is still going.
+    pub live: bool,
+    /// The current Box pass: `initial`, `fix-pass-N`, `conflict-resolve`.
+    pub phase: Option<String>,
+    /// The `settled` record's state.
+    pub outcome: Option<SettledState>,
+    /// Why it ended as it did, as a sentence.
+    pub reason: Option<String>,
+    pub pr_url: Option<String>,
+    /// The Dispatch Record spindrift keeps for it.
+    pub record_id: Option<String>,
+    /// spindrift's exit status, once it exited.
+    pub exit_code: Option<i32>,
+    pub created_at: String,
+    pub ended_at: Option<String>,
+    /// Whether a `box` record was seen: spindrift claimed the issue.
+    #[serde(skip)]
+    pub boxed: bool,
+    #[serde(skip)]
+    pub report_offset: u64,
+    #[serde(skip)]
+    pub process: Option<RunProcess>,
+}
+
+impl Run {
+    fn refresh_status(&mut self) {
+        self.live = self.state.is_live();
+        self.status = match (self.state, self.outcome) {
+            (RunState::Settled, Some(o)) => o.as_str(),
+            (s, _) => s.as_str(),
+        };
+    }
+
+    /// The row's second line for a live Run.
+    pub fn describe(&self) -> String {
+        let phase = self
+            .phase
+            .as_deref()
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        match self.state {
+            RunState::Starting => "Starting: spindrift is being launched.".into(),
+            RunState::Running => format!("Running{phase}: spindrift's Box is working on it."),
+            RunState::Gating => match &self.pr_url {
+                Some(pr) => format!("Gating: waiting on CI for {pr}."),
+                None => "Gating: spindrift is landing its work.".into(),
+            },
+            _ => self.reason.clone().unwrap_or_default(),
+        }
+    }
+}
+
+const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
+     state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
+     wrapper_start, report_offset, exit_code, created_at, ended_at";
+
+fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
+    let state: String = row.get(9)?;
+    let outcome: Option<String> = row.get(11)?;
+    let wrapper_pid: Option<u32> = row.get(18)?;
+    let mut run = Run {
+        id: row.get(0)?,
+        consumer: row.get(1)?,
+        host: row.get(2)?,
+        kind: parse_kind(&row.get::<_, String>(3)?),
+        issue: row.get::<_, i64>(4)? as u64,
+        title: row.get(5)?,
+        sha: row.get(6)?,
+        actor: Actor::parse(&row.get::<_, String>(7)?).unwrap_or(Actor::Gale),
+        footprint_bytes: row.get::<_, i64>(8)? as u64,
+        state: RunState::parse(&state).unwrap_or(RunState::Lost),
+        status: "",
+        live: false,
+        phase: row.get(10)?,
+        outcome: outcome.as_deref().and_then(SettledState::parse),
+        reason: row.get(12)?,
+        pr_url: row.get(13)?,
+        record_id: row.get(14)?,
+        boxed: row.get(15)?,
+        process: wrapper_pid
+            .map(|wrapper_pid| -> rusqlite::Result<RunProcess> {
+                Ok(RunProcess {
+                    run: row.get(0)?,
+                    pid: row.get(16)?,
+                    pid_start: row.get(17)?,
+                    wrapper_pid,
+                    wrapper_start: row.get(19)?,
+                })
+            })
+            .transpose()?,
+        report_offset: row.get::<_, i64>(20)? as u64,
+        exit_code: row.get(21)?,
+        created_at: row.get(22)?,
+        ended_at: row.get(23)?,
+    };
+    run.refresh_status();
+    Ok(run)
+}
+
+/// What [`Runs::launch`] needs to know about the pick.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub consumer: String,
+    pub kind: QueueKind,
+    pub issue: u64,
+    pub title: String,
+    pub prepared: PreparedRevision,
+    pub footprint_bytes: u64,
+    pub actor: Actor,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunsError {
+    #[error("no such Run")]
+    NotFound,
+    /// A Secret the Run needs did not resolve (R-SEC-3): nothing launched.
+    #[error("{0}")]
+    SecretsUnavailable(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Secrets(#[from] SecretsError),
+}
+
+/// A filter for `GET /api/runs`.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub consumer: Option<String>,
+    /// A state or a status word (`settled`, `complete`, `running`…).
+    pub state: Option<String>,
+    pub kind: Option<String>,
+    /// Only Runs older than this id (the cursor).
+    pub before: Option<String>,
+    pub limit: u32,
+}
+
+/// A change to a Run, announced on [`Runs::changes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub consumer: String,
+    pub run: String,
+    /// The Run ended with this change.
+    pub ended: bool,
+}
+
+struct Inner {
+    store: Store,
+    events: Events,
+    host: Arc<dyn Host>,
+    secrets: Secrets,
+    observe_every: Duration,
+    /// Every live Run, by id.
+    live: Mutex<HashMap<String, Run>>,
+    /// The Secret names each live Run was given, dropped from the cache on
+    /// an ending that looks like an auth failure (R-SEC-2).
+    resolved: Mutex<HashMap<String, Vec<Name>>>,
+    /// Held while launching, and while a Consumer is removed, so no Run
+    /// starts for a Consumer on its way out.
+    launching: tokio::sync::Mutex<()>,
+    changes: broadcast::Sender<Change>,
+}
+
+/// Every Run on the `local` Host. Cheap to clone.
+#[derive(Clone)]
+pub struct Runs {
+    inner: Arc<Inner>,
+}
+
+impl Runs {
+    pub fn new(
+        store: Store,
+        events: Events,
+        host: Arc<dyn Host>,
+        secrets: Secrets,
+        observe_every: Duration,
+    ) -> Runs {
+        Runs {
+            inner: Arc::new(Inner {
+                store,
+                events,
+                host,
+                secrets,
+                observe_every,
+                live: Mutex::default(),
+                resolved: Mutex::default(),
+                launching: tokio::sync::Mutex::new(()),
+                changes: broadcast::channel(1024).0,
+            }),
+        }
+    }
+
+    /// Supervises every live Run again (adoption, ADR 0006). A Run that
+    /// never got as far as a process is Lost.
+    pub async fn start(&self) -> Result<(), StoreError> {
+        let live: Vec<Run> = self
+            .inner
+            .store
+            .call(|conn| {
+                conn.prepare(&format!(
+                    "SELECT {COLUMNS} FROM runs WHERE state IN ('starting', 'running', 'gating') \
+                     ORDER BY id"
+                ))?
+                .query_map([], from_row)?
+                .collect()
+            })
+            .await?;
+        for run in live {
+            self.inner
+                .live
+                .lock()
+                .unwrap()
+                .insert(run.id.clone(), run.clone());
+            self.publish(&run);
+            match run.process.clone() {
+                Some(process) => self.supervise(run.id.clone(), process, run.report_offset),
+                None => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        this.end(
+                            &run.id,
+                            RunState::Lost,
+                            Some("gale stopped before it finished launching this Run.".to_owned()),
+                            None,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every change, as it happens.
+    pub fn changes(&self) -> broadcast::Receiver<Change> {
+        self.inner.changes.subscribe()
+    }
+
+    /// Holds off launches until dropped (Consumer removal, admission).
+    pub async fn hold_launches(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.launching.lock().await
+    }
+
+    /// Every live Run, oldest first.
+    pub fn live(&self) -> Vec<Run> {
+        let mut out: Vec<Run> = self.inner.live.lock().unwrap().values().cloned().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// The Consumer's live Runs, oldest first.
+    pub fn live_for(&self, consumer: &str) -> Vec<Run> {
+        self.live()
+            .into_iter()
+            .filter(|r| r.consumer == consumer)
+            .collect()
+    }
+
+    /// The live Runs' Footprints, added up.
+    pub fn used_bytes(&self) -> u64 {
+        self.live().iter().map(|r| r.footprint_bytes).sum()
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Run, RunsError> {
+        if let Some(run) = self.inner.live.lock().unwrap().get(id) {
+            return Ok(run.clone());
+        }
+        let id = id.to_owned();
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.query_row(
+                    &format!("SELECT {COLUMNS} FROM runs WHERE id = ?1"),
+                    [id],
+                    from_row,
+                )
+                .optional()
+            })
+            .await?
+            .ok_or(RunsError::NotFound)
+    }
+
+    /// Runs matching `filter`, newest first.
+    pub async fn list(&self, filter: Filter) -> Result<Vec<Run>, RunsError> {
+        let limit = filter.limit.clamp(1, MAX_PAGE);
+        let runs = self
+            .inner
+            .store
+            .call(move |conn| {
+                let mut sql = format!("SELECT {COLUMNS} FROM runs WHERE 1 = 1");
+                let mut args: Vec<String> = Vec::new();
+                if let Some(c) = filter.consumer {
+                    args.push(c);
+                    sql.push_str(&format!(" AND consumer = ?{}", args.len()));
+                }
+                if let Some(s) = filter.state {
+                    args.push(s);
+                    sql.push_str(&format!(
+                        " AND (state = ?{n} OR (state = 'settled' AND outcome = ?{n}))",
+                        n = args.len()
+                    ));
+                }
+                if let Some(k) = filter.kind {
+                    args.push(k);
+                    sql.push_str(&format!(" AND kind = ?{}", args.len()));
+                }
+                if let Some(b) = filter.before {
+                    args.push(b);
+                    sql.push_str(&format!(" AND id < ?{}", args.len()));
+                }
+                sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
+                conn.prepare(&sql)?
+                    .query_map(rusqlite::params_from_iter(args), from_row)?
+                    .collect::<rusqlite::Result<Vec<Run>>>()
+            })
+            .await?;
+        // A live Run's freshest state is in memory.
+        let live = self.inner.live.lock().unwrap();
+        Ok(runs
+            .into_iter()
+            .map(|r| live.get(&r.id).cloned().unwrap_or(r))
+            .collect())
+    }
+
+    /// Launches `launch` (R-SUP-1). The caller holds
+    /// [`Runs::hold_launches`]. Fails only when a Secret it needs does not
+    /// resolve, or on a store error; a Host that cannot launch it ends the
+    /// Run `startup_failed`.
+    pub async fn launch(&self, launch: Launch) -> Result<Run, RunsError> {
+        let (env, unset, names) = self.resolve(&launch.prepared).await?;
+        let id = ulid();
+        let host = self.inner.host.name();
+        let row = {
+            let l = launch.clone();
+            let id = id.clone();
+            self.inner
+                .store
+                .call(move |conn| {
+                    conn.query_row(
+                        &format!(
+                            "INSERT INTO runs (id, consumer, host, kind, issue, title, sha, actor, \
+                             footprint_bytes, state) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting') \
+                             RETURNING {COLUMNS}"
+                        ),
+                        params![
+                            id,
+                            l.consumer,
+                            host,
+                            kind_str(l.kind),
+                            l.issue as i64,
+                            l.title,
+                            l.prepared.sha,
+                            l.actor.as_str(),
+                            l.footprint_bytes as i64
+                        ],
+                        from_row,
+                    )
+                })
+                .await?
+        };
+        self.inner
+            .live
+            .lock()
+            .unwrap()
+            .insert(id.clone(), row.clone());
+        self.inner
+            .resolved
+            .lock()
+            .unwrap()
+            .insert(id.clone(), names);
+        self.publish(&row);
+        self.announce(&row, false);
+        actions::record(
+            &self.inner.store,
+            NewAction {
+                actor: launch.actor,
+                consumer: Some(launch.consumer.clone()),
+                issue: Some(launch.issue),
+                run: Some(id.clone()),
+                what: "launch".into(),
+                detail: format!(
+                    "Launched {} of #{} at {}.",
+                    kind_str(launch.kind),
+                    launch.issue,
+                    short(&launch.prepared.sha)
+                ),
+            },
+        )
+        .await?;
+
+        let spec = LaunchSpec {
+            run: id.clone(),
+            consumer: launch.consumer.clone(),
+            sha: launch.prepared.sha.clone(),
+            args: spindrift::launch_args(
+                kind_str(launch.kind),
+                launch.issue,
+                launch.prepared.memory_limit_bytes,
+            ),
+            env,
+            unset,
+        };
+        match self.inner.host.launch(spec).await {
+            Ok(process) => {
+                let p = process.clone();
+                let rid = id.clone();
+                self.inner
+                    .store
+                    .call(move |conn| {
+                        conn.execute(
+                            "UPDATE runs SET pid = ?1, pid_start = ?2, wrapper_pid = ?3, \
+                             wrapper_start = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                             WHERE id = ?5",
+                            params![p.pid, p.pid_start, p.wrapper_pid, p.wrapper_start, rid],
+                        )
+                    })
+                    .await?;
+                if let Some(run) = self.inner.live.lock().unwrap().get_mut(&id) {
+                    run.process = Some(process.clone());
+                }
+                tracing::info!(run = %id, consumer = %launch.consumer, issue = launch.issue, "launched a Run");
+                self.supervise(id.clone(), process, 0);
+            }
+            Err(HostFailure(why)) => {
+                tracing::warn!(run = %id, reason = %why, "could not launch a Run");
+                self.end(
+                    &id,
+                    RunState::StartupFailed,
+                    Some(format!("gale could not launch spindrift: {why}")),
+                    None,
+                )
+                .await;
+            }
+        }
+        self.get(&id).await
+    }
+
+    /// The Run's Secret env (R-SEC-2): the Driver's credential and the
+    /// gale-wide `GH_TOKEN`, each only if it is set; the names to keep out
+    /// of the environment (the knobs, every candidate gale did not resolve,
+    /// and every `<NAME>_CMD`, since gale never uses spindrift's `_CMD`);
+    /// and the names resolved.
+    async fn resolve(
+        &self,
+        prepared: &PreparedRevision,
+    ) -> Result<(Vec<(String, Secret)>, Vec<String>, Vec<Name>), RunsError> {
+        let mut env = Vec::new();
+        let mut unset: Vec<String> = prepared.knobs.clone();
+        let mut names = Vec::new();
+        let wanted = std::iter::once(FORGE_SECRET).chain(
+            spindrift::driver_credentials(&prepared.driver)
+                .iter()
+                .copied(),
+        );
+        for wanted in wanted {
+            let name = Name::parse(wanted).expect("a valid name");
+            unset.push(format!("{wanted}_CMD"));
+            match self.inner.secrets.resolve(&Scope::Gale, &name).await {
+                Ok(Ok(value)) => {
+                    env.push((wanted.to_owned(), value));
+                    names.push(name);
+                }
+                Ok(Err(failure)) => {
+                    return Err(RunsError::SecretsUnavailable(format!(
+                        "The Secret {wanted} did not resolve: {failure}."
+                    )));
+                }
+                Err(SecretsError::NotFound) => unset.push(wanted.to_owned()),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok((env, unset, names))
+    }
+
+    fn supervise(&self, id: String, process: RunProcess, offset: u64) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut tail = Tail::new(offset);
+            loop {
+                let observed = match this
+                    .inner
+                    .host
+                    .observe(process.clone(), tail.offset())
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(err) => {
+                        tracing::warn!(run = %id, %err, "could not look at a Run");
+                        tokio::time::sleep(this.inner.observe_every).await;
+                        continue;
+                    }
+                };
+                let more = observed.report.len() >= OBSERVE_LIMIT;
+                if let Err(err) = this.take(&id, &mut tail, &observed).await {
+                    tracing::error!(run = %id, %err, "could not record a Run");
+                }
+                if more {
+                    continue;
+                }
+                if let Some(code) = observed.exit_code {
+                    this.exited(&id, code).await;
+                    return;
+                }
+                if observed.gone {
+                    this.end(
+                        &id,
+                        RunState::Lost,
+                        Some(
+                            "Its process is gone and it left no exit status: gale cannot tell \
+                             how it ended."
+                                .to_owned(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+                tokio::time::sleep(this.inner.observe_every).await;
+            }
+        });
+    }
+
+    /// Applies newly read report records and saves the offset.
+    async fn take(&self, id: &str, tail: &mut Tail, observed: &Observed) -> Result<(), StoreError> {
+        let before = tail.offset();
+        let records = tail.feed(&observed.report);
+        if tail.offset() == before {
+            return Ok(());
+        }
+        let updated = {
+            let mut live = self.inner.live.lock().unwrap();
+            let Some(run) = live.get_mut(id) else {
+                return Ok(());
+            };
+            for record in records {
+                apply(run, record);
+            }
+            run.report_offset = tail.offset();
+            run.refresh_status();
+            run.clone()
+        };
+        self.save(&updated).await?;
+        if self.publish(&updated) {
+            self.announce(&updated, false);
+        }
+        Ok(())
+    }
+
+    /// Settles a Run whose `exit_code` appeared (R-SUP-3): the outcome from
+    /// the `settled` record, never from the code.
+    async fn exited(&self, id: &str, code: i32) {
+        let Some(run) = self.inner.live.lock().unwrap().get(id).cloned() else {
+            return;
+        };
+        let output = self.inner.host.run_output(id).await;
+        let said = output
+            .stderr
+            .clone()
+            .or(output.stdout.clone())
+            .map(|l| format!(": {l}"))
+            .unwrap_or_else(|| ".".into());
+        let (state, reason) = match run.outcome {
+            Some(SettledState::Complete) => (RunState::Settled, None),
+            Some(_) => {
+                let recorded = match &run.record_id {
+                    Some(rid) => self.inner.host.dispatch_reason(&run.consumer, rid).await,
+                    None => None,
+                };
+                (RunState::Settled, recorded.or(run.reason.clone()))
+            }
+            None if !run.boxed && (code == 0 || code == 3) => (
+                RunState::Declined,
+                Some(format!(
+                    "spindrift did not take #{} (exit {code}){said}",
+                    run.issue
+                )),
+            ),
+            None if code == 7 => (
+                RunState::Cancelled,
+                Some("spindrift was stopped by a signal (exit 7).".to_owned()),
+            ),
+            None if run.boxed => (
+                RunState::Lost,
+                Some(format!(
+                    "spindrift exited {code} after starting a Box, without settling #{}{said}",
+                    run.issue
+                )),
+            ),
+            None => (
+                RunState::StartupFailed,
+                Some(format!(
+                    "spindrift exited {code} before starting a Box{said}"
+                )),
+            ),
+        };
+        if matches!(state, RunState::StartupFailed | RunState::Lost)
+            && [&output.stderr, &output.stdout]
+                .into_iter()
+                .flatten()
+                .any(|l| looks_like_auth_failure(l))
+        {
+            let names = self.inner.resolved.lock().unwrap().get(id).cloned();
+            for name in names.unwrap_or_default() {
+                tracing::info!(run = %id, secret = %name, "dropping a cached Secret after an auth failure");
+                self.inner.secrets.forget(&Scope::Gale, &name);
+            }
+        }
+        self.end(id, state, reason, Some(code)).await;
+    }
+
+    /// Ends a live Run.
+    async fn end(&self, id: &str, state: RunState, reason: Option<String>, code: Option<i32>) {
+        let Some(mut run) = self.inner.live.lock().unwrap().get(id).cloned() else {
+            return;
+        };
+        run.state = state;
+        run.reason = reason;
+        run.exit_code = code;
+        run.refresh_status();
+        let rid = run.id.clone();
+        let ended_at = self
+            .inner
+            .store
+            .call(move |conn| {
+                conn.query_row(
+                    "UPDATE runs SET ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE id = ?1 RETURNING ended_at",
+                    [rid],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .await;
+        match ended_at {
+            Ok(at) => run.ended_at = Some(at),
+            Err(err) => tracing::error!(run = %id, %err, "could not record a Run's end"),
+        }
+        if let Err(err) = self.save(&run).await {
+            tracing::error!(run = %id, %err, "could not record a Run's end");
+        }
+        self.inner.live.lock().unwrap().remove(id);
+        self.inner.resolved.lock().unwrap().remove(id);
+        tracing::info!(run = %id, state = run.status, "a Run ended");
+        self.publish(&run);
+        self.announce(&run, true);
+    }
+
+    async fn save(&self, run: &Run) -> Result<(), StoreError> {
+        let r = run.clone();
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE runs SET state = ?1, phase = ?2, outcome = ?3, reason = ?4, \
+                     pr_url = ?5, record_id = ?6, boxed = ?7, report_offset = ?8, exit_code = ?9, \
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?10",
+                    params![
+                        r.state.as_str(),
+                        r.phase,
+                        r.outcome.map(SettledState::as_str),
+                        r.reason,
+                        r.pr_url,
+                        r.record_id,
+                        r.boxed,
+                        r.report_offset as i64,
+                        r.exit_code,
+                        r.id
+                    ],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Publishes the Run's snapshot; whether it changed.
+    fn publish(&self, run: &Run) -> bool {
+        self.inner.events.publish(Kind::Run, &run.id, run).is_some()
+    }
+
+    fn announce(&self, run: &Run, ended: bool) {
+        let _ = self.inner.changes.send(Change {
+            consumer: run.consumer.clone(),
+            run: run.id.clone(),
+            ended,
+        });
+    }
+}
+
+/// Applies one report record to a live Run.
+fn apply(run: &mut Run, record: Record) {
+    match record {
+        Record::Box {
+            issue,
+            phase,
+            record_id,
+            ..
+        } if issue == run.issue => {
+            run.boxed = true;
+            run.state = if phase == "recover" {
+                RunState::Gating
+            } else {
+                RunState::Running
+            };
+            run.phase = Some(phase);
+            if record_id.is_some() {
+                run.record_id = record_id;
+            }
+        }
+        Record::CiWait { issue, pr_url } if issue == run.issue => {
+            run.state = RunState::Gating;
+            if pr_url.is_some() {
+                run.pr_url = pr_url;
+            }
+        }
+        Record::Settled {
+            issue,
+            state,
+            note,
+            pr_url,
+            record_id,
+        } if issue == run.issue => {
+            run.outcome = Some(state);
+            run.reason = note;
+            if pr_url.is_some() {
+                run.pr_url = pr_url;
+            }
+            if record_id.is_some() {
+                run.record_id = record_id;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a Run's last output line looks like a credential was refused,
+/// so the Secrets it was given are resolved afresh next time (R-SEC-2).
+pub fn looks_like_auth_failure(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    [
+        "bad credentials",
+        "401",
+        "unauthorized",
+        "authentication failed",
+        "authentication_error",
+        "invalid api key",
+        "invalid x-api-key",
+        "oauth token has expired",
+        "invalid bearer token",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+}
+
+/// The footprint a Prepared revision's Runs take (R-ADM-1).
+pub fn footprint(prepared: &PreparedRevision, overhead: u64) -> u64 {
+    prepared
+        .memory_limit_bytes
+        .unwrap_or(ASSUMED_MEMORY_LIMIT)
+        .saturating_add(overhead)
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
+
+/// A new ULID (R-STO-4): 48 bits of milliseconds and 80 random bits, in
+/// Crockford base32. Ids made in the same millisecond increase.
+pub fn ulid() -> String {
+    static LAST: Mutex<(u64, u128)> = Mutex::new((0, 0));
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let (ms, random) = {
+        let mut last = LAST.lock().unwrap();
+        *last = if ms <= last.0 {
+            (last.0, last.1 + 1)
+        } else {
+            (ms, rand::random::<u128>() & ((1u128 << 79) - 1))
+        };
+        *last
+    };
+    let value: u128 = ((ms as u128) << 80) | (random & ((1u128 << 80) - 1));
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    (0..26)
+        .rev()
+        .map(|i| ALPHABET[((value >> (i * 5)) & 31) as usize] as char)
+        .collect()
+}

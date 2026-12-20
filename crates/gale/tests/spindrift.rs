@@ -244,7 +244,11 @@ fn an_issue_route_adds_labels_every_dispatch_issue_must_carry() {
     doc["settings"]["ISSUE_ROUTE"] = " label=orders-api , label = team-b".into();
     let input = RunInput::parse(&doc).unwrap();
     assert_eq!(input.labels.route, vec!["orders-api", "team-b"]);
-    assert!(input.labels.on_route(&["agent-ready", "team-b", "orders-api"]));
+    assert!(
+        input
+            .labels
+            .on_route(&["agent-ready", "team-b", "orders-api"])
+    );
     assert!(!input.labels.on_route(&["agent-ready", "orders-api"]));
 }
 

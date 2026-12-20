@@ -40,6 +40,20 @@ case "$*" in
     exit 0 ;;
 esac
 case "$*" in
+  *" run "*"-- dispatch "*)
+    issue=$(printf '%s\n' "$*" | sed -n 's/.*-- dispatch \([0-9]*\).*/\1/p')
+    printf 'launch %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$bin/nix.log"
+    fd3=not-pipe; [ -p /dev/fd/3 ] && fd3=pipe
+    printf 'launch-env %s cwd=%s fd3=%s report_fd=%s gh_token=%s max_parallel=%s gh_token_cmd=%s\n' \
+      "$issue" "$PWD" "$fd3" "${SPINDRIFT_REPORT_FD:-}" "${GH_TOKEN:+set}" "${MAX_PARALLEL:-unset}" \
+      "${GH_TOKEN_CMD:-unset}" >> "$bin/nix.log"
+    export FAKE_BIN="$bin" FAKE_ISSUE="$issue"
+    if [ -f "$bin/dispatch" ]; then exec /bin/sh "$bin/dispatch" "$@"; fi
+    printf '{"event":"box","issue":"%s","phase":"initial","record_id":"r-%s"}\n' "$issue" "$issue" >&3
+    printf '{"event":"settled","issue":"%s","state":"complete","record_id":"r-%s"}\n' "$issue" "$issue" >&3
+    exit 0 ;;
+esac
+case "$*" in
   *" eval "*release-please-manifest*) what=release ;;
   *" eval "*launcher-run-input*) what=input ;;
   *" run "*"-- build"*) what=build ;;
@@ -72,6 +86,17 @@ pub fn fake_nix(bin: &Path) {
     let nix = bin.join("nix");
     std::fs::write(&nix, SCRIPT).unwrap();
     std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Makes every launched Run run `script` (with `/bin/sh`) in place of the
+/// default, which reports a Box and a `complete` settle and exits 0. The
+/// script has fd 3 (the report pipe), `$FAKE_BIN` (the bin dir) and
+/// `$FAKE_ISSUE`, and `gate NAME` waits while `$FAKE_BIN/gate-$FAKE_ISSUE-NAME`
+/// exists.
+pub fn set_dispatch(bin: &Path, script: &str) {
+    let prelude = "gate() { while [ -e \"$FAKE_BIN/gate-$FAKE_ISSUE-$1\" ]; do sleep 0.02; done; }\n\
+                   report() { printf '%s\\n' \"$1\" >&3; }\n";
+    std::fs::write(bin.join("dispatch"), format!("{prelude}{script}")).unwrap();
 }
 
 /// What `<bin>/nix.log` holds so far.
