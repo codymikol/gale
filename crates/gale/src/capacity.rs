@@ -101,6 +101,42 @@ impl MemoryProbe for FixedProbe {
     }
 }
 
+/// gale's own `PATH` followed by the usual Nix, Homebrew and system
+/// locations: a user service starts with a minimal `PATH`, and the tools
+/// gale runs (runtimes, a Secret's Command such as `gh auth token`) live in
+/// those places.
+pub fn service_path() -> OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let user = std::env::var("USER").ok();
+    let mut usual: Vec<PathBuf> = vec!["/run/wrappers/bin".into()];
+    if let Some(home) = &home {
+        usual.push(home.join(".nix-profile/bin"));
+    }
+    if let Some(user) = &user {
+        usual.push(format!("/etc/profiles/per-user/{user}/bin").into());
+    }
+    usual.extend(
+        [
+            "/run/current-system/sw/bin",
+            "/nix/var/nix/profiles/default/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ]
+        .map(PathBuf::from),
+    );
+    for dir in usual {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
 /// The probe for the `local` Host.
 #[derive(Debug, Clone, Default)]
 pub struct LocalProbe {
@@ -121,35 +157,7 @@ impl LocalProbe {
         if let Some(path) = &self.path {
             return path.clone();
         }
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let user = std::env::var("USER").ok();
-        let mut usual: Vec<PathBuf> = vec!["/run/wrappers/bin".into()];
-        if let Some(home) = &home {
-            usual.push(home.join(".nix-profile/bin"));
-        }
-        if let Some(user) = &user {
-            usual.push(format!("/etc/profiles/per-user/{user}/bin").into());
-        }
-        usual.extend(
-            [
-                "/run/current-system/sw/bin",
-                "/nix/var/nix/profiles/default/bin",
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-                "/bin",
-            ]
-            .map(PathBuf::from),
-        );
-        for dir in usual {
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
-        std::env::join_paths(dirs).unwrap_or_default()
+        service_path()
     }
 
     fn find(&self, name: &str) -> Option<PathBuf> {

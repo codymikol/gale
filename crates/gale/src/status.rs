@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::app::AppState;
 use crate::capacity::{Measurement, Runtime};
+use crate::credential::View;
 use crate::settings;
 use crate::store::StoreError;
 
@@ -19,6 +20,8 @@ pub struct Status {
     pub schema: u32,
     /// Capacity and conditions per Host. v1 has one, `local`.
     pub hosts: Vec<HostStatus>,
+    /// The gale credential: its kind, source and health, never a token.
+    pub credential: View,
 }
 
 /// One Host's Capacity and conditions.
@@ -95,6 +98,7 @@ impl Status {
             version: env!("CARGO_PKG_VERSION"),
             schema: state.store.schema_version().await?,
             hosts: vec![local],
+            credential: state.credential.view().await?,
         })
     }
 }

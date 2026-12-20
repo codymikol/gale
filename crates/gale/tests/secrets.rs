@@ -190,7 +190,8 @@ async fn deleting_removes_the_entry_and_its_value_file() {
         .iter()
         .map(|e| e["name"].clone())
         .collect();
-    assert_eq!(names, vec![json!("OTHER")]);
+    // GH_TOKEN is the first start's (R-SEC-7).
+    assert_eq!(names, vec![json!("GH_TOKEN"), json!("OTHER")]);
     assert!(
         !gale
             .app
@@ -225,7 +226,13 @@ async fn bad_names_and_bodies_are_400s_that_do_not_quote_the_body() {
         assert_eq!(res["error"]["code"], "bad_body");
         assert!(!res.to_string().contains("sk-"), "{res}");
     }
-    assert!(entries(&gale).await.is_empty());
+    // Only the first start's GH_TOKEN (R-SEC-7) is there.
+    let names: Vec<_> = entries(&gale)
+        .await
+        .iter()
+        .map(|e| e["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("GH_TOKEN")]);
 }
 
 #[tokio::test]
@@ -243,9 +250,13 @@ async fn each_change_is_recorded_as_an_operator_action() {
         .state()
         .store
         .call(|c| {
-            c.prepare("SELECT actor, consumer, what, detail FROM actions ORDER BY id")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect()
+            // gale's own first-start Actions (R-SEC-7) are left out.
+            c.prepare(
+                "SELECT actor, consumer, what, detail FROM actions \
+                 WHERE actor = 'operator' ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
         })
         .await
         .unwrap();
@@ -410,7 +421,9 @@ async fn the_state_stream_carries_the_gale_wide_snapshot() {
     assert_eq!(first.key, "gale");
     assert_eq!(
         serde_json::from_str::<Value>(&first.data).unwrap(),
-        json!({ "scope": "gale", "entries": [] })
+        json!({ "scope": "gale", "entries": [
+            { "name": "GH_TOKEN", "kind": "command", "command": "gh auth token", "status": "ok" }
+        ] })
     );
 
     put(&gale, "API_KEY", json!({ "command": "exit 2" })).await;
@@ -420,6 +433,7 @@ async fn the_state_stream_carries_the_gale_wide_snapshot() {
 
     assert_eq!((added.kind, added.key.as_str()), (Kind::Secrets, "gale"));
     let failed: Value = serde_json::from_str(&failed.data).unwrap();
+    assert_eq!(failed["entries"][0]["name"], "API_KEY");
     assert_eq!(failed["entries"][0]["status"], "failed");
     assert_eq!(failed["entries"][0]["reason"], "exit 2");
 }

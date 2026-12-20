@@ -39,7 +39,7 @@ class GaleApp extends GaleElement {
         <button type="button" data-go="settings=github">Settings</button>
         <button type="button" class="primary" data-go="add">Add Consumer</button>
       </header>
-      <div class="body"><main></main><gale-panel></gale-panel></div>`;
+      <div class="body"><main><gale-first-run></gale-first-run></main><gale-panel></gale-panel></div>`;
     for (const b of this.shadowRoot.querySelectorAll('[data-go]')) {
       b.addEventListener('click', () => { location.hash = b.dataset.go; });
     }

@@ -27,7 +27,12 @@ async fn gale_serves_the_login_url_over_loopback() {
         port,
         log_level: "info".into(),
     };
-    let app = App::boot(&config).await.unwrap();
+    // Nothing listens on port 9: the first start's credential check stays local.
+    let options = gale::app::Options {
+        github_api: "http://127.0.0.1:9".into(),
+        ..Default::default()
+    };
+    let app = App::boot_with_options(&config, options).await.unwrap();
     let login = app.login_url();
     tokio::spawn(server::serve(listener, app.router()));
 

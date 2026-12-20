@@ -1,15 +1,20 @@
 //! Booting gale: the data dir, token, store and HTTP app, wired together.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
 
+use crate::actor::Actor;
 use crate::auth::{Guard, LOGIN_PATH, Token};
 use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
+use crate::credential::Credential;
+use crate::credential::FIRST_START_COMMAND;
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
-use crate::secrets::Secrets;
+use crate::github::{self, GitHub};
+use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
 use crate::store::Store;
 use crate::{api, web};
@@ -24,6 +29,8 @@ pub struct AppState {
     pub meter: Meter,
     /// Gale-wide and per-Consumer Secrets (R-SEC-1).
     pub secrets: Secrets,
+    /// The gale credential (R-SEC-5).
+    pub credential: Credential,
 }
 
 impl AppState {
@@ -35,43 +42,94 @@ impl AppState {
     }
 }
 
+/// What gale talks to outside itself, so tests can stand in for it.
+pub struct Options {
+    /// Measures the `local` Host's memory.
+    pub probe: Arc<dyn MemoryProbe>,
+    /// GitHub's API.
+    pub github_api: String,
+    /// A directory searched before the usual `PATH` when gale runs a
+    /// Command (a Secret's or the credential's).
+    pub command_path_prefix: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            probe: Arc::new(LocalProbe::default()),
+            github_api: github::API.to_owned(),
+            command_path_prefix: None,
+        }
+    }
+}
+
 /// A booted gale, ready to serve.
 pub struct App {
     data_dir: DataDir,
     port: u16,
     guard: Guard,
     state: AppState,
+    first_start: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl App {
     /// Prepares the data dir, loads or mints the token, opens (migrating if
     /// needed) the database, and measures the Host's Capacity.
     pub async fn boot(config: &Config) -> anyhow::Result<App> {
-        App::boot_with(config, Arc::new(LocalProbe::default())).await
+        App::boot_with_options(config, Options::default()).await
     }
 
     /// [`App::boot`], measuring Capacity with `probe`. gale measures again
     /// every [`capacity::REMEASURE_EVERY`] while the App lives.
     pub async fn boot_with(config: &Config, probe: Arc<dyn MemoryProbe>) -> anyhow::Result<App> {
+        App::boot_with_options(
+            config,
+            Options {
+                probe,
+                ..Options::default()
+            },
+        )
+        .await
+    }
+
+    /// [`App::boot`] with `options` in place of the real Host and GitHub.
+    pub async fn boot_with_options(config: &Config, options: Options) -> anyhow::Result<App> {
+        let Options {
+            probe,
+            github_api,
+            command_path_prefix,
+        } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
         let store = Store::open(&data_dir.db_path()).await?;
         let events = Events::new();
-        let secrets = Secrets::new(store.clone(), events.clone(), data_dir.secrets_dir());
+        let path = command_path(command_path_prefix);
+        let secrets = Secrets::new(store.clone(), events.clone(), data_dir.secrets_dir())
+            .with_command_path(path.clone());
+        let credential = Credential::new(
+            store.clone(),
+            data_dir.secrets_dir(),
+            GitHub::new(github_api),
+            path,
+        );
         let state = AppState {
             store,
             events,
             secrets,
+            credential,
             meter: Meter::start(probe).await,
         };
+        let first_start = first_start(&state).await?;
         state.refresh_status().await?;
         state.secrets.publish_all().await?;
         tokio::spawn(remeasure(state.clone()));
+        tokio::spawn(follow_credential(state.clone()));
         Ok(App {
             guard: Guard::for_loopback(token, config.port),
             port: config.port,
             data_dir,
             state,
+            first_start,
         })
     }
 
@@ -108,6 +166,14 @@ impl App {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// Waits for the first start's checks of the credential and the
+    /// gale-wide `GH_TOKEN` (R-SEC-7), if this start had them.
+    pub async fn settled(&mut self) {
+        if let Some(task) = self.first_start.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 /// Measures the Host again every [`capacity::REMEASURE_EVERY`] and publishes
@@ -121,4 +187,69 @@ async fn remeasure(state: AppState) {
             tracing::error!(%err, "could not publish status");
         }
     }
+}
+
+/// On a fresh install (no gale credential), pre-fills the Token-kind
+/// credential and, unless it exists, the gale-wide `GH_TOKEN` Secret as the
+/// Command `gh auth token`, then tests both in the background (R-SEC-7).
+async fn first_start(state: &AppState) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    if !state.credential.prefill().await? {
+        return Ok(None);
+    }
+    let gh_token = Name::parse("GH_TOKEN").expect("GH_TOKEN is a valid name");
+    let fill_secret = match state.secrets.entry(&Scope::Gale, &gh_token).await {
+        Err(SecretsError::NotFound) => true,
+        other => {
+            other?;
+            false
+        }
+    };
+    if fill_secret {
+        state
+            .secrets
+            .set(
+                &Scope::Gale,
+                &gh_token,
+                NewSecret::Command(FIRST_START_COMMAND.into()),
+                Actor::Gale,
+            )
+            .await?;
+    }
+    let state = state.clone();
+    Ok(Some(tokio::spawn(async move {
+        if let Err(err) = state.credential.test(Actor::Gale).await {
+            tracing::error!(%err, "could not test the gale credential");
+        }
+        if let Err(err) = state
+            .secrets
+            .test(&Scope::Gale, &gh_token, Actor::Gale)
+            .await
+        {
+            tracing::error!(%err, "could not test the gale-wide GH_TOKEN");
+        }
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
+    })))
+}
+
+/// Publishes `status` whenever the credential's health changes.
+async fn follow_credential(state: AppState) {
+    let mut changes = state.credential.changes();
+    while changes.changed().await.is_ok() {
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
+    }
+}
+
+/// The `PATH` Commands run with: `prefix`, then gale's service path.
+fn command_path(prefix: Option<PathBuf>) -> std::ffi::OsString {
+    let base = capacity::service_path();
+    let Some(prefix) = prefix else {
+        return base;
+    };
+    let mut dirs = vec![prefix];
+    dirs.extend(std::env::split_paths(&base));
+    std::env::join_paths(dirs).unwrap_or(base)
 }
