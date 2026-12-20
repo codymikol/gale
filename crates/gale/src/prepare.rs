@@ -13,6 +13,9 @@
 //! backoff (unless the failure comes from the revision's own content), then
 //! the revision is failed until a newer tip or **Retry prepare**.
 //!
+//! Before each Prepare gale checks the Host's Linux builder (R-PRE-7); while
+//! the Host is No Linux builder the queue waits, spending no attempts.
+//!
 //! [`Prepares`] holds the queue in memory and the revisions in SQLite. It
 //! announces every change on [`Prepares::changes`] as the Consumer's name.
 
@@ -25,6 +28,7 @@ use serde::Serialize;
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::host::{Built, Host, Inspected, PrepareFailure, PrepareSpec};
+use crate::linux_builder::{Builder, LinuxBuilder};
 use crate::spindrift::{FLOOR, Labels, Release, RunInput, Support};
 use crate::store::{Store, StoreError};
 
@@ -203,6 +207,7 @@ enum Outcome {
 pub struct Prepares {
     store: Store,
     host: Arc<dyn Host>,
+    builder: LinuxBuilder,
     backoff: Duration,
     queue: Arc<Mutex<Queue>>,
     wake: Arc<Notify>,
@@ -210,10 +215,16 @@ pub struct Prepares {
 }
 
 impl Prepares {
-    pub fn new(store: Store, host: Arc<dyn Host>, backoff: Duration) -> Prepares {
+    pub fn new(
+        store: Store,
+        host: Arc<dyn Host>,
+        builder: LinuxBuilder,
+        backoff: Duration,
+    ) -> Prepares {
         Prepares {
             store,
             host,
+            builder,
             backoff,
             queue: Arc::default(),
             wake: Arc::default(),
@@ -375,6 +386,21 @@ impl Prepares {
     async fn work(self) {
         loop {
             let notified = self.wake.notified();
+            if !self.queued() {
+                notified.await;
+                continue;
+            }
+            // Before each Prepare (R-PRE-7). On a miss the queue stays as it
+            // is, spending no attempt, until a later check passes or a new
+            // request asks again.
+            if !self.builder.check().await {
+                let mut builder = self.builder.changes();
+                tokio::select! {
+                    () = notified => {}
+                    _ = builder.wait_for(|b| *b == Builder::Available) => {}
+                }
+                continue;
+            }
             let Some((consumer, sha, cancel)) = self.next() else {
                 notified.await;
                 continue;
@@ -393,6 +419,12 @@ impl Prepares {
             self.queue.lock().unwrap().current = None;
             self.emit(&consumer);
         }
+    }
+
+    /// Whether a Consumer is waiting for the slot.
+    fn queued(&self) -> bool {
+        let q = self.queue.lock().unwrap();
+        q.order.iter().any(|c| q.wanted.contains_key(c))
     }
 
     /// Takes the next queued Consumer into the slot.
