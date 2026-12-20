@@ -5,6 +5,8 @@ use axum::Router;
 use crate::auth::{Guard, LOGIN_PATH, Token};
 use crate::config::Config;
 use crate::data_dir::DataDir;
+use crate::events::{Events, Kind};
+use crate::status::Status;
 use crate::store::Store;
 use crate::{api, web};
 
@@ -12,6 +14,17 @@ use crate::{api, web};
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
+    /// The state stream's hub (R-API-1).
+    pub events: Events,
+}
+
+impl AppState {
+    /// Recomputes the `status` snapshot and publishes it if it changed.
+    pub async fn refresh_status(&self) -> anyhow::Result<()> {
+        let status = Status::current(&self.store).await?;
+        self.events.publish(Kind::Status, "", &status);
+        Ok(())
+    }
 }
 
 /// A booted gale, ready to serve.
@@ -29,11 +42,16 @@ impl App {
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
         let store = Store::open(&data_dir.db_path()).await?;
+        let state = AppState {
+            store,
+            events: Events::new(),
+        };
+        state.refresh_status().await?;
         Ok(App {
             guard: Guard::for_loopback(token, config.port),
             port: config.port,
             data_dir,
-            state: AppState { store },
+            state,
         })
     }
 
@@ -57,6 +75,10 @@ impl App {
 
     pub fn token(&self) -> &Token {
         self.guard.token()
+    }
+
+    pub fn state(&self) -> &AppState {
+        &self.state
     }
 
     pub fn data_dir(&self) -> &DataDir {
