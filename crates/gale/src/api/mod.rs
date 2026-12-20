@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
+use axum::Extension;
 use axum::Router;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -11,8 +13,10 @@ use axum::routing::get;
 use serde::Serialize;
 
 use crate::actions::{self, Action, Scope};
+use crate::actor::Actor;
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::settings::{self, Settings};
 use crate::status::Status;
 
 pub fn router() -> Router<AppState> {
@@ -20,15 +24,45 @@ pub fn router() -> Router<AppState> {
         .route("/status", get(status))
         .route("/events", get(events))
         .route("/activity", get(activity))
+        .route("/settings", get(get_settings).put(put_settings))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
 }
 
 async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
-    Status::current(&state.store)
+    Status::current(&state)
         .await
         .map(Json)
         .map_err(ApiError::internal)
+}
+
+/// `GET /api/settings` (G-3).
+async fn get_settings(State(state): State<AppState>) -> Result<Json<Settings>, ApiError> {
+    settings::load(&state.store)
+        .await
+        .map(Json)
+        .map_err(ApiError::internal)
+}
+
+/// `PUT /api/settings` (G-3): replaces every setting. Each changed field is
+/// an Action, and `status` follows on the stream.
+async fn put_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    body: Result<Json<Settings>, JsonRejection>,
+) -> Result<Json<Settings>, ApiError> {
+    let bad = |message: String| ApiError::new(StatusCode::BAD_REQUEST, "bad_settings", message);
+    let Json(new) = body.map_err(|e| bad(e.body_text()))?;
+    if let Some(why) = new.invalid() {
+        return Err(bad(why.into()));
+    }
+    let (saved, changed) = settings::save(&state.store, actor, new)
+        .await
+        .map_err(ApiError::internal)?;
+    if changed {
+        state.refresh_status().await.map_err(ApiError::internal)?;
+    }
+    Ok(Json(saved))
 }
 
 #[derive(Debug, Serialize)]

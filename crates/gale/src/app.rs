@@ -1,8 +1,11 @@
 //! Booting gale: the data dir, token, store and HTTP app, wired together.
 
+use std::sync::Arc;
+
 use axum::Router;
 
 use crate::auth::{Guard, LOGIN_PATH, Token};
+use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
@@ -16,12 +19,14 @@ pub struct AppState {
     pub store: Store,
     /// The state stream's hub (R-API-1).
     pub events: Events,
+    /// The `local` Host's measured memory (R-ADM-2).
+    pub meter: Meter,
 }
 
 impl AppState {
     /// Recomputes the `status` snapshot and publishes it if it changed.
     pub async fn refresh_status(&self) -> anyhow::Result<()> {
-        let status = Status::current(&self.store).await?;
+        let status = Status::current(self).await?;
         self.events.publish(Kind::Status, "", &status);
         Ok(())
     }
@@ -36,17 +41,25 @@ pub struct App {
 }
 
 impl App {
-    /// Prepares the data dir, loads or mints the token, and opens (migrating
-    /// if needed) the database.
+    /// Prepares the data dir, loads or mints the token, opens (migrating if
+    /// needed) the database, and measures the Host's Capacity.
     pub async fn boot(config: &Config) -> anyhow::Result<App> {
+        App::boot_with(config, Arc::new(LocalProbe::default())).await
+    }
+
+    /// [`App::boot`], measuring Capacity with `probe`. gale measures again
+    /// every [`capacity::REMEASURE_EVERY`] while the App lives.
+    pub async fn boot_with(config: &Config, probe: Arc<dyn MemoryProbe>) -> anyhow::Result<App> {
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
         let store = Store::open(&data_dir.db_path()).await?;
         let state = AppState {
             store,
             events: Events::new(),
+            meter: Meter::start(probe).await,
         };
         state.refresh_status().await?;
+        tokio::spawn(remeasure(state.clone()));
         Ok(App {
             guard: Guard::for_loopback(token, config.port),
             port: config.port,
@@ -87,5 +100,18 @@ impl App {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+/// Measures the Host again every [`capacity::REMEASURE_EVERY`] and publishes
+/// `status` when Capacity changed.
+async fn remeasure(state: AppState) {
+    loop {
+        tokio::time::sleep(capacity::REMEASURE_EVERY).await;
+        if state.meter.remeasure().await
+            && let Err(err) = state.refresh_status().await
+        {
+            tracing::error!(%err, "could not publish status");
+        }
     }
 }
