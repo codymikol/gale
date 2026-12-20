@@ -69,7 +69,11 @@ async fn adding_a_repo_with_a_root_consumer_flake_clones_it() {
     assert_eq!(consumer["clone"]["state"], "cloned", "{consumer}");
     assert_eq!(consumer["clone"]["host"], "local");
     assert_eq!(consumer["clone"]["default_branch"], "main");
-    assert_eq!(consumer["conditions"][0]["code"], "not_prepared");
+    // Then it Prepares: see tests/prepare.rs.
+    assert_ne!(
+        consumer["conditions"][0]["code"], "add_failed",
+        "{consumer}"
+    );
     let dir = clone_dir(&gale, "api");
     assert!(dir.join("flake.nix").is_file(), "a full, non-bare Clone");
     assert!(dir.join(".git").is_dir());

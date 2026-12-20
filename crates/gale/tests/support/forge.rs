@@ -95,9 +95,21 @@ impl FakeForge {
         git(&bare, &["update-server-info"]);
     }
 
-    /// A repo with a root Consumer flake.
+    /// A repo with a root Consumer flake that Prepares (see
+    /// [`super::nix::Spindrift::default`]).
     pub fn consumer_repo(&self, repo: &str) {
-        self.repo(repo, &[("flake.nix", CONSUMER_FLAKE)]);
+        self.spindrift_repo(repo, &super::nix::Spindrift::default());
+    }
+
+    /// A repo with a root Consumer flake the fake `nix` answers for as
+    /// `spindrift` says.
+    pub fn spindrift_repo(&self, repo: &str, spindrift: &super::nix::Spindrift) {
+        let files = spindrift.files();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        self.repo(repo, &files);
     }
 
     pub fn reject(&self, token: &str) {

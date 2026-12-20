@@ -67,3 +67,49 @@ test('the store drops a removed Consumer and tells its listeners', () => {
   assert.equal(s.get('consumer', 'api'), undefined);
   assert.deepEqual(seen.at(-1), { name: 'api', removed: true });
 });
+
+const { prepareFacts, canRetryPrepare } = await import('../web/consumers.js');
+
+test('the panel facts name the Prepared revision, tip, spindrift release and Footprint', () => {
+  const consumer = {
+    clone: { tip: 'b'.repeat(40) },
+    prepared: {
+      sha: 'a'.repeat(40),
+      release: 'v0.41.0',
+      untested: true,
+      memory_limit_bytes: 5 * 1024 ** 3,
+      memory_limit_assumed: true,
+      footprint_bytes: 6 * 1024 ** 3,
+    },
+    prepare: { sha: 'b'.repeat(40), state: 'failed', attempts: 4, reason: 'spindrift build failed: boom' },
+  };
+  assert.deepEqual(prepareFacts(consumer), [
+    { label: 'Prepared revision', value: 'aaaaaaaaaaaa' },
+    { label: 'Tip', value: 'bbbbbbbbbbbb, failed Prepare' },
+    { label: 'spindrift', value: 'v0.41.0', warning: 'untested spindrift' },
+    { label: 'Footprint', value: '6 GiB: 5 GiB assumed memory limit plus the per-Run overhead' },
+  ]);
+  assert.equal(canRetryPrepare(consumer), true);
+});
+
+test('a Consumer with nothing Prepared yet shows the tip being Prepared', () => {
+  const consumer = { clone: { tip: 'c'.repeat(40) }, prepared: null, prepare: { sha: 'c'.repeat(40), state: 'building', attempts: 0 } };
+  assert.deepEqual(prepareFacts(consumer), [
+    { label: 'Prepared revision', value: 'none yet' },
+    { label: 'Tip', value: 'cccccccccccc, building' },
+  ]);
+  assert.equal(canRetryPrepare(consumer), false);
+});
+
+test('a Prepared tip says so, and a failed tip is an attention condition', () => {
+  const sha = 'd'.repeat(40);
+  const facts = prepareFacts({
+    clone: { tip: sha },
+    prepared: { sha, release: 'v0.39.1', untested: false, memory_limit_bytes: 6 * 1024 ** 3, memory_limit_assumed: false, footprint_bytes: 7 * 1024 ** 3 },
+    prepare: null,
+  });
+  assert.deepEqual(facts[1], { label: 'Tip', value: 'dddddddddddd, Prepared' });
+  assert.deepEqual(facts[2], { label: 'spindrift', value: 'v0.39.1' });
+  assert.equal(facts[3].value, '7 GiB: 6 GiB memory limit plus the per-Run overhead');
+  assert.equal(firstCondition({ conditions: [{ code: 'tip_failed', sentence: 'x' }] }).attention, true);
+});

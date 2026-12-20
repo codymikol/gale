@@ -1,0 +1,4 @@
+==> image 'spindrift:7l049c94qn1nnl8zkd9bgwi1w11dm4dd' not found — building first
+==> realized image derivation on the host
+==> loading Box image from /nix/store/7l049c94qn1nnl8zkd9bgwi1w11dm4dd-spindrift.tar.gz
+==> done: localhost/spindrift:7l049c94qn1nnl8zkd9bgwi1w11dm4dd + spindrift:7l049c94qn1nnl8zkd9bgwi1w11dm4dd

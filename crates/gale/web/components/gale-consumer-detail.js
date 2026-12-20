@@ -1,13 +1,17 @@
 import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
-import { actionLine, removeStep, remove, activity } from '../consumers.js';
+import {
+  actionLine, removeStep, remove, activity, prepareFacts, canRetryPrepare, retryPrepare,
+} from '../consumers.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /**
- * The `#consumer=<name>` panel (R-WEB-4). So far: the conditions, the
- * Clone, the Action timeline and a two-step Remove. Pause / Resume, Retry
- * prepare, the facts, Settings, Secrets and GitHub come with their tickets.
+ * The `#consumer=<name>` panel (R-WEB-4). So far: the conditions, Retry
+ * prepare (only when the tip failed Prepare), the facts (Prepared revision,
+ * tip, spindrift release, Footprint), the Clone, the Action timeline and a
+ * two-step Remove. Pause / Resume, Settings, Secrets and GitHub come with
+ * their tickets.
  * Attribute `name`: the Consumer.
  */
 class GaleConsumerDetail extends GaleElement {
@@ -17,7 +21,13 @@ class GaleConsumerDetail extends GaleElement {
     h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 8px; }
     ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
     .cond { color: var(--cond-quiet); }
-    .cond.add_failed { color: var(--attention); }
+    .cond.add_failed, .cond.tip_failed { color: var(--attention); }
+    .cond.untested_spindrift { color: var(--attention); }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 16px 0 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    .warn { color: var(--attention); margin-left: 6px; }
+    .retry { margin-top: 12px; }
     .at { color: var(--muted); font-size: 12px; display: block; }
     .remove { margin-top: 30px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .remove p { margin: 0; flex-basis: 100%; }
@@ -30,6 +40,7 @@ class GaleConsumerDetail extends GaleElement {
   #actions = null;
   #step = 'idle';
   #error = '';
+  #retrying = false;
 
   get name() {
     return this.getAttribute('name') ?? '';
@@ -73,7 +84,11 @@ class GaleConsumerDetail extends GaleElement {
     }
     const clone = c.clone ?? {};
     const facts = clone.state === 'cloned'
-      ? `<p class="muted">Cloned on ${esc(clone.host)}: ${esc(clone.default_branch)} at <code>${esc((clone.tip ?? '').slice(0, 12))}</code>.</p>`
+      ? `<dl>${prepareFacts(c).map((f) => `<dt>${esc(f.label)}</dt><dd><code>${esc(f.value)}</code>${f.warning ? `<span class="warn">${esc(f.warning)}</span>` : ''}</dd>`).join('')}</dl>
+         <p class="muted">Cloned on ${esc(clone.host)}: ${esc(clone.default_branch)}.</p>`
+      : '';
+    const retry = canRetryPrepare(c)
+      ? `<button type="button" class="retry" data-retry ${this.#retrying ? 'disabled' : ''}>Retry prepare</button>`
       : '';
     const timeline = this.#actions === null
       ? '<p class="muted">Loading…</p>'
@@ -95,6 +110,7 @@ class GaleConsumerDetail extends GaleElement {
       <h2>${esc(c.name)}</h2>
       <p class="muted">${esc(c.repo)}</p>
       ${c.conditions?.length ? `<ul>${c.conditions.map((k) => `<li class="cond ${esc(k.code)}">${esc(k.sentence)}</li>`).join('')}</ul>` : ''}
+      ${retry}
       ${facts}
       <h3>Activity</h3>
       ${timeline}
@@ -103,6 +119,20 @@ class GaleConsumerDetail extends GaleElement {
     for (const b of this.shadowRoot.querySelectorAll('[data-act]')) {
       b.addEventListener('click', () => this.#onRemove(b.dataset.act));
     }
+    this.shadowRoot.querySelector('[data-retry]')?.addEventListener('click', () => this.#onRetry());
+  }
+
+  async #onRetry() {
+    this.#retrying = true;
+    this.#error = '';
+    this.render();
+    try {
+      await retryPrepare(this.name);
+    } catch (err) {
+      this.#error = err.message;
+    }
+    this.#retrying = false;
+    this.render();
   }
 
   async #onRemove(event) {

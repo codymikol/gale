@@ -36,9 +36,12 @@ pub struct HostStatus {
     /// `None` when there is neither.
     pub capacity_bytes: Option<u64>,
     pub capacity_source: CapacitySource,
-    /// The sum of the live Runs' Footprints (and later, the Prepare
-    /// reservation and held Capacity).
+    /// The sum of the live Runs' Footprints and the Prepare reservation
+    /// (and later, held Capacity).
     pub used_bytes: u64,
+    /// The Prepare running on this Host, holding the Prepare reservation
+    /// against Capacity (R-PRE-3).
+    pub prepare: Option<PrepareUse>,
     /// Each live Run and its Footprint. Filled once gale launches Runs.
     pub runs: Vec<RunUse>,
     /// Host conditions, each with a sentence for the app (R-WEB-9).
@@ -57,6 +60,14 @@ pub enum CapacitySource {
 pub struct RunUse {
     pub run: String,
     pub footprint_bytes: u64,
+}
+
+/// The running Prepare's share of Capacity.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PrepareUse {
+    pub consumer: String,
+    pub sha: String,
+    pub reservation_bytes: u64,
 }
 
 /// Something wrong with a Host, in words.
@@ -80,6 +91,11 @@ impl Status {
                     .into(),
             });
         }
+        let prepare = state.prepares.running().map(|(consumer, sha)| PrepareUse {
+            consumer,
+            sha,
+            reservation_bytes: settings.prepare_reservation_bytes,
+        });
         let local = HostStatus {
             name: "local",
             runtime: measured.runtime(),
@@ -90,7 +106,8 @@ impl Status {
             } else {
                 CapacitySource::Measured
             },
-            used_bytes: 0,
+            used_bytes: prepare.as_ref().map_or(0, |p| p.reservation_bytes),
+            prepare,
             runs: Vec::new(),
             conditions,
         };

@@ -2,7 +2,7 @@
 //!
 //! The scheduler side of gale (polling, picking, admission, the Run state
 //! machine and SQLite) reaches a **Host** only through [`Host`]. A Host holds
-//! the Clones, and later Prepares revisions and launches, observes and
+//! the Clones and runs the steps of Prepare, and later launches, observes and
 //! signals Runs. It is handed everything already resolved: it never resolves
 //! a Secret, never touches SQLite and never talks to GitHub's API.
 //!
@@ -48,6 +48,62 @@ pub struct Cloned {
 #[error("{0}")]
 pub struct HostFailure(pub String);
 
+/// One revision of a Consumer's Clone, to Prepare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareSpec {
+    pub consumer: String,
+    /// The commit, already in the Clone.
+    pub sha: String,
+}
+
+/// What [`Host::inspect`] read from a revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inspected {
+    /// The release in the locked spindrift's `.release-please-manifest.json`,
+    /// as written there (`0.39.1`).
+    pub release: String,
+    /// The locked spindrift commit.
+    pub spindrift_rev: String,
+}
+
+/// What [`Host::build`] built.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Built {
+    /// The Box image tag from `spindrift build`'s `==> image '<tag>'` line,
+    /// when it printed one (OCI).
+    pub image_tag: Option<String>,
+}
+
+/// Why a step of Prepare failed, in words gale wrote (a child's last error
+/// line at most).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct PrepareFailure {
+    pub reason: String,
+    /// Whether trying the same revision again could succeed. A failure
+    /// read from the revision's own content (no root flake, a `harness.env`)
+    /// can't.
+    pub retry: bool,
+}
+
+impl PrepareFailure {
+    /// A failure worth retrying.
+    pub fn transient(reason: impl Into<String>) -> PrepareFailure {
+        PrepareFailure {
+            reason: reason.into(),
+            retry: true,
+        }
+    }
+
+    /// A failure the same revision will always have.
+    pub fn of_revision(reason: impl Into<String>) -> PrepareFailure {
+        PrepareFailure {
+            reason: reason.into(),
+            retry: false,
+        }
+    }
+}
+
 /// A machine gale runs Runs on.
 pub trait Host: Send + Sync + 'static {
     /// The Host's name: `local` in v1.
@@ -61,4 +117,26 @@ pub trait Host: Send + Sync + 'static {
 
     /// Deletes the Consumer's Clone, if there is one.
     fn remove_clone<'a>(&'a self, consumer: &'a str) -> HostFuture<'a, std::io::Result<()>>;
+
+    /// Prepare's first step (R-PRE-1, R-PRE-5): checks the revision has a
+    /// root `flake.nix` and the Clone root no `harness.env` or
+    /// `harness.<driver>.env`, finds the spindrift input in `flake.lock`,
+    /// and reads its release with `nix eval`.
+    fn inspect(&self, spec: PrepareSpec) -> HostFuture<'_, Result<Inspected, PrepareFailure>>;
+
+    /// Reads the run input document (`settings` and `artifacts`) with
+    /// `nix eval`.
+    fn evaluate(
+        &self,
+        spec: PrepareSpec,
+    ) -> HostFuture<'_, Result<serde_json::Value, PrepareFailure>>;
+
+    /// Runs `spindrift build` for the revision, with none of `knobs` in its
+    /// environment. Fails, killing it, if spindrift falls back to building
+    /// inside a container.
+    fn build(
+        &self,
+        spec: PrepareSpec,
+        knobs: Vec<String>,
+    ) -> HostFuture<'_, Result<Built, PrepareFailure>>;
 }

@@ -12,9 +12,19 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
-use super::{CloneSpec, Cloned, Host, HostFailure, HostFuture, LOCAL};
+use super::{
+    Built, CloneSpec, Cloned, Host, HostFailure, HostFuture, Inspected, LOCAL, PrepareFailure,
+    PrepareSpec,
+};
+use crate::spindrift;
+
+/// How long one `nix eval` of Prepare may take.
+const EVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The variable the askpass script reads the token from.
 const TOKEN_VAR: &str = "GALE_FORGE_TOKEN";
@@ -39,6 +49,8 @@ impl LocalHost {
     /// `askpass` (no secret goes in it), and running git with `path`.
     pub fn new(repos: PathBuf, askpass: PathBuf, path: OsString) -> io::Result<LocalHost> {
         std::fs::create_dir_all(&repos)?;
+        // Flakerefs need an absolute path.
+        let repos = std::path::absolute(&repos)?;
         write_askpass(&askpass)?;
         Ok(LocalHost {
             repos,
@@ -130,6 +142,217 @@ impl LocalHost {
             tip,
         })
     }
+
+    /// `nix` with flakes on, run from the Clone root in its own process
+    /// group.
+    fn nix(&self, dir: &Path) -> Command {
+        let mut cmd = Command::new("nix");
+        cmd.current_dir(dir)
+            .env("PATH", &self.path)
+            .args(["--extra-experimental-features", "nix-command flakes"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        cmd
+    }
+
+    /// Runs `nix eval --json --expr <expr>` and parses what it prints.
+    async fn nix_eval(
+        &self,
+        dir: &Path,
+        expr: &str,
+        what: &str,
+    ) -> Result<serde_json::Value, PrepareFailure> {
+        let mut cmd = self.nix(dir);
+        cmd.args(["eval", "--json", "--expr", expr]);
+        let child = cmd
+            .spawn()
+            .map_err(|e| PrepareFailure::transient(format!("could not run nix: {e}")))?;
+        let group = Group(child.id());
+        let out = match tokio::time::timeout(EVAL_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return Err(PrepareFailure::transient(format!("could not run nix: {e}")));
+            }
+            Err(_) => return Err(PrepareFailure::transient(format!("{what} timed out."))),
+        };
+        group.disarm();
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(PrepareFailure::transient(format!(
+                "{what} failed: {}",
+                last_error(&stderr)
+            )));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|_| {
+            PrepareFailure::transient(format!("{what} printed something that is not JSON."))
+        })
+    }
+
+    async fn inspect_now(&self, spec: &PrepareSpec) -> Result<Inspected, PrepareFailure> {
+        let dir = self.clone_dir(&spec.consumer);
+        let short = short(&spec.sha);
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| PrepareFailure::transient(format!("could not read the Clone: {e}")))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("harness.") && name.ends_with(".env") {
+                return Err(PrepareFailure::of_revision(format!(
+                    "The Clone root has {name}, which spindrift would read into every Run. \
+                     gale passes Secrets itself, so remove it from the repo."
+                )));
+            }
+        }
+        let mut kind = self.git(&dir, None);
+        kind.args(["cat-file", "-t", "--end-of-options"])
+            .arg(format!("{}:flake.nix", spec.sha));
+        if self.run(kind, "").await.as_deref() != Ok("blob") {
+            return Err(PrepareFailure::of_revision(format!(
+                "{short} has no flake.nix at its root."
+            )));
+        }
+        let mut lock = self.git(&dir, None);
+        lock.args(["cat-file", "blob", "--end-of-options"])
+            .arg(format!("{}:flake.lock", spec.sha));
+        let lock = self.run(lock, "").await.map_err(|_| {
+            PrepareFailure::of_revision(format!("{short} has no flake.lock at its root."))
+        })?;
+        let input = spindrift::locked_input(&lock).map_err(PrepareFailure::of_revision)?;
+        let flakeref = spindrift::flakeref(&dir, &spec.sha);
+        let release = self
+            .nix_eval(
+                &dir,
+                &spindrift::release_expr(&flakeref, &input.name),
+                "Reading the spindrift release",
+            )
+            .await?;
+        let release = release
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| PrepareFailure::transient("The spindrift release is not a string."))?;
+        Ok(Inspected {
+            release,
+            spindrift_rev: input.rev,
+        })
+    }
+
+    async fn build_now(
+        &self,
+        spec: &PrepareSpec,
+        knobs: &[String],
+    ) -> Result<Built, PrepareFailure> {
+        let dir = self.clone_dir(&spec.consumer);
+        let mut cmd = self.nix(&dir);
+        cmd.arg("run")
+            .arg(format!("{}#", spindrift::flakeref(&dir, &spec.sha)))
+            .args(["--", "build"]);
+        for knob in knobs {
+            cmd.env_remove(knob);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| PrepareFailure::transient(format!("could not run nix: {e}")))?;
+        let group = Group(child.id());
+        let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        forward_lines(child.stdout.take().expect("piped"), tx.clone());
+        forward_lines(child.stderr.take().expect("piped"), tx);
+        let mut built = Built::default();
+        let mut last = String::new();
+        while let Some(line) = lines.recv().await {
+            if spindrift::is_container_fallback(&line) {
+                drop(group);
+                let _ = child.wait().await;
+                return Err(PrepareFailure::transient(
+                    "spindrift fell back to building the image inside a container, from the \
+                     Clone's working tree instead of this revision: the Host has no Linux builder.",
+                ));
+            }
+            if let Some(tag) = spindrift::image_tag(&line) {
+                built.image_tag = Some(tag);
+            }
+            if !line.trim().is_empty() {
+                last = line;
+            }
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| PrepareFailure::transient(format!("could not run nix: {e}")))?;
+        group.disarm();
+        if !status.success() {
+            let last: String = last.trim().chars().take(300).collect();
+            return Err(PrepareFailure::transient(format!(
+                "spindrift build failed: {}",
+                if last.is_empty() { "no output" } else { &last }
+            )));
+        }
+        Ok(built)
+    }
+}
+
+/// Sends each line `from` prints to `to`, until it closes.
+fn forward_lines(
+    from: impl AsyncRead + Unpin + Send + 'static,
+    to: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(from).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if to.send(line).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// The first 12 hex of a commit.
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
+
+/// The line of a failed `nix` run's stderr that says what went wrong: the
+/// last `error:` line, else the last line, cut to 300 characters.
+fn last_error(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("error:"))
+        .or(lines.last())
+        .copied()
+        .unwrap_or("no output");
+    line.chars().take(300).collect()
+}
+
+/// Kills a child's whole process group when dropped, unless disarmed once
+/// the child has exited: `nix` starts evaluators and builders of its own.
+struct Group(Option<u32>);
+
+impl Group {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // The shell's own `kill`: a service's PATH may have no kill binary.
+            let _ = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("kill -KILL -- -{pgid} 2>/dev/null")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 impl Host for LocalHost {
@@ -153,6 +376,33 @@ impl Host for LocalHost {
 
     fn remove_clone<'a>(&'a self, consumer: &'a str) -> HostFuture<'a, io::Result<()>> {
         Box::pin(async move { remove_dir(&self.clone_dir(consumer)) })
+    }
+
+    fn inspect(&self, spec: PrepareSpec) -> HostFuture<'_, Result<Inspected, PrepareFailure>> {
+        Box::pin(async move { self.inspect_now(&spec).await })
+    }
+
+    fn evaluate(
+        &self,
+        spec: PrepareSpec,
+    ) -> HostFuture<'_, Result<serde_json::Value, PrepareFailure>> {
+        Box::pin(async move {
+            let dir = self.clone_dir(&spec.consumer);
+            let expr = spindrift::run_input_expr(
+                &spindrift::flakeref(&dir, &spec.sha),
+                &spindrift::system(),
+            );
+            self.nix_eval(&dir, &expr, "Evaluating the Consumer flake")
+                .await
+        })
+    }
+
+    fn build(
+        &self,
+        spec: PrepareSpec,
+        knobs: Vec<String>,
+    ) -> HostFuture<'_, Result<Built, PrepareFailure>> {
+        Box::pin(async move { self.build_now(&spec, &knobs).await })
     }
 }
 

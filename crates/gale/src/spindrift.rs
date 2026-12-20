@@ -1,0 +1,369 @@
+//! What gale knows about spindrift (ADR 0011, R-SPN-1, R-SPN-2): the one
+//! supported range of releases, and the unversioned details Prepare reads.
+//! There is exactly one code path per detail, with no branch on version;
+//! `tests/spindrift.rs` pins each one.
+//!
+//! - the spindrift input in a Consumer's `flake.lock`, found by
+//!   `locked.owner`/`locked.repo` since its name varies;
+//! - the release in `.release-please-manifest.json` at its locked rev;
+//! - the run input document (`launcher-run-input.json`, reached through the
+//!   `spindrift` package's wrapper script), which carries the resolved
+//!   settings (memory limit, label names) and artifacts (Driver, runtime,
+//!   image tag, bwrap closure paths);
+//! - the `==> image '<tag>' …` lines `spindrift build` prints on OCI;
+//! - the `==> no host Linux builder; building the image inside a … container`
+//!   line, which means the image would come from the working tree.
+
+use std::fmt;
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::Value;
+
+/// A spindrift release, `vMAJOR.MINOR.PATCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Release(pub u64, pub u64, pub u64);
+
+/// The oldest release gale supports. Raised by the gale release that adapts
+/// to a breaking spindrift change.
+pub const FLOOR: Release = Release(0, 39, 1);
+
+/// The newest release gale was tested with. Newer ones Prepare, with an
+/// "untested spindrift" warning.
+pub const TESTED: Release = Release(0, 39, 1);
+
+/// Where a release sits against gale's supported range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Support {
+    BelowFloor,
+    Supported,
+    Untested,
+}
+
+impl Release {
+    /// `0.39.1` or `v0.39.1`; anything after the patch number (a
+    /// pre-release suffix) is ignored.
+    pub fn parse(text: &str) -> Option<Release> {
+        let text = text.trim();
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let mut parts = text.splitn(3, '.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?;
+        let digits: String = patch.chars().take_while(char::is_ascii_digit).collect();
+        Some(Release(major, minor, digits.parse().ok()?))
+    }
+
+    pub fn support(self) -> Support {
+        if self < FLOOR {
+            Support::BelowFloor
+        } else if self > TESTED {
+            Support::Untested
+        } else {
+            Support::Supported
+        }
+    }
+}
+
+impl fmt::Display for Release {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// The flakeref every child gale starts uses (R-PRE-2): the Clone pinned at
+/// `rev`, with `allRefs=1` since a fetch-only Clone may hold the rev only on
+/// a remote-tracking ref. `nix run` takes it with a trailing `#`.
+pub fn flakeref(clone: &Path, rev: &str) -> String {
+    format!("git+file://{}?rev={rev}&allRefs=1", clone.display())
+}
+
+/// The spindrift input of a Consumer's `flake.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedInput {
+    /// The root input's name: `spindrift`, or e.g. `core`.
+    pub name: String,
+    /// The locked spindrift commit.
+    pub rev: String,
+}
+
+/// Finds the root input locked to GitHub's `jordansmall/spindrift`. The
+/// error is a sentence for the Operator.
+pub fn locked_input(flake_lock: &str) -> Result<LockedInput, String> {
+    let lock: Value = serde_json::from_str(flake_lock)
+        .map_err(|_| "Its flake.lock is not valid JSON.".to_owned())?;
+    let nodes = &lock["nodes"];
+    let root = lock["root"].as_str().unwrap_or("root");
+    let inputs = nodes[root]["inputs"].as_object();
+    for (name, node) in inputs.into_iter().flatten() {
+        // A follows-path (an array) is not a direct lock.
+        let Some(key) = node.as_str() else { continue };
+        let locked = &nodes[key]["locked"];
+        let is = |field: &str, want: &str| {
+            locked[field]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case(want))
+        };
+        if is("owner", "jordansmall")
+            && is("repo", "spindrift")
+            && let Some(rev) = locked["rev"].as_str()
+        {
+            return Ok(LockedInput {
+                name: name.clone(),
+                rev: rev.to_owned(),
+            });
+        }
+    }
+    Err("Its flake.lock locks no spindrift input (github:jordansmall/spindrift).".into())
+}
+
+/// A string as a Nix string literal.
+fn nix_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The `nix eval --json --expr` that reads the release from the locked
+/// spindrift input's `.release-please-manifest.json`: one eval-only read.
+pub fn release_expr(flakeref: &str, input: &str) -> String {
+    format!(
+        "let i = (builtins.getFlake {}).inputs.${{{}}}; \
+         src = (i.sourceInfo or i).outPath; \
+         in (builtins.fromJSON (builtins.readFile \"${{src}}/.release-please-manifest.json\")).\".\"",
+        nix_string(flakeref),
+        nix_string(input),
+    )
+}
+
+/// The `nix eval --json --expr` that reads the run input document's
+/// `settings` and `artifacts` for `system`.
+///
+/// The document is a `writeText` whose store path the CLI wrapper script
+/// passes as `--input`. `packages.<system>.spindrift` is a `symlinkJoin`
+/// whose first path is that wrapper. The expression reads the wrapper's
+/// `.drv` (which names the document's path and derivation), then reads the
+/// document with only its own derivation in its context, so the eval
+/// realises nothing but that one text file. Checked against a `v0.39.1`
+/// Consumer.
+pub fn run_input_expr(flakeref: &str, system: &str) -> String {
+    format!(
+        r#"let
+  f = builtins.getFlake {flake};
+  pkg = f.packages.${{{system}}}.spindrift;
+  bin = builtins.head pkg.paths;
+  binDrv = builtins.head (builtins.attrNames (builtins.getContext bin));
+  drvText = builtins.readFile (builtins.appendContext binDrv {{ ${{binDrv}} = {{ path = true; }}; }});
+  pick = re: builtins.head (builtins.head (builtins.filter builtins.isList (builtins.split re drvText)));
+  out = pick "(/nix/store/[a-z0-9]{{32}}-launcher-run-input\\.json)[^.]";
+  drv = pick "(/nix/store/[a-z0-9]{{32}}-launcher-run-input\\.json\\.drv)";
+  path = builtins.appendContext out {{ ${{drv}} = {{ outputs = [ "out" ]; }}; }};
+  doc = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile path));
+in
+{{ inherit (doc) settings artifacts; }}"#,
+        flake = nix_string(flakeref),
+        system = nix_string(system),
+    )
+}
+
+/// The Nix system gale runs on, such as `x86_64-linux`.
+pub fn system() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{}-{os}", std::env::consts::ARCH)
+}
+
+/// The Box image tag from `spindrift build`'s output on OCI: the last
+/// `==> image '<tag>' …` line. bwrap prints none.
+pub fn image_tag(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_end().strip_prefix("==> image '")?;
+            let (tag, _) = rest.split_once('\'')?;
+            (!tag.is_empty()).then(|| tag.to_owned())
+        })
+        .next_back()
+}
+
+/// Whether `line` is spindrift falling back to building the image inside a
+/// container, from the Clone's working tree rather than the pinned rev.
+pub fn is_container_fallback(line: &str) -> bool {
+    line.trim_start()
+        .starts_with("==> no host Linux builder; building the image inside a ")
+}
+
+/// A docker-style size (`5g`, `512m`, `1073741824`) in bytes. Empty means
+/// unset.
+pub fn memory_limit(text: &str) -> Result<Option<u64>, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let bad = || format!("Its memory limit {text:?} is not a size gale understands.");
+    let lower = t.to_ascii_lowercase();
+    let lower = lower
+        .strip_suffix('b')
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&lower);
+    let (digits, unit) = match lower
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_digit() && *c != '.')
+    {
+        Some((i, _)) => lower.split_at(i),
+        None => (lower, ""),
+    };
+    let factor: u64 = match unit {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => return Err(bad()),
+    };
+    let n: f64 = digits.parse().map_err(|_| bad())?;
+    if !n.is_finite() || n <= 0.0 {
+        return Err(bad());
+    }
+    Ok(Some((n * factor as f64) as u64))
+}
+
+/// A research verdict and the label it settles on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Verdict {
+    pub verdict: String,
+    pub label: String,
+}
+
+/// The label names a Consumer's spindrift uses (R-CON-8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Labels {
+    pub dispatch: String,
+    pub in_progress: String,
+    pub complete: String,
+    pub failed: String,
+    /// `issues.research.verdicts`, in order.
+    pub verdicts: Vec<Verdict>,
+}
+
+/// spindrift's built-in research verdicts, used when the setting is empty.
+const DEFAULT_VERDICTS: [(&str, &str); 3] = [
+    ("recommend", "agent-research-recommend"),
+    ("reject", "agent-research-reject"),
+    ("unclear", "agent-research-unclear"),
+];
+
+/// What Prepare reads from the run input document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInput {
+    /// The Box memory limit; `None` when the flake leaves it unset.
+    pub memory_limit: Option<u64>,
+    pub driver: String,
+    /// `podman`, `docker`, `nerdctl`, `bwrap`…
+    pub runtime: String,
+    /// bwrap's in-Box Nix (`infra.nix.inBox`); always false on OCI.
+    pub nix_in_box: bool,
+    pub labels: Labels,
+    /// `IMAGE_TAG`: the OCI tag, or on bwrap the agent-closure path.
+    pub image_tag: Option<String>,
+    /// On bwrap without in-Box Nix, the store paths a Box mounts, which
+    /// gale checks before launching (ADR 0004). Empty otherwise.
+    pub closure_paths: Vec<String>,
+    /// Every knob name, kept out of children's environments (a knob set as
+    /// an env var makes spindrift exit 6).
+    pub knobs: Vec<String>,
+}
+
+/// The bwrap artifacts that are store paths a Box mounts.
+const CLOSURE_ARTIFACTS: [&str; 5] = [
+    "AGENT_FILES",
+    "AGENT_ENV",
+    "PASSWD_FILE",
+    "GROUP_FILE",
+    "SYSCALL_FILTER",
+];
+
+impl RunInput {
+    /// Reads `{settings, artifacts}`. The error is a sentence.
+    pub fn parse(doc: &Value) -> Result<RunInput, String> {
+        let settings = doc["settings"]
+            .as_object()
+            .ok_or("Its run input document has no settings.")?;
+        let artifacts = doc["artifacts"]
+            .as_object()
+            .ok_or("Its run input document has no artifacts.")?;
+        let setting = |key: &str| settings.get(key).and_then(Value::as_str);
+        let artifact = |key: &str| {
+            artifacts
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        let label = |key: &str, default: &str| setting(key).unwrap_or(default).to_owned();
+        let verdicts = match setting("RESEARCH_VERDICTS").map(str::trim) {
+            None | Some("") => DEFAULT_VERDICTS
+                .iter()
+                .map(|(v, l)| Verdict {
+                    verdict: (*v).into(),
+                    label: (*l).into(),
+                })
+                .collect(),
+            Some(json) => serde_json::from_str::<Vec<Verdict>>(json)
+                .map_err(|_| "Its research verdicts are not a list gale understands.".to_owned())?,
+        };
+        let runtime = artifact("RUNTIME").unwrap_or_default().to_owned();
+        let bwrap = runtime == "bwrap";
+        let nix_in_box = bwrap && artifact("NIX_CONFIG_FILE").is_some();
+        let closure_paths = if bwrap && !nix_in_box {
+            CLOSURE_ARTIFACTS
+                .iter()
+                .filter_map(|k| artifact(k).map(str::to_owned))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(RunInput {
+            memory_limit: memory_limit(setting("MEMORY_LIMIT").unwrap_or_default())?,
+            driver: artifact("DRIVER").unwrap_or_default().to_owned(),
+            runtime,
+            nix_in_box,
+            labels: Labels {
+                dispatch: label("LABEL", "ready-for-agent"),
+                in_progress: label("IN_PROGRESS_LABEL", "agent-in-progress"),
+                complete: label("COMPLETE_LABEL", "agent-complete"),
+                failed: label("FAILED_LABEL", "agent-failed"),
+                verdicts,
+            },
+            image_tag: artifact("IMAGE_TAG").map(str::to_owned),
+            closure_paths,
+            knobs: settings.keys().cloned().collect(),
+        })
+    }
+
+    /// The bwrap generation: the agent-closure path's basename, as
+    /// spindrift's `SafePathComponent(IMAGE_TAG)`. `None` on OCI.
+    pub fn generation(&self) -> Option<String> {
+        if self.runtime != "bwrap" {
+            return None;
+        }
+        generation_of(self.image_tag.as_deref()?)
+    }
+}
+
+/// `SafePathComponent`: the basename, unless it is unsafe as a path part.
+pub fn generation_of(tag: &str) -> Option<String> {
+    let base = Path::new(tag).file_name()?.to_str()?;
+    (!base.is_empty() && base != "." && base != "..").then(|| base.to_owned())
+}

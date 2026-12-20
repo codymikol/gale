@@ -6,6 +6,7 @@
 //! GET    /api/consumers/{name}   snapshot
 //! PATCH  /api/consumers/{name}   {"cap": n | null}
 //! DELETE /api/consumers/{name}   204; its Clone goes, its Actions stay
+//! POST   /api/consumers/{name}/retry-prepare   202 snapshot; 409 not_failed
 //! ```
 
 use axum::body::Bytes;
@@ -25,6 +26,19 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/consumers", get(list).post(add))
         .route("/consumers/{name}", get(one).patch(patch).delete(remove))
+        .route(
+            "/consumers/{name}/retry-prepare",
+            axum::routing::post(retry_prepare),
+        )
+}
+
+async fn retry_prepare(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let snapshot = state.consumers.retry_prepare(&name, actor).await?;
+    Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
 }
 
 impl From<ConsumersError> for ApiError {
@@ -37,6 +51,11 @@ impl From<ConsumersError> for ApiError {
                 StatusCode::CONFLICT,
                 "consumer_exists",
                 format!("{repo} is already a Consumer."),
+            ),
+            ConsumersError::NotFailed => ApiError::new(
+                StatusCode::CONFLICT,
+                "not_failed",
+                "Its tip has not failed Prepare, so there is nothing to retry.",
             ),
             other => ApiError::internal(other),
         }
