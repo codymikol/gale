@@ -13,7 +13,7 @@ gale's own clean checkout of a **Consumer** on one **Host**, kept apart from any
 _Avoid_: checkout, workspace, mirror
 
 **Prepare**:
-The step that readies one commit of a **Consumer**'s default branch for **Runs**: gale reads its **Footprint** and builds its Box image. It happens once per commit, ahead of any **Run** that uses it.
+The step that readies one commit of a **Consumer**'s default branch for **Runs**: gale checks that its spindrift is one gale supports, reads its **Footprint** and builds its Box image. It happens once per commit, ahead of any **Run** that uses it.
 _Avoid_: build, warm-up, bootstrap
 
 **Prepared revision**:
