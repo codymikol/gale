@@ -67,6 +67,23 @@ impl TestGale {
         .await
     }
 
+    /// Like [`TestGale::start`], letting `tune` change the options and
+    /// write into the bin dir (the fake `nix`'s switches) before gale boots.
+    pub async fn start_tuned(tune: impl FnOnce(&std::path::Path, &mut Options)) -> TestGale {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin = github::fake_gh(&data_dir.path().join("bin"));
+        github::set_gh_token(&bin, Some(github::TOKEN));
+        TestGale::start_on_tuned(
+            data_dir,
+            leaks::Responses::default(),
+            FakeGitHub::start().await,
+            FakeForge::start().await,
+            podman_32_gib(),
+            tune,
+        )
+        .await
+    }
+
     /// Boots on a fresh data dir, measuring Capacity with `probe`.
     pub async fn start_with_probe(probe: Arc<dyn MemoryProbe>) -> TestGale {
         let data_dir = tempfile::tempdir().unwrap();
@@ -103,17 +120,30 @@ impl TestGale {
         forge: FakeForge,
         probe: Arc<dyn MemoryProbe>,
     ) -> TestGale {
+        TestGale::start_on_tuned(data_dir, responses, github, forge, probe, |_, _| {}).await
+    }
+
+    async fn start_on_tuned(
+        data_dir: tempfile::TempDir,
+        responses: leaks::Responses,
+        github: FakeGitHub,
+        forge: FakeForge,
+        probe: Arc<dyn MemoryProbe>,
+        tune: impl FnOnce(&std::path::Path, &mut Options),
+    ) -> TestGale {
         leaks::capture_logs();
         let bin = data_dir.path().join("bin");
         nix::fake_nix(&bin);
-        let options = Options {
+        let mut options = Options {
             probe,
             github_api: github.url.clone(),
             command_path_prefix: Some(bin.clone()),
             git_url: forge.url.clone(),
             prepare_backoff: std::time::Duration::from_millis(20),
             poll_every: None,
+            ..Options::default()
         };
+        tune(&bin, &mut options);
         let mut app = App::boot_with_options(&config(&data_dir), options)
             .await
             .unwrap();

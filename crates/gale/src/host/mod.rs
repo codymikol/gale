@@ -153,4 +153,9 @@ pub trait Host: Send + Sync + 'static {
         spec: PrepareSpec,
         knobs: Vec<String>,
     ) -> HostFuture<'_, Result<Built, PrepareFailure>>;
+
+    /// Whether the Host can build Linux derivations (R-PRE-7): realizes a
+    /// trivial derivation for the Host's Linux system, new each time so no
+    /// earlier result answers for it.
+    fn check_linux_builder(&self) -> HostFuture<'_, Result<(), HostFailure>>;
 }

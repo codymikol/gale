@@ -16,6 +16,7 @@ pub mod error;
 pub mod events;
 pub mod github;
 pub mod host;
+pub mod linux_builder;
 pub mod poll;
 pub mod prepare;
 pub mod secrets;
