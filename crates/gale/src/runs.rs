@@ -756,7 +756,7 @@ impl Runs {
                 "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
             ));
         }
-        let (env, unset, names) = self.resolve(&prepared).await.map_err(|err| match err {
+        let (env, unset, names) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
             RunsError::SecretsUnavailable(why) => why,
             other => {
                 tracing::error!(err = %other, run = %run.id, "could not resolve a Run's Secrets");
