@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::super::{LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess};
+use super::super::{BoxSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess};
 use super::{LocalHost, TOKEN_VAR};
 use crate::host::HostFailure;
 use crate::spindrift;
@@ -122,6 +122,44 @@ impl LocalHost {
             exit_code,
             gone,
         })
+    }
+
+    /// `<cli> rm -f agent-<hash>-issue-<N>`, the Box spindrift would have
+    /// started from the Clone (R-REC-3). spindrift names the Box after its
+    /// cwd with symlinks resolved, and Runs start at the Clone root.
+    pub(super) async fn remove_box_now(&self, spec: BoxSpec) -> Result<(), HostFailure> {
+        let Some(cli) = spindrift::container_cli(&spec.runtime) else {
+            return Ok(());
+        };
+        let clone = self.clone_dir(&spec.consumer);
+        let cwd = std::fs::canonicalize(&clone).unwrap_or(clone);
+        let name = spindrift::box_name(&cwd, spec.issue);
+        let out = match Command::new(cli)
+            .args(["rm", "-f", &name])
+            .env("PATH", &self.path)
+            .env_remove(TOKEN_VAR)
+            .stdin(Stdio::null())
+            .output()
+            .await
+        {
+            Ok(out) => out,
+            // No CLI, no container.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(HostFailure(format!("could not run {cli}: {e}"))),
+        };
+        let said = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || said.to_lowercase().contains("no such container") {
+            return Ok(());
+        }
+        let line = said
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        Err(HostFailure(format!(
+            "{cli} rm -f {name} failed: {}",
+            line.chars().take(300).collect::<String>()
+        )))
     }
 
     pub(super) fn run_output_now(&self, run: &str) -> RunOutput {

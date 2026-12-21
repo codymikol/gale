@@ -116,6 +116,14 @@ pub struct App {
     first_start: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// A stopping gale lets go of its Runs, which outlive it (NF-3): nothing it
+/// still has running may end one the next start will adopt.
+impl Drop for App {
+    fn drop(&mut self) {
+        self.state.runs.stop();
+    }
+}
+
 impl App {
     /// Prepares the data dir, loads or mints the token, opens (migrating if
     /// needed) the database, and measures the Host's Capacity.
