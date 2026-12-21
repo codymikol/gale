@@ -24,6 +24,7 @@ use crate::linux_builder::{self, LinuxBuilder};
 use crate::poll::{self, Poller};
 use crate::prepare::{self, Prepares};
 use crate::retention::{self, Retention};
+use crate::run_log::Logs;
 use crate::runs::{self, Runs};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
@@ -54,6 +55,8 @@ pub struct AppState {
     pub runs: Runs,
     /// Launches what fits (R-ADM-1, R-ADM-6).
     pub admission: Admission,
+    /// Runs' log streams and their tailers (R-API-2).
+    pub logs: Logs,
     /// Prunes old Run directories (R-PKG-4).
     pub retention: Retention,
 }
@@ -204,11 +207,13 @@ impl App {
         let runs = Runs::new(
             store.clone(),
             events.clone(),
-            host,
+            host.clone(),
             secrets.clone(),
             prepares.clone(),
             observe_every,
         );
+        let logs = Logs::new(host, runs.clone(), observe_every);
+        let labeller = github.clone();
         let poller = Poller::new(
             github,
             credential.clone(),
@@ -228,6 +233,7 @@ impl App {
         );
         let retention = Retention::new(store.clone(), runs.clone(), retention_host);
         let state = AppState {
+            logs,
             retention,
             runs,
             admission,
@@ -250,6 +256,11 @@ impl App {
         state.prepares.start().await?;
         state.consumers.start().await?;
         tokio::spawn(follow_runs(state.clone(), state.runs.changes()));
+        tokio::spawn(follow_label_swaps(
+            state.clone(),
+            labeller,
+            state.runs.label_swaps(),
+        ));
         tokio::spawn(follow_polls(state.clone()));
         tokio::spawn(follow_admission(state.clone()));
         state.runs.start().await?;
@@ -428,12 +439,90 @@ async fn follow_runs(state: AppState, mut changes: broadcast::Receiver<runs::Cha
         };
         for change in &changed {
             state.poller.republish(&change.consumer).await;
+            // An ending may have made the Consumer Unhealthy (R-RUN-5).
+            if change.ended {
+                match state.consumers.publish(&change.consumer).await {
+                    Ok(_) | Err(ConsumersError::NotFound) => {}
+                    Err(err) => {
+                        tracing::error!(%err, consumer = %change.consumer, "could not publish a Consumer")
+                    }
+                }
+            }
         }
         if let Err(err) = state.refresh_status().await {
             tracing::error!(%err, "could not publish status");
         }
         if changed.iter().any(|c| c.ended) {
             state.admission.kick();
+        }
+    }
+}
+
+/// Swaps `agent-startup-failed` onto each issue a Startup failure asks
+/// for (ADR 0002), with the gale credential, recording it as an Action by
+/// gale. A swap GitHub refuses is logged and not retried: the Operator
+/// sees the `startup_failed` Run either way.
+async fn follow_label_swaps(
+    state: AppState,
+    github: GitHub,
+    mut swaps: broadcast::Receiver<runs::LabelSwap>,
+) {
+    loop {
+        let swap = match swaps.recv().await {
+            Ok(swap) => swap,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::error!(missed = n, "missed Startup-failure label swaps");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let repo = match state.consumers.get(&swap.consumer).await {
+            Ok(c) => c.repo,
+            Err(err) => {
+                tracing::warn!(%err, consumer = %swap.consumer, "cannot label a Startup failure");
+                continue;
+            }
+        };
+        let owner = repo.split('/').next().unwrap_or_default().to_owned();
+        let token = match state.credential.token_for(&owner).await {
+            Ok(Ok(token)) => token,
+            Ok(Err(failure)) => {
+                tracing::warn!(reason = %failure.reason(), issue = swap.issue, "no gale credential to label a Startup failure");
+                continue;
+            }
+            Err(err) => {
+                tracing::error!(%err, "could not read the gale credential");
+                continue;
+            }
+        };
+        if let Err(why) = github
+            .swap_startup_failed(&token, &repo, swap.issue, &swap.remove)
+            .await
+        {
+            tracing::warn!(reason = %why, %repo, issue = swap.issue, "could not label a Startup failure");
+            continue;
+        }
+        tracing::info!(%repo, issue = swap.issue, "labelled a Startup failure");
+        let detail = format!(
+            "Labelled #{} {} after a Startup failure, taking off {}.",
+            swap.issue,
+            crate::spindrift::STARTUP_FAILED_LABEL,
+            swap.remove.join(", ")
+        );
+        if let Err(err) = crate::actions::record(
+            &state.store,
+            crate::actions::NewAction {
+                actor: Actor::Gale,
+                consumer: Some(swap.consumer.clone()),
+                issue: Some(swap.issue),
+                run: Some(swap.run.clone()),
+                what: "label".into(),
+                detail,
+            },
+        )
+        .await
+        {
+            tracing::error!(%err, "could not record an Action");
         }
     }
 }

@@ -13,6 +13,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::run_log::LogSource;
 use crate::secrets::Secret;
 
 pub mod local;
@@ -276,6 +277,32 @@ pub trait Host: Send + Sync + 'static {
 
     /// The last lines of a Run's stdout and stderr.
     fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput>;
+
+    /// Hardlinks the Consumer's Pass log `file` (under `.spindrift/logs/`
+    /// in its Clone) into the Run's `pass/` directory (R-SUP-7). `false`
+    /// while the Pass log does not exist yet.
+    /// The files of a Run's log that exist, with their lengths.
+    fn log_sources<'a>(
+        &'a self,
+        run: &'a str,
+    ) -> HostFuture<'a, std::io::Result<Vec<(LogSource, u64)>>>;
+
+    /// At most `limit` bytes of a Run's log file from `offset` on; empty at
+    /// its end, or when it does not exist.
+    fn read_log<'a>(
+        &'a self,
+        run: &'a str,
+        source: &'a LogSource,
+        offset: u64,
+        limit: usize,
+    ) -> HostFuture<'a, std::io::Result<Vec<u8>>>;
+
+    fn link_pass_log<'a>(
+        &'a self,
+        run: &'a str,
+        consumer: &'a str,
+        file: &'a str,
+    ) -> HostFuture<'a, std::io::Result<bool>>;
 
     /// The failure reason spindrift recorded in the Consumer's Dispatch
     /// Record `record_id` (`.spindrift/dispatch-records.db`, R-SUP-3), if

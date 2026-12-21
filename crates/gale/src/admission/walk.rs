@@ -55,6 +55,9 @@ pub struct ConsumerState {
     /// The touch-sets of the issues it is working: live Runs (and
     /// Stranded issues), by issue number (R-RUN-2).
     pub touching: Vec<(u64, Vec<String>)>,
+    /// Two Startup failures in a row stopped its launches until Resume
+    /// (R-RUN-5).
+    pub unhealthy: bool,
 }
 
 /// What the walk knows of the Host.
@@ -69,6 +72,9 @@ pub struct HostState {
     pub no_linux_builder: bool,
     /// Observed available memory, when gale can see it.
     pub available_bytes: Option<u64>,
+    /// A Run exited 5 (host-tainted): why launches are paused host-wide
+    /// (R-RUN-5).
+    pub tainted: Option<String>,
 }
 
 /// Why a candidate did or did not launch.
@@ -93,6 +99,10 @@ pub enum Code {
     /// Its touch-set overlaps a live Run's, or a pick's earlier in the
     /// walk (R-RUN-2).
     TouchGated,
+    /// Its Consumer is Unhealthy (R-RUN-5); Run next does not override it.
+    Unhealthy,
+    /// A Run exited 5: launches are paused host-wide (R-RUN-5).
+    HostTainted,
 }
 
 /// A candidate's verdict, as a code and a sentence.
@@ -221,6 +231,11 @@ pub fn walk(
             Verdict::new(Code::GalePaused, "gale is Paused.")
         } else if state.paused && !c.run_next {
             Verdict::new(Code::ConsumerPaused, "Consumer Paused.")
+        } else if state.unhealthy {
+            Verdict::new(
+                Code::Unhealthy,
+                "Consumer Unhealthy: two Startup failures in a row. Resume it once fixed.",
+            )
         } else if state.secrets_unavailable {
             secrets_unavailable()
         } else if let Some(cap) = state.cap.filter(|cap| running >= *cap && !c.run_next) {
@@ -322,6 +337,12 @@ fn touch_gate(
 
 /// What stops every launch on the Host, if anything.
 fn host_block(host: &HostState) -> Option<Verdict> {
+    if let Some(why) = &host.tainted {
+        return Some(Verdict::new(
+            Code::HostTainted,
+            format!("Host tainted: {why} Nothing launches here until Resume all."),
+        ));
+    }
     if host.no_linux_builder {
         return Some(Verdict::new(
             Code::NoLinuxBuilder,
@@ -765,5 +786,50 @@ mod tests {
         assert_eq!(w(&h).code, Code::NoLinuxBuilder);
 
         assert_eq!(w(&HostState::default()).code, Code::NoCapacity);
+    }
+
+    #[test]
+    fn an_unhealthy_consumer_launches_nothing_even_for_run_next() {
+        let mut consumers = HashMap::new();
+        consumers.insert(
+            "sick".to_owned(),
+            ConsumerState {
+                unhealthy: true,
+                ..Default::default()
+            },
+        );
+        let mut next = cand("sick", 2, QueueKind::Dispatch, 1);
+        next.run_next = true;
+        let w = walk(
+            vec![
+                cand("sick", 1, QueueKind::Dispatch, 1),
+                next,
+                cand("ok", 3, QueueKind::Dispatch, 1),
+            ],
+            &consumers,
+            &host(100),
+            &Waits::default(),
+        );
+        assert_eq!(
+            verdicts(&w),
+            [
+                ("sick#2".to_owned(), Code::Unhealthy),
+                ("sick#1".to_owned(), Code::Unhealthy),
+                ("ok#3".to_owned(), Code::Launch),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tainted_host_launches_nothing_even_for_run_next() {
+        let mut next = cand("a", 2, QueueKind::Dispatch, 1);
+        next.run_next = true;
+        let h = HostState {
+            tainted: Some("spindrift exited 5.".into()),
+            ..host(100)
+        };
+        let w = walk(vec![next], &HashMap::new(), &h, &Waits::default());
+        assert_eq!(w.candidates[0].verdict.code, Code::HostTainted);
+        assert!(w.candidates[0].verdict.sentence.contains("exited 5"));
     }
 }

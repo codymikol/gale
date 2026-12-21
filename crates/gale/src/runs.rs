@@ -10,8 +10,9 @@
 //! ```text
 //! starting ──► running ──► gating ──► settled(complete | failed | recoverable | ambiguous)
 //!    │            └ phase: initial, fix-pass-N, conflict-resolve (from `box` records)
-//!    ├──► declined        (exit 0 or 3 before any Box: spindrift would not take it)
-//!    └──► startup_failed  (any other exit before a Box; labelling it is #46)
+//!    ├──► declined        (exit 0, 3 or 5 before any Box: spindrift would not take it)
+//!    └──► startup_failed  (any other exit before a Box, or the third decline
+//!                          of the issue in a row; gale labels it agent-startup-failed)
 //! any live ──► cancelled (exit 7) | lost (wrapper gone with no exit_code,
 //!                                       or exit after a Box with no `settled`)
 //! ```
@@ -48,6 +49,17 @@
 //! launches it again in the same Run directory. A second miss right after
 //! that is a Startup failure.
 //!
+//! # Startup failures (R-RUN-4, R-RUN-5, ADR 0002)
+//!
+//! Every `startup_failed` ending is a Startup failure. The Consumer's first
+//! in a row gets its issue labelled `agent-startup-failed` (a
+//! [`LabelSwap`] on [`Runs::label_swaps`], which app.rs carries out); the
+//! second makes the Consumer Unhealthy instead, until Resume. The third
+//! decline in a row of one issue ends `startup_failed`. A Run that gets its
+//! Box resets both counts; both live in SQLite. Exit 5 (host-tainted)
+//! pauses launches host-wide until gale-wide Resume, and is neither a
+//! decline nor a Startup failure.
+//!
 //! Every change is published as a `run` snapshot and announced on
 //! [`Runs::changes`] with the Consumer's name, which app.rs turns into a
 //! Queue republish, a `status` refresh and (when a Run ended) an admission
@@ -71,7 +83,9 @@ use crate::host::{
 use crate::poll::QueueKind;
 use crate::prepare::{self, PreparedRevision, Prepares};
 use crate::report::{Record, SettledState, Tail};
+use crate::run_log;
 use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
+use crate::settings;
 use crate::spindrift;
 use crate::store::{Store, StoreError};
 
@@ -305,6 +319,8 @@ pub enum RunsError {
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     pub consumer: Option<String>,
+    /// One issue's Runs (of any Consumer, unless `consumer` is given too).
+    pub issue: Option<u64>,
     /// A state or a status word (`settled`, `complete`, `running`…).
     pub state: Option<String>,
     pub kind: Option<String>,
@@ -322,7 +338,35 @@ pub struct Change {
     pub ended: bool,
 }
 
+/// Declines in a row of one issue that make a Startup failure (R-RUN-4).
+pub const DECLINES: u32 = 3;
+
+/// Startup failures in a row that make a Consumer Unhealthy (R-RUN-5).
+pub const UNHEALTHY_AFTER: u32 = 2;
+
+/// What an ending did to the Startup-failure counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    /// The Consumer's first Startup failure in a row: label the issue.
+    Label,
+    /// Its second: the Consumer is now Unhealthy, and no issue is labelled.
+    Unhealthy,
+    /// The Consumer was Unhealthy already (a Run launched before it was).
+    AlreadyUnhealthy,
+}
+
+/// A Startup failure's label swap (ADR 0002): `agent-startup-failed` on,
+/// the labels that put the issue in its Queue off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelSwap {
+    pub consumer: String,
+    pub run: String,
+    pub issue: u64,
+    pub remove: Vec<String>,
+}
+
 struct Inner {
+    label_swaps: broadcast::Sender<LabelSwap>,
     store: Store,
     events: Events,
     host: Arc<dyn Host>,
@@ -364,6 +408,7 @@ impl Runs {
     ) -> Runs {
         Runs {
             inner: Arc::new(Inner {
+                label_swaps: broadcast::channel(256).0,
                 store,
                 events,
                 host,
@@ -458,6 +503,11 @@ impl Runs {
         out
     }
 
+    /// Whether Run `id` is live.
+    pub fn is_live(&self, id: &str) -> bool {
+        self.inner.live.lock().unwrap().contains_key(id)
+    }
+
     /// The Consumer's live Runs, oldest first.
     pub fn live_for(&self, consumer: &str) -> Vec<Run> {
         self.live()
@@ -502,6 +552,10 @@ impl Runs {
                 if let Some(c) = filter.consumer {
                     args.push(c);
                     sql.push_str(&format!(" AND consumer = ?{}", args.len()));
+                }
+                if let Some(n) = filter.issue {
+                    args.push(n.to_string());
+                    sql.push_str(&format!(" AND issue = CAST(?{} AS INTEGER)", args.len()));
                 }
                 if let Some(s) = filter.state {
                     args.push(s);
@@ -901,6 +955,8 @@ impl Runs {
         let this = self.clone();
         tokio::spawn(async move {
             let mut tail = Tail::new(offset);
+            // Pass logs named by `box` records, not linked yet (R-SUP-7).
+            let mut passes: Vec<String> = Vec::new();
             while !this.stopped() {
                 let observed = match this
                     .inner
@@ -921,12 +977,14 @@ impl Runs {
                     return;
                 }
                 let more = observed.report.len() >= OBSERVE_LIMIT;
-                if let Err(err) = this.take(&id, &mut tail, &observed).await {
-                    tracing::error!(run = %id, %err, "could not record a Run");
+                match this.take(&id, &mut tail, &observed).await {
+                    Ok(named) => passes.extend(named),
+                    Err(err) => tracing::error!(run = %id, %err, "could not record a Run"),
                 }
                 if more {
                     continue;
                 }
+                this.link_passes(&id, &mut passes).await;
                 if let Some(code) = observed.exit_code {
                     this.exited(&id, code).await;
                     return;
@@ -952,19 +1010,60 @@ impl Runs {
         });
     }
 
-    /// Applies newly read report records and saves the offset.
-    async fn take(&self, id: &str, tail: &mut Tail, observed: &Observed) -> Result<(), StoreError> {
+    /// Hardlinks each of `passes` that exists by now into the Run's
+    /// directory, keeping the rest for the next look.
+    async fn link_passes(&self, id: &str, passes: &mut Vec<String>) {
+        let Some(consumer) = self
+            .inner
+            .live
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|r| r.consumer.clone())
+        else {
+            return;
+        };
+        let mut waiting = Vec::new();
+        for file in passes.drain(..) {
+            match self.inner.host.link_pass_log(id, &consumer, &file).await {
+                Ok(true) => {}
+                Ok(false) => waiting.push(file),
+                Err(err) => tracing::warn!(run = %id, file, %err, "could not link a Pass log"),
+            }
+        }
+        *passes = waiting;
+    }
+
+    /// Applies newly read report records and saves the offset. Returns the
+    /// Pass logs the records named.
+    async fn take(
+        &self,
+        id: &str,
+        tail: &mut Tail,
+        observed: &Observed,
+    ) -> Result<Vec<String>, StoreError> {
         let before = tail.offset();
         let records = tail.feed(&observed.report);
         if tail.offset() == before {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut passes = Vec::new();
         let updated = {
             let mut live = self.inner.live.lock().unwrap();
             let Some(run) = live.get_mut(id) else {
-                return Ok(());
+                return Ok(passes);
             };
             for record in records {
+                if let Record::Box {
+                    issue,
+                    pass_log: Some(pass_log),
+                    ..
+                } = &record
+                    && *issue == run.issue
+                    && let Some(file) = run_log::pass_log_file(pass_log)
+                {
+                    passes.push(file.to_owned());
+                }
                 apply(run, record);
             }
             run.report_offset = tail.offset();
@@ -975,7 +1074,7 @@ impl Runs {
         if self.publish(&updated) {
             self.announce(&updated, false);
         }
-        Ok(())
+        Ok(passes)
     }
 
     /// Settles a Run whose `exit_code` appeared (R-SUP-3): the outcome from
@@ -1049,6 +1148,43 @@ impl Runs {
                 )),
             ),
         };
+        // Exit 5 (host-tainted, R-RUN-5): the Host's fault, not the issue's
+        // or the Consumer's. Launches pause host-wide; a Run that never got
+        // its Box is Declined, so nothing is labelled or counted.
+        let (state, reason) = if code == 5 && run.outcome.is_none() {
+            let why = format!(
+                "spindrift exited 5 (host-tainted) in {}#{}{said}",
+                run.consumer, run.issue
+            );
+            tracing::warn!(run = %id, reason = %why, "the Host is tainted: pausing launches");
+            if let Err(err) = settings::set_tainted(&self.inner.store, Some(why)).await {
+                tracing::error!(%err, "could not record the host-tainted pause");
+            }
+            if state == RunState::StartupFailed {
+                (
+                    RunState::Declined,
+                    Some(format!(
+                        "spindrift found this Host tainted (exit 5) and halted before taking \
+                         #{}{said}",
+                        run.issue
+                    )),
+                )
+            } else {
+                (state, reason)
+            }
+        } else if state == RunState::Declined && self.declines(&run).await >= DECLINES - 1 {
+            // The third decline in a row is a Startup failure (R-RUN-4).
+            (
+                RunState::StartupFailed,
+                Some(format!(
+                    "spindrift declined #{} three times in a row, the last time with exit \
+                     {code}{said}",
+                    run.issue
+                )),
+            )
+        } else {
+            (state, reason)
+        };
         if matches!(state, RunState::StartupFailed | RunState::Lost)
             && [&output.stderr, &output.stdout]
                 .into_iter()
@@ -1076,6 +1212,32 @@ impl Runs {
         run.reason = reason;
         run.exit_code = code;
         run.refresh_status();
+        let counted = match self.count(&run).await {
+            Ok(counted) => counted,
+            Err(err) => {
+                tracing::error!(run = %id, %err, "could not count a Startup failure");
+                None
+            }
+        };
+        match counted {
+            Some(Counted::Label) => {
+                run.reason = Some(format!(
+                    "{} gale labelled #{} {} so it is not picked again.",
+                    full_stop(run.reason.as_deref()),
+                    run.issue,
+                    spindrift::STARTUP_FAILED_LABEL
+                ));
+            }
+            Some(Counted::Unhealthy) => {
+                run.reason = Some(format!(
+                    "{} It is {}'s second Startup failure in a row, so the Consumer is now \
+                     Unhealthy and the issue is left as it is.",
+                    full_stop(run.reason.as_deref()),
+                    run.consumer
+                ));
+            }
+            Some(Counted::AlreadyUnhealthy) | None => {}
+        }
         let rid = run.id.clone();
         let ended_at = self
             .inner
@@ -1105,6 +1267,130 @@ impl Runs {
         if state == RunState::Lost {
             self.remove_box(&run).await;
         }
+        if counted == Some(Counted::Label) {
+            self.label_later(&run).await;
+        }
+    }
+
+    /// Consecutive declines of the Run's issue so far (R-RUN-4).
+    async fn declines(&self, run: &Run) -> u32 {
+        let (consumer, issue) = (run.consumer.clone(), run.issue as i64);
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT count FROM declines WHERE consumer = ?1 AND issue = ?2",
+                    params![consumer, issue],
+                    |r| r.get::<_, u32>(0),
+                )
+                .optional()
+            })
+            .await
+            .unwrap_or_else(|err| {
+                tracing::error!(%err, "could not read an issue's declines");
+                None
+            })
+            .unwrap_or(0)
+    }
+
+    /// Counts an ending towards the Startup-failure counters (R-RUN-4,
+    /// R-RUN-5, persisted per R-STO-1): a decline (not a host-tainted one)
+    /// adds one to its issue's; a Startup failure clears its issue's and
+    /// adds one to its Consumer's, the second in a row making the Consumer
+    /// Unhealthy; a Run that got its Box clears both.
+    async fn count(&self, run: &Run) -> Result<Option<Counted>, StoreError> {
+        let (consumer, issue) = (run.consumer.clone(), run.issue as i64);
+        let (state, boxed, code) = (run.state, run.boxed, run.exit_code);
+        self.inner
+            .store
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let counted = match state {
+                    RunState::Declined if code != Some(5) => {
+                        tx.execute(
+                            "INSERT INTO declines (consumer, issue, count) VALUES (?1, ?2, 1) \
+                             ON CONFLICT (consumer, issue) DO UPDATE SET count = count + 1",
+                            params![consumer, issue],
+                        )?;
+                        None
+                    }
+                    RunState::StartupFailed => {
+                        tx.execute(
+                            "DELETE FROM declines WHERE consumer = ?1 AND issue = ?2",
+                            params![consumer, issue],
+                        )?;
+                        let row: Option<(u32, Option<String>)> = tx
+                            .query_row(
+                                "UPDATE consumers SET startup_failures = startup_failures + 1 \
+                                 WHERE name = ?1 RETURNING startup_failures, unhealthy",
+                                [&consumer],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        match row {
+                            None => None,
+                            Some((_, Some(_))) => Some(Counted::AlreadyUnhealthy),
+                            Some((n, None)) if n >= UNHEALTHY_AFTER => {
+                                tx.execute(
+                                    "UPDATE consumers SET unhealthy = ?1 WHERE name = ?2",
+                                    params![
+                                        format!(
+                                            "{n} Startup failures in a row, the last on #{issue}."
+                                        ),
+                                        consumer
+                                    ],
+                                )?;
+                                Some(Counted::Unhealthy)
+                            }
+                            Some(_) => Some(Counted::Label),
+                        }
+                    }
+                    _ if boxed => {
+                        tx.execute(
+                            "DELETE FROM declines WHERE consumer = ?1 AND issue = ?2",
+                            params![consumer, issue],
+                        )?;
+                        tx.execute(
+                            "UPDATE consumers SET startup_failures = 0 WHERE name = ?1",
+                            [&consumer],
+                        )?;
+                        None
+                    }
+                    _ => None,
+                };
+                tx.commit()?;
+                Ok(counted)
+            })
+            .await
+    }
+
+    /// Asks for the Run's issue to be labelled `agent-startup-failed`
+    /// (ADR 0002): the swap goes out on [`Runs::label_swaps`].
+    async fn label_later(&self, run: &Run) {
+        let prepared = match self.prepared(run).await {
+            Ok(p) => p,
+            Err(why) => {
+                tracing::error!(run = %run.id, reason = %why, "cannot label a Startup failure");
+                return;
+            }
+        };
+        let labels = &prepared.labels;
+        let remove = match run.kind {
+            QueueKind::Dispatch => vec![labels.dispatch.clone()],
+            QueueKind::Research => vec![labels.research.clone()],
+            QueueKind::Recover => vec![labels.recover_trigger.clone(), labels.failed.clone()],
+        };
+        let _ = self.inner.label_swaps.send(LabelSwap {
+            consumer: run.consumer.clone(),
+            run: run.id.clone(),
+            issue: run.issue,
+            remove,
+        });
+    }
+
+    /// Every label swap a Startup failure asks for, as it happens.
+    pub fn label_swaps(&self) -> broadcast::Receiver<LabelSwap> {
+        self.inner.label_swaps.subscribe()
     }
 
     /// Removes the Box container a Lost Run may have left (R-REC-3): its
@@ -1279,6 +1565,16 @@ pub fn footprint(prepared: &PreparedRevision, overhead: u64) -> u64 {
         .memory_limit_bytes
         .unwrap_or(ASSUMED_MEMORY_LIMIT)
         .saturating_add(overhead)
+}
+
+/// A reason ending in a full stop, so a sentence can follow it.
+fn full_stop(reason: Option<&str>) -> String {
+    let text = reason.unwrap_or_default().trim_end();
+    if text.is_empty() || text.ends_with(['.', '!', '?']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
+    }
 }
 
 fn short(sha: &str) -> &str {

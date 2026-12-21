@@ -78,7 +78,7 @@ class GaleIssueList extends GaleElement {
         return `<section>
           <div class="tools">
             <span>${esc(runsLine(c, queue))}${esc(footprint)}</span>
-            <button type="button" data-pause="${esc(c.name)}" data-paused="${c.paused ? '1' : ''}">${c.paused ? 'Resume' : 'Pause'}</button>
+            <button type="button" data-pause="${esc(c.name)}" data-paused="${c.paused || c.unhealthy ? '1' : ''}">${c.paused || c.unhealthy ? 'Resume' : 'Pause'}</button>
           </div>
           <button type="button" class="head" data-name="${esc(c.name)}">
             <span class="name">${esc(c.name)}</span>

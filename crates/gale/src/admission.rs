@@ -10,7 +10,9 @@
 //! Prepare reservation and any hold, its Consumer is under its cap, and
 //! neither it nor gale is Paused (Run next overrides Pause and the cap).
 //! Observed free memory below the reserve, a shrunk Capacity below what is
-//! in use, No Linux builder and no Capacity figure stop every launch.
+//! in use, No Linux builder, no Capacity figure and a tainted Host (a Run
+//! exited 5) stop every launch; an Unhealthy Consumer launches nothing
+//! (R-RUN-5). Run next overrides neither.
 //!
 //! The front candidate waiting for Capacity longer than the hold wait (or
 //! at once, for Run next) holds what is free, and nothing launches past it
@@ -178,6 +180,13 @@ impl Admission {
                 return;
             }
         };
+        let tainted = match settings::tainted(&inner.store).await {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::error!(%err, "could not read whether the Host is tainted");
+                return;
+            }
+        };
         let reservation = if inner.prepares.running().is_some() {
             settings.prepare_reservation_bytes
         } else {
@@ -191,6 +200,7 @@ impl Admission {
             paused,
             no_linux_builder: inner.linux_builder.missing(),
             available_bytes: inner.meter.available(),
+            tainted,
         };
         let all = match inner.consumers.list().await {
             Ok(all) => all,
@@ -242,6 +252,7 @@ impl Admission {
                         .filter(|r| walk::gated(r.kind))
                         .map(|r| (r.issue, inner.poller.touches(&c.name, r.issue)))
                         .collect(),
+                    unhealthy: c.unhealthy,
                 },
             );
             let queue = inner.poller.queue(&c.name);

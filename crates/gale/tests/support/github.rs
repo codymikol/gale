@@ -17,6 +17,12 @@
 //!
 //! A repo the fake does not know, or has hidden, is `null` with a
 //! `NOT_FOUND` error, as GitHub answers a repo a token cannot see.
+//!
+//! The only REST writes gale makes are label swaps (ADR 0002), and the fake
+//! answers them as GitHub does: `POST /repos/{o}/{r}/labels` (201, or 422
+//! when the label exists), `POST /repos/{o}/{r}/issues/{n}/labels` (adds,
+//! creating unknown labels) and `DELETE /repos/{o}/{r}/issues/{n}/labels/{l}`
+//! (404 when the issue does not carry it).
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
@@ -24,10 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use serde_json::{Value, json};
 
 /// The token the fake `gh` prints and the fake GitHub accepts by default.
@@ -87,6 +93,8 @@ struct FakeRepo {
     issues: Vec<FakeIssue>,
     /// Open PRs: head branch and changed files.
     pulls: Vec<(String, Vec<String>)>,
+    /// The repo's labels, as created through the API.
+    labels: Vec<String>,
 }
 
 /// One GraphQL query the fake answered: its operation name and variables.
@@ -117,6 +125,8 @@ struct Inner {
     seen: Vec<String>,
     repos: HashMap<String, FakeRepo>,
     queries: Vec<Query>,
+    /// Every REST write, as `METHOD path`.
+    writes: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -132,6 +142,15 @@ impl FakeGitHub {
         let app = Router::new()
             .route("/rate_limit", get(rate_limit))
             .route("/graphql", post(graphql))
+            .route("/repos/{owner}/{name}/labels", post(create_label))
+            .route(
+                "/repos/{owner}/{name}/issues/{number}/labels",
+                post(add_labels),
+            )
+            .route(
+                "/repos/{owner}/{name}/issues/{number}/labels/{label}",
+                delete(remove_label),
+            )
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -202,6 +221,32 @@ impl FakeGitHub {
     /// Every GraphQL query answered so far.
     pub fn queries(&self) -> Vec<Query> {
         self.inner.lock().unwrap().queries.clone()
+    }
+
+    /// The labels `issue` of `repo` carries now.
+    pub fn labels_of(&self, repo: &str, issue: u64) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .repos
+            .get(repo)
+            .and_then(|r| r.issues.iter().find(|i| i.number == issue))
+            .map(|i| i.labels.clone())
+            .unwrap_or_default()
+    }
+
+    /// The labels `repo` has (created through the API).
+    pub fn repo_labels(&self, repo: &str) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .repos
+            .get(repo)
+            .map(|r| r.labels.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every REST write so far, as `METHOD path`.
+    pub fn writes(&self) -> Vec<String> {
+        self.inner.lock().unwrap().writes.clone()
     }
 
     /// Forgets the queries answered so far.
@@ -426,6 +471,133 @@ async fn graphql(
         res["errors"] = Value::Array(errors);
     }
     (StatusCode::OK, res.to_string()).into_response()
+}
+
+/// Takes a REST write: the token must be accepted and the repo visible.
+fn write(
+    inner: &mut Inner,
+    headers: &HeaderMap,
+    what: String,
+    repo: &str,
+) -> Result<(), axum::response::Response> {
+    let token = bearer(headers);
+    inner.seen.push(token.clone());
+    if !inner.accepted.contains(&token) {
+        return Err((StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials"}"#).into_response());
+    }
+    inner.writes.push(what);
+    if inner.repos.get(repo).is_none_or(|r| r.hidden) {
+        return Err((StatusCode::NOT_FOUND, r#"{"message":"Not Found"}"#).into_response());
+    }
+    Ok(())
+}
+
+async fn create_label(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    UrlPath((owner, name)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    let repo = format!("{owner}/{name}");
+    let mut inner = inner.lock().unwrap();
+    let req: Value = serde_json::from_str(&body).unwrap_or_default();
+    let label = req["name"].as_str().unwrap_or_default().to_owned();
+    if let Err(res) = write(
+        &mut inner,
+        &headers,
+        format!("POST /repos/{repo}/labels {label}"),
+        &repo,
+    ) {
+        return res;
+    }
+    let r = inner.repos.get_mut(&repo).unwrap();
+    if r.labels.contains(&label) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}]}"#,
+        )
+            .into_response();
+    }
+    r.labels.push(label.clone());
+    (StatusCode::CREATED, json!({ "name": label }).to_string()).into_response()
+}
+
+async fn add_labels(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    UrlPath((owner, name, number)): UrlPath<(String, String, u64)>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    let repo = format!("{owner}/{name}");
+    let mut inner = inner.lock().unwrap();
+    let req: Value = serde_json::from_str(&body).unwrap_or_default();
+    let labels: Vec<String> = req["labels"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Err(res) = write(
+        &mut inner,
+        &headers,
+        format!(
+            "POST /repos/{repo}/issues/{number}/labels {}",
+            labels.join(",")
+        ),
+        &repo,
+    ) {
+        return res;
+    }
+    let r = inner.repos.get_mut(&repo).unwrap();
+    for l in &labels {
+        if !r.labels.contains(l) {
+            r.labels.push(l.clone());
+        }
+    }
+    let Some(issue) = r.issues.iter_mut().find(|i| i.number == number) else {
+        return (StatusCode::NOT_FOUND, r#"{"message":"Not Found"}"#).into_response();
+    };
+    for l in labels {
+        if !issue.labels.contains(&l) {
+            issue.labels.push(l);
+        }
+    }
+    let out: Vec<Value> = issue.labels.iter().map(|l| json!({ "name": l })).collect();
+    (StatusCode::OK, Value::Array(out).to_string()).into_response()
+}
+
+async fn remove_label(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    UrlPath((owner, name, number, label)): UrlPath<(String, String, u64, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let repo = format!("{owner}/{name}");
+    let mut inner = inner.lock().unwrap();
+    if let Err(res) = write(
+        &mut inner,
+        &headers,
+        format!("DELETE /repos/{repo}/issues/{number}/labels/{label}"),
+        &repo,
+    ) {
+        return res;
+    }
+    let r = inner.repos.get_mut(&repo).unwrap();
+    let Some(issue) = r
+        .issues
+        .iter_mut()
+        .find(|i| i.number == number && i.labels.contains(&label))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            r#"{"message":"Label does not exist"}"#,
+        )
+            .into_response();
+    };
+    issue.labels.retain(|l| *l != label);
+    (StatusCode::OK, "[]").into_response()
 }
 
 fn is_open(repos: &HashMap<String, FakeRepo>, repo: &str, number: u64) -> bool {

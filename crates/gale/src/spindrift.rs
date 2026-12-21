@@ -449,6 +449,10 @@ pub const RESEARCH_LABEL: &str = "agent-research";
 /// `TriggerLabel`).
 pub const RECOVER_TRIGGER_LABEL: &str = "agent-recover-trigger";
 
+/// The one label gale writes, on a Startup failure (ADR 0002). It is
+/// gale's, not spindrift's, so it is not a setting.
+pub const STARTUP_FAILED_LABEL: &str = "agent-startup-failed";
+
 fn research_label() -> String {
     RESEARCH_LABEL.into()
 }
