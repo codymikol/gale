@@ -62,6 +62,34 @@ fn the_in_container_build_fallback_line_is_recognised() {
 }
 
 #[test]
+fn a_missing_box_image_is_known_by_its_last_stderr_line() {
+    for name in ["missing-image-oci.stderr", "missing-image-bwrap.stderr"] {
+        let text = fixture(name);
+        let last = text.lines().last().unwrap();
+        assert!(spindrift::is_missing_image(last), "{name}: {last}");
+    }
+    // A snapshot path that is a directory is the same miss.
+    assert!(spindrift::is_missing_image(
+        r#"nix store snapshot at /c/.spindrift/nix-var-snapshot/g/db.sqlite is a directory, not a file; run "launcher build" first"#
+    ));
+    for other in [
+        "error: attribute 'spindrift' missing",
+        "gh: Bad credentials (HTTP 401)",
+        "image absent",
+    ] {
+        assert!(!spindrift::is_missing_image(other), "{other}");
+    }
+}
+
+#[test]
+fn the_bwrap_snapshot_lives_in_the_clone_by_generation() {
+    assert_eq!(
+        spindrift::snapshot_db(Path::new("/c"), "aaaa-agent-closure"),
+        Path::new("/c/.spindrift/nix-var-snapshot/aaaa-agent-closure/db.sqlite")
+    );
+}
+
+#[test]
 fn the_spindrift_input_is_found_by_owner_and_repo_whatever_its_name() {
     assert_eq!(
         spindrift::locked_input(&fixture("flake.lock")),

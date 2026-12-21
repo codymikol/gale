@@ -207,6 +207,41 @@ pub fn is_container_fallback(line: &str) -> bool {
         .starts_with("==> no host Linux builder; building the image inside a ")
 }
 
+/// Whether `line`, a `--no-build` Run's last stderr line, is spindrift
+/// finding its Box image missing before it claimed anything (R-SUP-5).
+/// spindrift has no exit code for it, so the text is the contract:
+/// OCI's ``image absent; run `spindrift build` `` and bwrap's
+/// `nix store snapshot not found at <path>; run "launcher build" first`
+/// (or `... at <path> is a directory, not a file; ...`).
+pub fn is_missing_image(line: &str) -> bool {
+    let line = line.trim();
+    line.contains("image absent; run `spindrift build`")
+        || (line.contains("nix store snapshot ")
+            && line.ends_with("; run \"launcher build\" first"))
+}
+
+/// The nix-in-box snapshot spindrift's bwrap runner checks before a
+/// `--no-build` Run (R-SUP-6): `<Clone>/.spindrift/nix-var-snapshot/
+/// <generation>/db.sqlite`.
+pub fn snapshot_db(clone: &Path, generation: &str) -> std::path::PathBuf {
+    clone
+        .join(".spindrift")
+        .join("nix-var-snapshot")
+        .join(generation)
+        .join("db.sqlite")
+}
+
+/// The CLI that answers for an OCI runtime, for probing it; `None` for
+/// bwrap and runtimes gale does not know.
+pub fn runtime_cli(runtime: &str) -> Option<&'static str> {
+    match runtime {
+        "podman" => Some("podman"),
+        "docker" | "rancher" => Some("docker"),
+        "nerdctl" => Some("nerdctl"),
+        _ => None,
+    }
+}
+
 /// A docker-style size (`5g`, `512m`, `1073741824`) in bytes. Empty means
 /// unset.
 pub fn memory_limit(text: &str) -> Result<Option<u64>, String> {
