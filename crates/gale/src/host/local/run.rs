@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::super::{LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess};
+use super::super::{BoxSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess};
 use super::{LocalHost, TOKEN_VAR};
 use crate::host::HostFailure;
 use crate::spindrift;
@@ -47,6 +47,18 @@ const PID_TIMEOUT: Duration = Duration::from_secs(30);
 impl LocalHost {
     fn run_dir(&self, run: &str) -> PathBuf {
         self.runs.join(run)
+    }
+
+    /// Deletes a Run's directory. `run` must look like a Run id, so it
+    /// names a directory under `runs/` and nothing else.
+    pub(super) fn remove_run_dir_now(&self, run: &str) -> io::Result<()> {
+        if run.is_empty() || !run.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a Run id"));
+        }
+        match std::fs::remove_dir_all(self.run_dir(run)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
     }
 
     pub(super) async fn launch_now(&self, spec: LaunchSpec) -> Result<RunProcess, HostFailure> {
@@ -122,6 +134,44 @@ impl LocalHost {
             exit_code,
             gone,
         })
+    }
+
+    /// `<cli> rm -f agent-<hash>-issue-<N>`, the Box spindrift would have
+    /// started from the Clone (R-REC-3). spindrift names the Box after its
+    /// cwd with symlinks resolved, and Runs start at the Clone root.
+    pub(super) async fn remove_box_now(&self, spec: BoxSpec) -> Result<(), HostFailure> {
+        let Some(cli) = spindrift::container_cli(&spec.runtime) else {
+            return Ok(());
+        };
+        let clone = self.clone_dir(&spec.consumer);
+        let cwd = std::fs::canonicalize(&clone).unwrap_or(clone);
+        let name = spindrift::box_name(&cwd, spec.issue);
+        let out = match Command::new(cli)
+            .args(["rm", "-f", &name])
+            .env("PATH", &self.path)
+            .env_remove(TOKEN_VAR)
+            .stdin(Stdio::null())
+            .output()
+            .await
+        {
+            Ok(out) => out,
+            // No CLI, no container.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(HostFailure(format!("could not run {cli}: {e}"))),
+        };
+        let said = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || said.to_lowercase().contains("no such container") {
+            return Ok(());
+        }
+        let line = said
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        Err(HostFailure(format!(
+            "{cli} rm -f {name} failed: {}",
+            line.chars().take(300).collect::<String>()
+        )))
     }
 
     pub(super) fn run_output_now(&self, run: &str) -> RunOutput {

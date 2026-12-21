@@ -34,7 +34,11 @@
 //! the saved offset through a [`Tail`], applies the records, and saves the
 //! offset. On startup, [`Runs::start`] supervises every live Run again from
 //! its saved offset, so exit detection is the same before and after a
-//! restart.
+//! restart; [`Runs::stop`] (on the App's drop) makes a stopping gale let
+//! go without ending anything. A Lost Run's leftover Box container is
+//! removed through [`Host::remove_box`] and its labels are left alone
+//! (R-REC-3). A Run whose wrapper pid now belongs to another process (its
+//! start time differs, or the host rebooted) is gone, hence Lost.
 //!
 //! Every change is published as a `run` snapshot and announced on
 //! [`Runs::changes`] with the Consumer's name, which app.rs turns into a
@@ -53,7 +57,7 @@ use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::consumers::ASSUMED_MEMORY_LIMIT;
 use crate::events::{Events, Kind};
-use crate::host::{Host, HostFailure, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess};
+use crate::host::{BoxSpec, Host, HostFailure, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess};
 use crate::poll::QueueKind;
 use crate::prepare::PreparedRevision;
 use crate::report::{Record, SettledState, Tail};
@@ -171,6 +175,9 @@ pub struct Run {
     pub exit_code: Option<i32>,
     pub created_at: String,
     pub ended_at: Option<String>,
+    /// Whether retention removed the Run's directory (R-PKG-4): its row
+    /// stays, its logs are gone.
+    pub logs_pruned: bool,
     /// Whether a `box` record was seen: spindrift claimed the issue.
     #[serde(skip)]
     pub boxed: bool,
@@ -210,7 +217,7 @@ impl Run {
 
 const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
      state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
-     wrapper_start, report_offset, exit_code, created_at, ended_at";
+     wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(9)?;
@@ -250,6 +257,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         exit_code: row.get(21)?,
         created_at: row.get(22)?,
         ended_at: row.get(23)?,
+        logs_pruned: row.get(24)?,
     };
     run.refresh_status();
     Ok(run)
@@ -316,6 +324,9 @@ struct Inner {
     /// starts for a Consumer on its way out.
     launching: tokio::sync::Mutex<()>,
     changes: broadcast::Sender<Change>,
+    /// Set once this gale stops: its supervisors let go of their Runs, which
+    /// live on for the next gale to adopt.
+    stopped: tokio::sync::watch::Sender<bool>,
 }
 
 /// Every Run on the `local` Host. Cheap to clone.
@@ -343,6 +354,7 @@ impl Runs {
                 resolved: Mutex::default(),
                 launching: tokio::sync::Mutex::new(()),
                 changes: broadcast::channel(1024).0,
+                stopped: tokio::sync::watch::Sender::new(false),
             }),
         }
     }
@@ -386,6 +398,26 @@ impl Runs {
             }
         }
         Ok(())
+    }
+
+    /// Stops supervising, leaving every Run as it is recorded (gale is
+    /// going away; the next start adopts them). Nothing ends a Run after
+    /// this.
+    pub fn stop(&self) {
+        self.inner.stopped.send_replace(true);
+    }
+
+    fn stopped(&self) -> bool {
+        *self.inner.stopped.borrow()
+    }
+
+    /// Sleeps one observation interval; false once stopped.
+    async fn pause(&self) -> bool {
+        let mut stopped = self.inner.stopped.subscribe();
+        tokio::select! {
+            _ = tokio::time::sleep(self.inner.observe_every) => !self.stopped(),
+            _ = stopped.wait_for(|s| *s) => false,
+        }
     }
 
     /// Every change, as it happens.
@@ -477,6 +509,24 @@ impl Runs {
             .into_iter()
             .map(|r| live.get(&r.id).cloned().unwrap_or(r))
             .collect())
+    }
+
+    /// Marks an ended Run's logs pruned (R-PKG-4) and publishes it.
+    pub async fn mark_logs_pruned(&self, id: &str) -> Result<(), RunsError> {
+        let rid = id.to_owned();
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE runs SET logs_pruned = 1, \
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+                    [rid],
+                )
+            })
+            .await?;
+        let run = self.get(id).await?;
+        self.publish(&run);
+        Ok(())
     }
 
     /// Launches `launch` (R-SUP-1). The caller holds
@@ -654,7 +704,7 @@ impl Runs {
         let this = self.clone();
         tokio::spawn(async move {
             let mut tail = Tail::new(offset);
-            loop {
+            while !this.stopped() {
                 let observed = match this
                     .inner
                     .host
@@ -664,10 +714,15 @@ impl Runs {
                     Ok(o) => o,
                     Err(err) => {
                         tracing::warn!(run = %id, %err, "could not look at a Run");
-                        tokio::time::sleep(this.inner.observe_every).await;
+                        if !this.pause().await {
+                            return;
+                        }
                         continue;
                     }
                 };
+                if this.stopped() {
+                    return;
+                }
                 let more = observed.report.len() >= OBSERVE_LIMIT;
                 if let Err(err) = this.take(&id, &mut tail, &observed).await {
                     tracing::error!(run = %id, %err, "could not record a Run");
@@ -693,7 +748,9 @@ impl Runs {
                     .await;
                     return;
                 }
-                tokio::time::sleep(this.inner.observe_every).await;
+                if !this.pause().await {
+                    return;
+                }
             }
         });
     }
@@ -788,6 +845,9 @@ impl Runs {
 
     /// Ends a live Run.
     async fn end(&self, id: &str, state: RunState, reason: Option<String>, code: Option<i32>) {
+        if self.stopped() {
+            return;
+        }
         let Some(mut run) = self.inner.live.lock().unwrap().get(id).cloned() else {
             return;
         };
@@ -820,6 +880,43 @@ impl Runs {
         tracing::info!(run = %id, state = run.status, "a Run ended");
         self.publish(&run);
         self.announce(&run, true);
+        if state == RunState::Lost {
+            self.remove_box(&run).await;
+        }
+    }
+
+    /// Removes the Box container a Lost Run may have left (R-REC-3): its
+    /// name would block the issue's next Box. Labels are left alone.
+    async fn remove_box(&self, run: &Run) {
+        let (consumer, host, sha) = (run.consumer.clone(), run.host.clone(), run.sha.clone());
+        let runtime = self
+            .inner
+            .store
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT runtime FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
+                    [consumer, host, sha],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+            })
+            .await;
+        let runtime = match runtime {
+            Ok(Some(Some(runtime))) => runtime,
+            Ok(_) => return,
+            Err(err) => {
+                tracing::error!(run = %run.id, %err, "could not read a Lost Run's runtime");
+                return;
+            }
+        };
+        let spec = BoxSpec {
+            consumer: run.consumer.clone(),
+            issue: run.issue,
+            runtime,
+        };
+        if let Err(err) = self.inner.host.remove_box(spec).await {
+            tracing::warn!(run = %run.id, %err, "could not remove a Lost Run's Box");
+        }
     }
 
     async fn save(&self, run: &Run) -> Result<(), StoreError> {
