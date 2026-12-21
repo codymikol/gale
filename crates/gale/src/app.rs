@@ -23,6 +23,7 @@ use crate::host::local::LocalHost;
 use crate::linux_builder::{self, LinuxBuilder};
 use crate::poll::{self, Poller};
 use crate::prepare::{self, Prepares};
+use crate::run_log::Logs;
 use crate::runs::{self, Runs};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
 use crate::status::Status;
@@ -53,6 +54,8 @@ pub struct AppState {
     pub runs: Runs,
     /// Launches what fits (R-ADM-1, R-ADM-6).
     pub admission: Admission,
+    /// Runs' log streams and their tailers (R-API-2).
+    pub logs: Logs,
 }
 
 impl AppState {
@@ -187,10 +190,11 @@ impl App {
         let runs = Runs::new(
             store.clone(),
             events.clone(),
-            host,
+            host.clone(),
             secrets.clone(),
             observe_every,
         );
+        let logs = Logs::new(host, runs.clone(), observe_every);
         let poller = Poller::new(
             github,
             credential.clone(),
@@ -209,6 +213,7 @@ impl App {
             linux_builder.clone(),
         );
         let state = AppState {
+            logs,
             runs,
             admission,
             poller,

@@ -9,7 +9,8 @@
 //! - `pid`: spindrift's pid, written before it starts;
 //! - `exit_code`: spindrift's exit status, written by atomic rename once the
 //!   relay has drained the report pipe;
-//! - `pass/`: Pass log hardlinks (R-SUP-7, a later ticket).
+//! - `pass/`: hardlinks of the Run's Pass logs, under their names in the
+//!   Clone's `.spindrift/logs/` (R-SUP-7).
 //!
 //! gale is never the parent that waits on a Run: the wrapper runs in its
 //! own session (`setsid`), and gale learns of the exit only from
@@ -25,6 +26,7 @@ use tokio::process::Command;
 use super::super::{LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess};
 use super::{LocalHost, TOKEN_VAR};
 use crate::host::HostFailure;
+use crate::run_log::LogSource;
 use crate::spindrift;
 
 /// The shell wrapper (R-SUP-2). `$1` is the Run directory and the rest is
@@ -132,6 +134,74 @@ impl LocalHost {
         }
     }
 
+    pub(super) fn log_sources_now(&self, run: &str) -> io::Result<Vec<(LogSource, u64)>> {
+        let dir = self.run_dir(run);
+        let mut out = Vec::new();
+        for source in [LogSource::Stdout, LogSource::Stderr, LogSource::Report] {
+            if let Ok(meta) = std::fs::metadata(dir.join(source.path())) {
+                out.push((source, meta.len()));
+            }
+        }
+        let entries = match std::fs::read_dir(dir.join("pass")) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        let mut passes = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if crate::run_log::pass_phase(&name).is_some() {
+                passes.push((LogSource::Pass(name), entry.metadata()?.len()));
+            }
+        }
+        passes.sort();
+        out.extend(passes);
+        Ok(out)
+    }
+
+    pub(super) fn read_log_now(
+        &self,
+        run: &str,
+        source: &LogSource,
+        offset: u64,
+        limit: usize,
+    ) -> io::Result<Vec<u8>> {
+        read_limited(&self.run_dir(run).join(source.path()), offset, limit)
+    }
+
+    pub(super) fn link_pass_log_now(
+        &self,
+        run: &str,
+        consumer: &str,
+        file: &str,
+    ) -> io::Result<bool> {
+        if crate::run_log::pass_phase(file).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a Pass log's name",
+            ));
+        }
+        let source = self
+            .clone_dir(consumer)
+            .join(".spindrift")
+            .join("logs")
+            .join(file);
+        if !source.exists() {
+            return Ok(false);
+        }
+        let pass = self.run_dir(run).join("pass");
+        create_private_dir(&pass)?;
+        match std::fs::hard_link(&source, pass.join(file)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) async fn dispatch_reason_now(
         &self,
         consumer: &str,
@@ -221,6 +291,10 @@ fn read_exit_code(dir: &Path) -> io::Result<Option<i32>> {
 }
 
 fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+    read_limited(path, offset, OBSERVE_LIMIT)
+}
+
+fn read_limited(path: &Path, offset: u64, limit: usize) -> io::Result<Vec<u8>> {
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -228,7 +302,7 @@ fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     };
     file.seek(io::SeekFrom::Start(offset))?;
     let mut out = Vec::new();
-    file.take(OBSERVE_LIMIT as u64).read_to_end(&mut out)?;
+    file.take(limit as u64).read_to_end(&mut out)?;
     Ok(out)
 }
 

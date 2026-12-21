@@ -21,6 +21,7 @@ pub mod forge;
 pub mod github;
 pub mod leaks;
 pub mod nix;
+pub mod sse;
 
 use forge::FakeForge;
 use github::FakeGitHub;
