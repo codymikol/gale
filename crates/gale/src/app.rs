@@ -220,6 +220,7 @@ impl App {
             data_dir.runs_dir(),
             data_dir.askpass_path(),
             path,
+            probe,
         )?);
         let linux_builder = LinuxBuilder::new(host.clone());
         let prepares = Prepares::new(
@@ -257,9 +258,9 @@ impl App {
             consumers.clone(),
             events.clone(),
             runs.clone(),
-            host,
+            host.clone(),
         );
-        let meter = Meter::start(probe).await;
+        let meter = Meter::start(host.clone()).await;
         let admission = Admission::new(
             store.clone(),
             meter.clone(),
