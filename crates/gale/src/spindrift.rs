@@ -220,6 +220,29 @@ pub fn is_missing_image(line: &str) -> bool {
             && line.ends_with("; run \"launcher build\" first"))
 }
 
+/// Whether `line`, the last stderr line of a Run that exited before its
+/// Box, is `nix run` failing on the Consumer's flake itself: the flake is
+/// broken, or it provides no spindrift to run (R-RUN-4). These are nix's
+/// own evaluation errors; a fetch that failed, or spindrift refusing its
+/// config, is not one (it is a decline, and only three in a row count).
+pub fn is_broken_flake(line: &str) -> bool {
+    let l = line.trim().to_ascii_lowercase();
+    [
+        "does not provide attribute",
+        "does not contain a 'flake.nix'",
+        "is not a flake",
+        "syntax error",
+        "undefined variable",
+        "infinite recursion",
+        "evaluation aborted",
+        "cannot coerce",
+        "while evaluating",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+        || (l.contains("attribute '") && l.contains("missing"))
+}
+
 /// The nix-in-box snapshot spindrift's bwrap runner checks before a
 /// `--no-build` Run (R-SUP-6): `<Clone>/.spindrift/nix-var-snapshot/
 /// <generation>/db.sqlite`.
@@ -695,6 +718,33 @@ pub fn recoverable_failure(reason: &str, note: &str, bundle: bool) -> bool {
             .split_whitespace()
             .filter_map(|w| w.strip_prefix("status="))
             .any(|s| unexpected(s, bundle))
+}
+
+#[cfg(test)]
+mod broken_flake_tests {
+    use super::is_broken_flake;
+
+    #[test]
+    fn nix_evaluation_errors_are_a_broken_flake() {
+        assert!(is_broken_flake(
+            "error: flake 'git+file:///x' does not provide attribute 'apps.x86_64-linux.default'"
+        ));
+        assert!(is_broken_flake("       error: attribute 'spindrift' missing"));
+        assert!(is_broken_flake("error: syntax error, unexpected '}'"));
+        assert!(is_broken_flake("error: undefined variable 'pkgs'"));
+        assert!(is_broken_flake(
+            "error: path '/x' does not contain a 'flake.nix', searching up"
+        ));
+    }
+
+    #[test]
+    fn fetch_and_config_errors_are_not() {
+        assert!(!is_broken_flake(
+            "error: unable to download 'https://cache.nixos.org/x.narinfo': Couldn't resolve host name"
+        ));
+        assert!(!is_broken_flake("config-invalid: MAX_PARALLEL is set"));
+        assert!(!is_broken_flake(""));
+    }
 }
 
 #[cfg(test)]

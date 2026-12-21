@@ -10,12 +10,15 @@
 //! ```text
 //! starting ──► running ──► gating ──► settled(complete | failed | recoverable | ambiguous)
 //!    │            └ phase: initial, fix-pass-N, conflict-resolve (from `box` records)
-//!    ├──► declined        (exit 0, 3 or 5 before any Box: spindrift would not take it)
-//!    └──► startup_failed  (any other exit before a Box, or the third decline
-//!                          of the issue in a row; gale labels it agent-startup-failed)
-//! any live ──► cancelled (exit 7) | lost (wrapper gone with no exit_code,
-//!                                       or exit after a Box with no `settled`)
+//!    ├──► declined        (any other exit before a Box: spindrift did not take it)
+//!    └──► startup_failed  (the flake broken or providing no spindrift, or the
+//!                          third decline of the issue in a row; gale labels it
+//!                          agent-startup-failed)
+//! any live ──► cancelled (exit 7) | lost (wrapper gone with no exit_code)
 //! ```
+//!
+//! A spindrift that exits after its Box without a `settled` record ended,
+//! so it is not Lost: it settles `ambiguous`, as gale cannot tell how.
 //!
 //! gale owns `starting` and every ending that is not `settled`; it observes
 //! `running` (a `box` record), `gating` (a `ci_wait` record, or a `recover`
@@ -1360,6 +1363,7 @@ impl Runs {
                 .await;
             return;
         }
+        let mut run_ambiguous = false;
         let (state, reason) = match run.outcome {
             None if missed => (
                 RunState::StartupFailed,
@@ -1391,28 +1395,43 @@ impl Runs {
                 };
                 (RunState::Settled, recorded.or(run.reason.clone()))
             }
-            None if !run.boxed && (code == 0 || code == 3) => (
-                RunState::Declined,
-                Some(format!(
-                    "spindrift did not take #{} (exit {code}){said}",
-                    run.issue
-                )),
-            ),
             None if code == 7 => (
                 RunState::Cancelled,
                 Some("spindrift was stopped by a signal (exit 7).".to_owned()),
             ),
-            None if run.boxed => (
-                RunState::Lost,
-                Some(format!(
-                    "spindrift exited {code} after starting a Box, without settling #{}{said}",
-                    run.issue
-                )),
-            ),
+            // It exited, so it is not Lost (R-SUP-4), and spindrift tore
+            // its Box down; but nothing says how the issue ended.
+            None if run.boxed => {
+                run_ambiguous = true;
+                (
+                    RunState::Settled,
+                    Some(format!(
+                        "spindrift exited {code} after starting a Box, without settling #{}{said} \
+                         gale cannot tell how it ended.",
+                        run.issue,
+                        said = full_stop(Some(&said)),
+                    )),
+                )
+            }
+            // The flake is broken or provides no spindrift (R-RUN-4).
+            None if output
+                .stderr
+                .as_deref()
+                .is_some_and(spindrift::is_broken_flake) =>
+            {
+                (
+                    RunState::StartupFailed,
+                    Some(format!(
+                        "spindrift exited {code} before starting a Box{said}"
+                    )),
+                )
+            }
+            // Anything else before a Box: spindrift did not take it.
             None => (
-                RunState::StartupFailed,
+                RunState::Declined,
                 Some(format!(
-                    "spindrift exited {code} before starting a Box{said}"
+                    "spindrift did not take #{} (exit {code}){said}",
+                    run.issue
                 )),
             ),
         };
@@ -1428,7 +1447,7 @@ impl Runs {
             if let Err(err) = settings::set_tainted(&self.inner.store, Some(why)).await {
                 tracing::error!(%err, "could not record the host-tainted pause");
             }
-            if state == RunState::StartupFailed {
+            if state == RunState::Declined {
                 (
                     RunState::Declined,
                     Some(format!(
@@ -1464,6 +1483,9 @@ impl Runs {
                 tracing::info!(run = %id, secret = %name, "dropping a cached Secret after an auth failure");
                 self.inner.secrets.forget(&scope, &name);
             }
+        }
+        if run_ambiguous && let Some(r) = self.inner.live.lock().unwrap().get_mut(id) {
+            r.outcome = Some(SettledState::Ambiguous);
         }
         self.end(id, state, reason, Some(code)).await;
     }

@@ -405,6 +405,39 @@ async fn a_run_that_fails_before_its_box_is_a_startup_failure() {
     assert!(reason.contains("does not provide attribute"), "{reason}");
 }
 
+/// Lost is only "no exit_code and the pid is gone" (R-SUP-4). A spindrift
+/// that exits after its Box without settling did end, so its outcome is
+/// one gale cannot tell: ambiguous. spindrift tore its own Box down, so
+/// gale removes nothing.
+#[tokio::test]
+async fn a_run_that_exits_after_its_box_without_settling_is_ambiguous_not_lost() {
+    let gale = launching().await;
+    ready(&gale, "api").await;
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"initial"}'
+echo "panic: runtime error" >&2
+exit 1
+"#,
+    );
+    eligible(&gale, "api", 6);
+
+    poll(&gale).await;
+
+    let run = until_run(&gale, 6, "ended", |r| r["live"] == false).await;
+    assert_eq!(run["state"], "settled", "{run:#}");
+    assert_eq!(run["outcome"], "ambiguous", "{run:#}");
+    assert_eq!(run["status"], "ambiguous", "{run:#}");
+    assert_eq!(run["exit_code"], 1);
+    let reason = run["reason"].as_str().unwrap();
+    assert!(reason.contains("without settling"), "{reason}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let containers =
+        std::fs::read_to_string(gale.bin.join("containers.log")).unwrap_or_default();
+    assert!(!containers.contains(" rm "), "gale removed a Box: {containers}");
+}
+
 #[tokio::test]
 async fn a_run_whose_processes_vanish_without_an_exit_code_is_lost() {
     let gale = launching().await;

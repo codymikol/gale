@@ -261,8 +261,9 @@ async fn a_runtime_that_does_not_answer_is_not_prepared_again() {
 }
 
 #[tokio::test]
-async fn a_failure_that_only_looks_like_a_miss_is_a_startup_failure_at_once() {
-    // The text, but the report is not empty: spindrift got further.
+async fn a_failure_that_only_looks_like_a_miss_is_not_prepared_again() {
+    // The text, but the report is not empty: spindrift got further. It is
+    // an ordinary exit before a Box (a decline, R-RUN-4), not a miss.
     let gale = launching().await;
     let sha = ready(&gale, "api", &Spindrift::default()).await;
     set_dispatch(
@@ -277,7 +278,7 @@ exit 1
     poll(&gale).await;
 
     let run = ended(&gale, 12).await;
-    assert_eq!(run["state"], "startup_failed", "{run:#}");
+    assert_eq!(run["state"], "declined", "{run:#}");
     let nix = log(&gale.bin);
     assert_eq!(count(&nix, &format!("build-start {sha}")), 1, "{nix}");
 }
