@@ -126,6 +126,37 @@ async fn a_run_ending_raises_one_ending_notice() {
     assert!(n["at"].as_str().unwrap().ends_with('Z'));
 }
 
+/// One Notice per Run ending (R-NOT-1), even if the watcher fell behind
+/// the Run changes: catching up raises the endings it missed, once, and
+/// none for an ending the Operator caused.
+#[tokio::test]
+async fn catching_up_raises_the_ending_notices_a_lagged_watcher_missed() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    eligible(&gale, "api", 4);
+    poll_and_pass(&gale).await;
+    ended(&gale, 1).await;
+    until_notices(&gale, 1).await;
+    // As if the watcher had missed it.
+    let db = rusqlite::Connection::open(gale.app.data_dir().db_path()).unwrap();
+    db.execute("DELETE FROM notices", []).unwrap();
+    drop(db);
+
+    let notices_ = &gale.app.state().notices;
+    notices_.catch_up(&gale.app.state().runs).await.unwrap();
+    notices_.catch_up(&gale.app.state().runs).await.unwrap();
+
+    let all = notices(&gale).await;
+    assert_eq!(all.len(), 1, "{all:#?}");
+    assert_eq!(all[0]["level"], "ending");
+    assert!(
+        all[0]["subject"]
+            .as_str()
+            .unwrap()
+            .starts_with("issue=api/4&run=")
+    );
+}
+
 /// Boxes, then exits 7 on the second SIGTERM (Cancel's two).
 const CANCELLABLE: &str = r#"
 terms=0
@@ -245,13 +276,34 @@ async fn a_consumer_turning_unhealthy_raises_one_problem_until_it_clears_and_ret
     assert_eq!(unhealthy[0]["level"], "problem");
     let text = unhealthy[0]["text"].as_str().unwrap();
     assert!(text.contains("Unhealthy"), "{text}");
-    // Each Startup failure is a problem about its issue too.
-    let failures: Vec<_> = all
-        .iter()
-        .filter(|n| n["subject"].as_str().unwrap().starts_with("issue=api/"))
-        .collect();
-    assert_eq!(failures.len(), 2, "{all:#?}");
-    assert!(failures.iter().all(|n| n["level"] == "problem"));
+    // Each Startup failure is a Run ending. #4, labelled agent-startup-failed
+    // and so off the Queue, enters Needs attention: a problem too (R-NOT-1).
+    // #5 is left as it is, in the Queue: the Consumer is the problem.
+    let all = until(&gale, "/api/notices", "a problem about #4", |v| {
+        v["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["level"] == "problem" && n["subject"] == "issue=api/4")
+    })
+    .await["notices"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let levels = |prefix: &str| -> Vec<String> {
+        let mut out: Vec<String> = all
+            .iter()
+            .filter(|n| n["subject"].as_str().unwrap().starts_with(prefix))
+            .map(|n| n["level"].as_str().unwrap().to_owned())
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(levels("issue=api/4"), ["ending", "problem"], "{all:#?}");
+    assert!(
+        levels("issue=api/5").contains(&"ending".to_owned()),
+        "{all:#?}"
+    );
 
     // Held: the Consumer changing again raises nothing more.
     let res = gale

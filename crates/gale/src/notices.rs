@@ -5,12 +5,11 @@
 //!
 //! Two sources raise them:
 //!
-//! - **Run endings**, from [`Runs::changes`]: one Notice per ending, except
+//! - **Run endings**, from [`Runs::changes`]: one `ending` per ending, except
 //!   a Declined Run and one the Operator's Stop, Cancel or Force kill ended.
-//!   An ending that puts its issue under Needs attention (failed, ambiguous,
-//!   recoverable, startup-failed, lost) is a `problem` rather than an
-//!   `ending`: one Notice per event, at its most urgent level. A failed
-//!   automatic recover is an `ending`: gale is still recovering the issue,
+//!   An ending that puts its issue under Needs attention also raises a
+//!   `problem`, from the issue's Queue row (below). A failed automatic
+//!   recover leaves its issue a `recover` row: gale is still recovering it,
 //!   and says so with a `problem` when it stops (the Queue's `failed` item).
 //! - **Problems that hold**, read off the published snapshots (`consumer`,
 //!   `queue`, `status`): each snapshot says which problems hold now in its
@@ -34,9 +33,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
-use crate::actor::Actor;
 use crate::events::{Events, Item, Kind};
-use crate::poll::QueueKind;
 use crate::runs::{Run, RunState, Runs};
 use crate::store::{Store, StoreError};
 
@@ -128,6 +125,9 @@ struct Inner {
     /// Problems held before this start, not cleared until the grace ends.
     boot_held: Mutex<HashSet<String>>,
     grace_until: Instant,
+    /// When this gale started, RFC 3339: catching up looks at Runs that
+    /// ended since.
+    started_at: String,
 }
 
 impl Notices {
@@ -146,6 +146,7 @@ impl Notices {
                 events,
                 boot_held: Mutex::new(held),
                 grace_until: Instant::now() + grace,
+                started_at: crate::github::rfc3339(unix_now() - 1),
             }),
         })
     }
@@ -256,6 +257,32 @@ impl Notices {
         Ok(notice)
     }
 
+    /// Raises the ending Notice of every Run that ended since this gale
+    /// started and has none yet (R-NOT-1: one per ending), as after the
+    /// watcher fell behind the Run changes. An ending the Operator caused
+    /// is told by their Stop, Cancel or Force kill Action.
+    pub async fn catch_up(&self, runs: &Runs) -> Result<(), StoreError> {
+        for run in runs.ended_since(&self.inner.started_at).await? {
+            let id = run.id.clone();
+            let by_operator = self
+                .inner
+                .store
+                .call(move |conn| {
+                    conn.query_row(
+                        "SELECT 1 FROM actions WHERE run = ?1 \
+                         AND what IN ('stop', 'cancel', 'force_kill')",
+                        [id],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                })
+                .await?
+                .is_some();
+            self.ended(&run, by_operator).await?;
+        }
+        Ok(())
+    }
+
     /// Publishes the snapshot and follows Run endings and every snapshot
     /// on the state stream. Call before anything publishes or ends a Run.
     pub async fn start(&self, runs: &Runs) -> Result<(), StoreError> {
@@ -271,10 +298,10 @@ impl Notices {
             let change = match changes.recv().await {
                 Ok(change) => change,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(
-                        missed = n,
-                        "missed Run changes: some endings raise no Notice"
-                    );
+                    tracing::warn!(missed = n, "missed Run changes: catching up on endings");
+                    if let Err(err) = self.catch_up(&runs).await {
+                        tracing::error!(%err, "could not catch up on Run endings");
+                    }
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
@@ -363,13 +390,13 @@ fn insert(
     )
 }
 
-/// The Notice an ended Run gets, if any: its level and text.
+/// The `ending` Notice an ended Run gets, if any: its level and text. An
+/// ending that puts its issue under Needs attention also raises a
+/// `problem`, from the Queue row it leaves ([`triggers`]).
 pub fn ending(run: &Run, by_operator: bool) -> Option<(Level, String)> {
     if by_operator || run.state == RunState::Declined || run.state.is_live() {
         return None;
     }
-    let auto_recover = run.kind == QueueKind::Recover && run.actor == Actor::Gale;
-    let attention = ATTENTION.contains(&run.status) && !(auto_recover && run.status == "failed");
     let reason = run
         .reason
         .as_deref()
@@ -377,25 +404,17 @@ pub fn ending(run: &Run, by_operator: bool) -> Option<(Level, String)> {
         .map(|r| format!(" {r}"))
         .unwrap_or_default();
     let who = format!("{} #{}", run.consumer, run.issue);
-    Some(match attention {
-        true => (
-            Level::Problem,
-            format!("{who} needs attention: {}.{reason}", word(run.status)),
+    let pr = match (&run.pr_url, reason.is_empty()) {
+        (Some(pr), true) => format!(" {pr}"),
+        _ => String::new(),
+    };
+    Some((
+        Level::Ending,
+        format!(
+            "{who} ended {}.{reason}{pr}",
+            word(run.status).to_lowercase()
         ),
-        false => {
-            let pr = match (&run.pr_url, reason.is_empty()) {
-                (Some(pr), true) => format!(" {pr}"),
-                _ => String::new(),
-            };
-            (
-                Level::Ending,
-                format!(
-                    "{who} ended {}.{reason}{pr}",
-                    word(run.status).to_lowercase()
-                ),
-            )
-        }
-    })
+    ))
 }
 
 /// A status as words.

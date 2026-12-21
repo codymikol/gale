@@ -273,6 +273,7 @@ One **Operator**: a developer running spindrift for several repos (their own, th
   POST   /api/runs/{id}/stop|cancel|force-kill|retry|recover
   GET    /api/runs/{id}/log?from=<cursor>               (SSE)
   GET    /api/activity?issue=<consumer>/<n> | ?consumer=<name>   (newest first, limit)
+  GET    /api/notices?limit=                    (newest first; R-NOT-1)
   GET    /api/status
   GET    /api/settings                          PUT   (see G-3)
   GET    /api/credential                        PUT;  POST /api/credential/test|refresh   (see G-3)
@@ -340,7 +341,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
 ### 4.13 Notices and notifications ([Notifications](https://github.com/codymikol/gale/issues/26))
 
 - **R-NOT-1: Notices.** gale records a **Notice** (id, level `problem` or `ending`, subject, text, time) in SQLite whenever a trigger fires, and keeps it forever.
-  - **Ending:** one per Run ending, except Declined Runs and endings the Operator caused. An ending that puts its issue under Needs attention raises that one Notice as a problem instead; a failed automatic recover stays an ending, since gale is still recovering the issue.
+  - **Ending:** one per Run ending, except Declined Runs and endings the Operator caused.
   - **Problem:** fires on a transition into a state that needs the Operator, again only after it clears and returns. The transitions are:
     - an issue entering Needs attention;
     - a Consumer becoming Unhealthy, Secrets unavailable or Unreachable;

@@ -892,6 +892,22 @@ impl Runs {
             .collect())
     }
 
+    /// Every Run that ended at or after `at` (RFC 3339), oldest first.
+    pub async fn ended_since(&self, at: &str) -> Result<Vec<Run>, StoreError> {
+        let at = at.to_owned();
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.prepare(&format!(
+                    "SELECT {COLUMNS} FROM runs WHERE ended_at IS NOT NULL \
+                     AND julianday(ended_at) >= julianday(?1) ORDER BY id"
+                ))?
+                .query_map([at], from_row)?
+                .collect()
+            })
+            .await
+    }
+
     /// Marks an ended Run's logs pruned (R-PKG-4) and publishes it.
     pub async fn mark_logs_pruned(&self, id: &str) -> Result<(), RunsError> {
         let rid = id.to_owned();

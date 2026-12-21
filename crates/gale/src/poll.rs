@@ -40,6 +40,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::actor::Actor;
 use crate::admission::walk::{self, Code, Key, Verdict, Walk};
 use crate::blockers::{self, Ref};
 use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
@@ -172,6 +173,10 @@ pub struct Queue {
     /// launches an issue at most once per poll that shows it eligible.
     #[serde(skip)]
     pub poll: u64,
+    /// When this poll asked GitHub, in Unix milliseconds: a Run that ended
+    /// after then is newer than the labels it read.
+    #[serde(skip)]
+    pub asked_ms: i64,
 }
 
 impl Queue {
@@ -181,6 +186,7 @@ impl Queue {
             polled_at: None,
             items: Vec::new(),
             poll: 0,
+            asked_ms: 0,
         }
     }
 
@@ -188,13 +194,30 @@ impl Queue {
     /// when the poll no longer lists it (spindrift swapped its label on
     /// claiming it); then a row for each issue whose latest Run ended and
     /// that no list holds now, with that Run's status (R-WEB-3: rows are
-    /// issues). A listed issue shows as polled: labels win.
+    /// issues). An issue listed by a poll after its Run ended shows as
+    /// polled (labels win); a poll from before then is out of date for it.
     fn with_runs(mut self, live: &[Run], ended: &[Run]) -> Queue {
         for run in ended.iter().filter(|r| r.consumer == self.consumer) {
-            if self.items.iter().any(|i| i.number == run.issue)
-                || live.iter().any(|l| l.issue == run.issue)
-            {
+            if live.iter().any(|l| l.issue == run.issue) {
                 continue;
+            }
+            // The poll asked GitHub before the Run ended: its labels are
+            // older than the Run's ending.
+            let stale = run
+                .ended_at
+                .as_deref()
+                .and_then(rfc3339_ms)
+                .is_some_and(|ended| self.asked_ms < ended);
+            // A failed automatic recover leaves the issue as it was: gale is
+            // still recovering it (R-REC-1), as its polled row says.
+            let recovering = run.kind == QueueKind::Recover
+                && run.actor == Actor::Gale
+                && run.outcome == Some(SettledState::Failed);
+            if let Some(at) = self.items.iter().position(|i| i.number == run.issue) {
+                if !stale || recovering {
+                    continue;
+                }
+                self.items.remove(at);
             }
             let Some(status) = ended_status(run) else {
                 continue;
@@ -544,6 +567,7 @@ impl Poller {
                         polled_at: Some(github::rfc3339(unix_now())),
                         items: Vec::new(),
                         poll: 0,
+                        asked_ms: unix_ms(),
                     })
                     .await;
                     continue;
@@ -688,6 +712,7 @@ impl Poller {
                 }),
             })
             .collect();
+        let asked_ms = unix_ms();
         let github = &self.inner.github;
         let answers = match self
             .ask(&mut token, |t| {
@@ -712,6 +737,7 @@ impl Poller {
                         polled_at: Some(polled_at.clone()),
                         items: Vec::new(),
                         poll: 0,
+                        asked_ms,
                     })
                     .await;
                 }
@@ -899,6 +925,7 @@ impl Poller {
                 polled_at: Some(polled_at.clone()),
                 items,
                 poll: 0,
+                asked_ms,
             })
             .await;
         }
@@ -1330,6 +1357,25 @@ impl Planned {
             controls: Vec::new(),
         }
     }
+}
+
+/// Now, in Unix milliseconds.
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// An RFC 3339 UTC time with optional fraction, in Unix milliseconds.
+fn rfc3339_ms(text: &str) -> Option<i64> {
+    let secs = github::parse_rfc3339(text)?;
+    let frac = text
+        .trim()
+        .trim_end_matches('Z')
+        .split_once('.')
+        .map_or("", |(_, f)| f);
+    let ms: String = frac.chars().chain("000".chars()).take(3).collect();
+    Some(secs * 1000 + ms.parse::<i64>().ok()?)
 }
 
 fn unix_now() -> i64 {
