@@ -174,6 +174,25 @@ pub struct BoxSpec {
     pub runtime: String,
 }
 
+/// A signal gale sends a Run's spindrift (R-RUN-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// spindrift's drain, or its abort when it is the second.
+    Term,
+    /// Force kill: no cleanup at all.
+    Kill,
+}
+
+/// Why [`Host::signal`] sent nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignalFailure {
+    /// The pid is gone or now belongs to another process (R-SUP-4).
+    #[error("its process is not the one gale started")]
+    Mismatch,
+    #[error("{0}")]
+    Failed(String),
+}
+
 /// What [`Host::observe`] found in a Run's directory.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Observed {
@@ -266,6 +285,11 @@ pub trait Host: Send + Sync + 'static {
     /// Looks at a Run's directory: its exit status if it exited, the report
     /// from `offset` on, and whether it is gone without one.
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, std::io::Result<Observed>>;
+
+    /// Sends `signal` to the Run's spindrift (its `pid`, not the process
+    /// group, so spindrift's own teardown runs), only after checking the
+    /// pid still has the start time recorded at launch (R-SUP-4).
+    fn signal(&self, run: RunProcess, signal: Signal) -> HostFuture<'_, Result<(), SignalFailure>>;
 
     /// Force-removes the Box container a Run of `spec.issue` started from
     /// the Consumer's Clone would have left (R-REC-3), if its runtime has

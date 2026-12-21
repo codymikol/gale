@@ -78,7 +78,8 @@ use crate::actor::Actor;
 use crate::consumers::ASSUMED_MEMORY_LIMIT;
 use crate::events::{Events, Kind};
 use crate::host::{
-    BoxSpec, Host, HostFailure, ImageSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess,
+    BoxSpec, Host, HostFailure, ImageSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess, Signal,
+    SignalFailure,
 };
 use crate::poll::QueueKind;
 use crate::prepare::{self, PreparedRevision, Prepares};
@@ -92,11 +93,54 @@ use crate::store::{Store, StoreError};
 /// How often a live Run's directory is looked at.
 pub const OBSERVE_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a Cancel may take before Force kill is offered (R-RUN-6).
+pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The pause between Cancel's two SIGTERMs, so spindrift sees two.
+pub const SIGNAL_GAP: Duration = Duration::from_millis(500);
+
 /// The most Runs one `GET /api/runs` page holds.
 pub const MAX_PAGE: u32 = 200;
 
-/// A Run's state (R-RUN-3). Overlays (stopping, cancelling) come with the
-/// Run controls.
+/// gale's overlay on a live Run (R-RUN-3): the signals the Operator sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Overlay {
+    /// One SIGTERM: spindrift drains and settles.
+    Stopping,
+    /// Two SIGTERMs: spindrift aborts and releases the issue.
+    Cancelling,
+}
+
+impl Overlay {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Overlay::Stopping => "stopping",
+            Overlay::Cancelling => "cancelling",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Overlay> {
+        match text {
+            "stopping" => Some(Overlay::Stopping),
+            "cancelling" => Some(Overlay::Cancelling),
+            _ => None,
+        }
+    }
+}
+
+/// A control the Operator can use on a Run now (R-RUN-6, R-WEB-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    Stop,
+    Cancel,
+    ForceKill,
+    Retry,
+}
+
+/// A Run's state (R-RUN-3). The overlays (stopping, cancelling) are
+/// [`Overlay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
@@ -181,9 +225,14 @@ pub struct Run {
     pub actor: Actor,
     pub footprint_bytes: u64,
     pub state: RunState,
-    /// The word a row shows (R-WEB-3): the outcome once settled, else the
-    /// state.
+    /// The signals the Operator sent a live Run.
+    pub overlay: Option<Overlay>,
+    /// The word a row shows (R-WEB-3): the outcome once settled, the
+    /// overlay while live, else the state.
     pub status: &'static str,
+    /// The controls its status allows now (R-RUN-6); Force kill only once
+    /// a Cancel has taken longer than the Cancel timeout.
+    pub controls: Vec<Control>,
     /// Whether the Run's process is still going.
     pub live: bool,
     /// The current Box pass: `initial`, `fix-pass-N`, `conflict-resolve`.
@@ -209,14 +258,37 @@ pub struct Run {
     pub report_offset: u64,
     #[serde(skip)]
     pub process: Option<RunProcess>,
+    /// When the overlay was set, in Unix milliseconds.
+    #[serde(skip)]
+    pub overlay_ms: Option<i64>,
+    /// The Cancel timeout has passed: Force kill is offered.
+    #[serde(skip)]
+    pub overdue: bool,
+    /// The Operator SIGKILLed it.
+    #[serde(skip)]
+    pub force_killed: bool,
 }
 
 impl Run {
     fn refresh_status(&mut self) {
         self.live = self.state.is_live();
-        self.status = match (self.state, self.outcome) {
-            (RunState::Settled, Some(o)) => o.as_str(),
-            (s, _) => s.as_str(),
+        if !self.live {
+            self.overlay = None;
+        }
+        self.status = match (self.state, self.outcome, self.overlay) {
+            (RunState::Settled, Some(o), _) => o.as_str(),
+            (_, _, Some(overlay)) => overlay.as_str(),
+            (s, _, _) => s.as_str(),
+        };
+        self.controls = match (self.live, self.overlay) {
+            (true, None) => vec![Control::Stop, Control::Cancel],
+            (true, Some(Overlay::Stopping)) => vec![Control::Cancel],
+            (true, Some(Overlay::Cancelling)) if self.overdue && !self.force_killed => {
+                vec![Control::ForceKill]
+            }
+            (true, Some(Overlay::Cancelling)) => Vec::new(),
+            (false, _) if retryable(self.status) => vec![Control::Retry],
+            (false, _) => Vec::new(),
         };
     }
 
@@ -227,6 +299,18 @@ impl Run {
             .as_deref()
             .map(|p| format!(" ({p})"))
             .unwrap_or_default();
+        match self.overlay {
+            Some(Overlay::Stopping) => {
+                return "Stopping: spindrift is letting its Box finish and settle.".into();
+            }
+            Some(Overlay::Cancelling) if self.force_killed => {
+                return "Cancelling: gale force-killed spindrift.".into();
+            }
+            Some(Overlay::Cancelling) => {
+                return "Cancelling: spindrift is aborting its Box and releasing the issue.".into();
+            }
+            None => {}
+        }
         match self.state {
             RunState::Starting => self
                 .reason
@@ -244,7 +328,8 @@ impl Run {
 
 const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
      state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
-     wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned";
+     wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned, overlay, \
+     overlay_ms, force_killed";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(9)?;
@@ -261,6 +346,14 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         actor: Actor::parse(&row.get::<_, String>(7)?).unwrap_or(Actor::Gale),
         footprint_bytes: row.get::<_, i64>(8)? as u64,
         state: RunState::parse(&state).unwrap_or(RunState::Lost),
+        overlay: row
+            .get::<_, Option<String>>(25)?
+            .as_deref()
+            .and_then(Overlay::parse),
+        overlay_ms: row.get(26)?,
+        overdue: false,
+        force_killed: row.get(27)?,
+        controls: Vec::new(),
         status: "",
         live: false,
         phase: row.get(10)?,
@@ -313,6 +406,56 @@ pub enum RunsError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Secrets(#[from] SecretsError),
+}
+
+/// Why a Run control did nothing (R-API-3). Each message is a sentence.
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("no such Run")]
+    NotFound,
+    /// It ended, or has no process to signal yet.
+    #[error("{0}")]
+    NotRunning(String),
+    /// The control would repeat a signal already sent.
+    #[error("{0}")]
+    AlreadySignalled(String),
+    /// Force kill without a Cancel first.
+    #[error("{0}")]
+    NotCancelling(String),
+    /// Force kill before the Cancel timeout.
+    #[error("{0}")]
+    TooSoon(String),
+    /// Its pid is gone or is another process now (R-SUP-4).
+    #[error("{0}")]
+    PidMismatch(String),
+    /// Retry on a Run that did not fail.
+    #[error("{0}")]
+    NotRetryable(String),
+    /// The issue has a live Run.
+    #[error("{0}")]
+    IssueLive(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// How the Run controls are timed.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlTiming {
+    /// How long a Cancel may take before Force kill is offered.
+    pub cancel_timeout: Duration,
+    /// The pause between Cancel's two SIGTERMs.
+    pub signal_gap: Duration,
+}
+
+impl Default for ControlTiming {
+    fn default() -> ControlTiming {
+        ControlTiming {
+            cancel_timeout: CANCEL_TIMEOUT,
+            signal_gap: SIGNAL_GAP,
+        }
+    }
 }
 
 /// A filter for `GET /api/runs`.
@@ -372,6 +515,9 @@ struct Inner {
     host: Arc<dyn Host>,
     secrets: Secrets,
     observe_every: Duration,
+    timing: ControlTiming,
+    /// Held while a control signals a Run, so two never interleave.
+    controlling: tokio::sync::Mutex<()>,
     /// Every live Run, by id.
     live: Mutex<HashMap<String, Run>>,
     /// The Secret names each live Run was given, dropped from the cache on
@@ -405,6 +551,7 @@ impl Runs {
         secrets: Secrets,
         prepares: Prepares,
         observe_every: Duration,
+        timing: ControlTiming,
     ) -> Runs {
         Runs {
             inner: Arc::new(Inner {
@@ -414,6 +561,8 @@ impl Runs {
                 host,
                 secrets,
                 observe_every,
+                timing,
+                controlling: tokio::sync::Mutex::new(()),
                 live: Mutex::default(),
                 resolved: Mutex::default(),
                 launching: tokio::sync::Mutex::new(()),
@@ -985,6 +1134,7 @@ impl Runs {
                     continue;
                 }
                 this.link_passes(&id, &mut passes).await;
+                this.check_overdue(&id).await;
                 if let Some(code) = observed.exit_code {
                     this.exited(&id, code).await;
                     return;
@@ -1116,6 +1266,21 @@ impl Runs {
                 )),
             ),
             Some(SettledState::Complete) => (RunState::Settled, None),
+            None if run.force_killed && run.boxed => (
+                RunState::Lost,
+                Some(format!(
+                    "The Operator force-killed spindrift after it claimed #{}: its labels are \
+                     left as they were.",
+                    run.issue
+                )),
+            ),
+            None if run.force_killed => (
+                RunState::Cancelled,
+                Some(format!(
+                    "The Operator force-killed spindrift before it claimed #{}.",
+                    run.issue
+                )),
+            ),
             Some(_) => {
                 let recorded = match &run.record_id {
                     Some(rid) => self.inner.host.dispatch_reason(&run.consumer, rid).await,
@@ -1393,6 +1558,222 @@ impl Runs {
         self.inner.label_swaps.subscribe()
     }
 
+    /// Stop (R-RUN-6): one SIGTERM, after which spindrift drains, settles
+    /// and exits.
+    pub async fn stop_run(&self, id: &str, actor: Actor) -> Result<Run, ControlError> {
+        let _controlling = self.inner.controlling.lock().await;
+        let run = self.live_run(id).await?;
+        if let Some(overlay) = run.overlay {
+            return Err(ControlError::AlreadySignalled(format!(
+                "Run {id} is already {}.",
+                overlay.as_str()
+            )));
+        }
+        self.send(&run, Signal::Term).await?;
+        let run = self.set_overlay(id, Overlay::Stopping).await?;
+        self.record_control(&run, actor, "stop", "Stopped").await?;
+        Ok(run)
+    }
+
+    /// Cancel (R-RUN-6): two SIGTERMs in all (one more after a Stop), after
+    /// which spindrift aborts, releases the issue and exits 7.
+    pub async fn cancel_run(&self, id: &str, actor: Actor) -> Result<Run, ControlError> {
+        let _controlling = self.inner.controlling.lock().await;
+        let run = self.live_run(id).await?;
+        let drained = match run.overlay {
+            Some(Overlay::Cancelling) => {
+                return Err(ControlError::AlreadySignalled(format!(
+                    "Run {id} is already cancelling."
+                )));
+            }
+            Some(Overlay::Stopping) => false,
+            None => {
+                self.send(&run, Signal::Term).await?;
+                self.set_overlay(id, Overlay::Stopping).await?;
+                tokio::time::sleep(self.inner.timing.signal_gap).await;
+                true
+            }
+        };
+        match self.send(&run, Signal::Term).await {
+            Ok(()) => {}
+            // The first SIGTERM already ended it: the stream tells how.
+            Err(ControlError::PidMismatch(_)) if drained => {
+                let run = self.get(id).await.map_err(|err| match err {
+                    RunsError::Store(err) => err.into(),
+                    other => ControlError::Failed(other.to_string()),
+                })?;
+                self.record_control(&run, actor, "cancel", "Cancelled")
+                    .await?;
+                return Ok(run);
+            }
+            Err(err) => return Err(err),
+        }
+        let run = self.set_overlay(id, Overlay::Cancelling).await?;
+        self.record_control(&run, actor, "cancel", "Cancelled")
+            .await?;
+        Ok(run)
+    }
+
+    /// Force kill (R-RUN-6): once a Cancel has taken longer than the
+    /// Cancel timeout, SIGKILL, then remove the Box container.
+    pub async fn force_kill_run(&self, id: &str, actor: Actor) -> Result<Run, ControlError> {
+        let _controlling = self.inner.controlling.lock().await;
+        let run = self.live_run(id).await?;
+        if run.overlay != Some(Overlay::Cancelling) {
+            return Err(ControlError::NotCancelling(format!(
+                "Run {id} is not cancelling: Cancel it first."
+            )));
+        }
+        if run.force_killed {
+            return Err(ControlError::AlreadySignalled(format!(
+                "Run {id} was already force-killed."
+            )));
+        }
+        if !self.is_overdue(&run) {
+            return Err(ControlError::TooSoon(format!(
+                "Run {id} has been cancelling for less than {} seconds.",
+                self.inner.timing.cancel_timeout.as_secs()
+            )));
+        }
+        self.send(&run, Signal::Kill).await?;
+        let updated = {
+            let mut live = self.inner.live.lock().unwrap();
+            live.get_mut(id).map(|r| {
+                r.force_killed = true;
+                r.refresh_status();
+                r.clone()
+            })
+        };
+        let run = match updated {
+            Some(r) => {
+                self.save(&r).await?;
+                self.publish(&r);
+                self.announce(&r, false);
+                r
+            }
+            None => run,
+        };
+        self.remove_box(&run).await;
+        self.record_control(&run, actor, "force_kill", "Force-killed")
+            .await?;
+        Ok(run)
+    }
+
+    /// The live Run `id`, which a control may signal.
+    async fn live_run(&self, id: &str) -> Result<Run, ControlError> {
+        if let Some(run) = self.inner.live.lock().unwrap().get(id) {
+            return Ok(run.clone());
+        }
+        match self.get(id).await {
+            Ok(run) => Err(ControlError::NotRunning(format!(
+                "Run {id} is not running: it is {}.",
+                run.status
+            ))),
+            Err(RunsError::NotFound) => Err(ControlError::NotFound),
+            Err(RunsError::Store(err)) => Err(err.into()),
+            Err(other) => Err(ControlError::Failed(other.to_string())),
+        }
+    }
+
+    /// Sends `signal` to the Run's spindrift.
+    async fn send(&self, run: &Run, signal: Signal) -> Result<(), ControlError> {
+        let Some(process) = run.process.clone().filter(|p| p.pid.is_some()) else {
+            return Err(ControlError::NotRunning(format!(
+                "Run {} has no spindrift process yet.",
+                run.id
+            )));
+        };
+        match self.inner.host.signal(process, signal).await {
+            Ok(()) => {
+                tracing::info!(run = %run.id, ?signal, "signalled a Run");
+                Ok(())
+            }
+            Err(SignalFailure::Mismatch) => Err(ControlError::PidMismatch(format!(
+                "Run {}'s spindrift is gone or is not the process gale started: gale sent \
+                 nothing.",
+                run.id
+            ))),
+            Err(SignalFailure::Failed(why)) => Err(ControlError::Failed(format!(
+                "gale could not signal Run {}: {why}",
+                run.id
+            ))),
+        }
+    }
+
+    /// Sets a live Run's overlay, saves and publishes it.
+    async fn set_overlay(&self, id: &str, overlay: Overlay) -> Result<Run, ControlError> {
+        let updated = {
+            let mut live = self.inner.live.lock().unwrap();
+            live.get_mut(id).map(|r| {
+                r.overlay = Some(overlay);
+                r.overlay_ms = Some(now_ms());
+                r.overdue = false;
+                r.refresh_status();
+                r.clone()
+            })
+        };
+        match updated {
+            Some(run) => {
+                self.save(&run).await?;
+                self.publish(&run);
+                self.announce(&run, false);
+                Ok(run)
+            }
+            // It ended meanwhile.
+            None => self.get(id).await.map_err(|err| match err {
+                RunsError::Store(err) => err.into(),
+                other => ControlError::Failed(other.to_string()),
+            }),
+        }
+    }
+
+    fn is_overdue(&self, run: &Run) -> bool {
+        run.overlay == Some(Overlay::Cancelling)
+            && run.overlay_ms.is_some_and(|at| {
+                now_ms().saturating_sub(at) >= self.inner.timing.cancel_timeout.as_millis() as i64
+            })
+    }
+
+    /// Offers Force kill once a Cancel has run past the Cancel timeout.
+    async fn check_overdue(&self, id: &str) {
+        let updated = {
+            let mut live = self.inner.live.lock().unwrap();
+            let Some(run) = live.get_mut(id) else {
+                return;
+            };
+            if run.overdue || !self.is_overdue(run) {
+                return;
+            }
+            run.overdue = true;
+            run.refresh_status();
+            run.clone()
+        };
+        self.publish(&updated);
+        self.announce(&updated, false);
+    }
+
+    async fn record_control(
+        &self,
+        run: &Run,
+        actor: Actor,
+        what: &str,
+        done: &str,
+    ) -> Result<(), StoreError> {
+        actions::record(
+            &self.inner.store,
+            NewAction {
+                actor,
+                consumer: Some(run.consumer.clone()),
+                issue: Some(run.issue),
+                run: Some(run.id.clone()),
+                what: what.into(),
+                detail: format!("{done} Run {} of #{}.", run.id, run.issue),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Removes the Box container a Lost Run may have left (R-REC-3): its
     /// name would block the issue's next Box. Labels are left alone.
     async fn remove_box(&self, run: &Run) {
@@ -1435,6 +1816,7 @@ impl Runs {
                 conn.execute(
                     "UPDATE runs SET state = ?1, phase = ?2, outcome = ?3, reason = ?4, \
                      pr_url = ?5, record_id = ?6, boxed = ?7, report_offset = ?8, exit_code = ?9, \
+                     overlay = ?11, overlay_ms = ?12, force_killed = ?13, \
                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?10",
                     params![
                         r.state.as_str(),
@@ -1446,7 +1828,10 @@ impl Runs {
                         r.boxed,
                         r.report_offset as i64,
                         r.exit_code,
-                        r.id
+                        r.id,
+                        r.overlay.map(Overlay::as_str),
+                        r.overlay_ms,
+                        r.force_killed
                     ],
                 )
             })
@@ -1466,6 +1851,17 @@ impl Runs {
             ended,
         });
     }
+}
+
+/// Whether a Run that ended with `status` can be Retried (R-RUN-6).
+fn retryable(status: &str) -> bool {
+    matches!(status, "failed" | "ambiguous" | "startup_failed")
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Applies one report record to a live Run.

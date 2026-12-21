@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::super::{BoxSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess};
+use super::super::{
+    BoxSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunOutput, RunProcess, Signal, SignalFailure,
+};
 use super::{LocalHost, TOKEN_VAR};
 use crate::host::HostFailure;
 use crate::run_log::LogSource;
@@ -147,6 +149,51 @@ impl LocalHost {
             exit_code,
             gone,
         })
+    }
+
+    /// Signals spindrift's pid once it is still the process gale started
+    /// (R-SUP-4). The shell's own `kill`: a service's PATH may have no kill
+    /// binary.
+    pub(super) async fn signal_now(
+        &self,
+        run: RunProcess,
+        signal: Signal,
+    ) -> Result<(), SignalFailure> {
+        let Some(pid) = run.pid else {
+            return Err(SignalFailure::Mismatch);
+        };
+        if !alive(pid, run.pid_start.as_deref()) {
+            return Err(SignalFailure::Mismatch);
+        }
+        let name = match signal {
+            Signal::Term => "TERM",
+            Signal::Kill => "KILL",
+        };
+        let out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -s \"$1\" \"$2\"",
+                "gale-signal",
+                name,
+                &pid.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| SignalFailure::Failed(format!("could not run kill: {e}")))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // It may have exited between the check and the kill.
+        if !alive(pid, run.pid_start.as_deref()) {
+            return Err(SignalFailure::Mismatch);
+        }
+        Err(SignalFailure::Failed(format!(
+            "kill -s {name} {pid} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
     }
 
     /// `<cli> rm -f agent-<hash>-issue-<N>`, the Box spindrift would have

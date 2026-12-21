@@ -42,7 +42,7 @@ use crate::github::{
     self, GitHub, IssueRef, Lists, NativeBlocker, PollTarget, Polled, PolledIssue, PolledRepo,
     QueryError, Resolved,
 };
-use crate::runs::{Run, RunState, Runs};
+use crate::runs::{Overlay, Run, RunState, Runs};
 use crate::secrets::Secret;
 use crate::spindrift::{Labels, Tier};
 
@@ -73,6 +73,8 @@ pub enum ItemStatus {
     Starting,
     Running,
     Gating,
+    Stopping,
+    Cancelling,
 }
 
 /// One issue in a Consumer's Queue.
@@ -130,10 +132,12 @@ impl Queue {
     /// claiming it).
     fn with_runs(mut self, live: &[Run]) -> Queue {
         for run in live.iter().filter(|r| r.consumer == self.consumer) {
-            let status = match run.state {
-                RunState::Starting => ItemStatus::Starting,
-                RunState::Gating => ItemStatus::Gating,
-                _ => ItemStatus::Running,
+            let status = match (run.overlay, run.state) {
+                (Some(Overlay::Stopping), _) => ItemStatus::Stopping,
+                (Some(Overlay::Cancelling), _) => ItemStatus::Cancelling,
+                (None, RunState::Starting) => ItemStatus::Starting,
+                (None, RunState::Gating) => ItemStatus::Gating,
+                (None, _) => ItemStatus::Running,
             };
             let item = match self.items.iter_mut().find(|i| i.number == run.issue) {
                 Some(item) => item,

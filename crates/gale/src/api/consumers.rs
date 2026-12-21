@@ -8,6 +8,7 @@
 //! DELETE /api/consumers/{name}   204; its Clone goes, its Actions stay
 //! POST   /api/consumers/{name}/pause|resume    202 snapshot (R-CON-6)
 //! POST   /api/consumers/{name}/retry-prepare   202 snapshot; 409 not_failed
+//! POST   /api/consumers/{name}/run-next   {"issue": n} -> 202 the Queue; 409 not_eligible (R-RUN-6)
 //! GET    /api/consumers/{name}/queue   the Queue as last polled (R-RUN-1)
 //! ```
 
@@ -19,11 +20,12 @@ use axum::routing::get;
 use axum::{Extension, Router};
 use serde::Serialize;
 
+use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::app::AppState;
 use crate::consumers::{ConsumersError, Repo, Snapshot};
 use crate::error::ApiError;
-use crate::poll::Queue;
+use crate::poll::{ItemStatus, Queue, QueueKind};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -36,6 +38,60 @@ pub fn router() -> Router<AppState> {
         )
         .route("/consumers/{name}/pause", axum::routing::post(pause))
         .route("/consumers/{name}/resume", axum::routing::post(resume))
+        .route("/consumers/{name}/run-next", axum::routing::post(run_next))
+}
+
+/// Run next (R-RUN-6, R-ADM-5): puts an eligible Queue item at the front
+/// of the order, past Pause and the Consumer cap but never Capacity or the
+/// touch gate, with the Capacity hold at once. A pass follows.
+async fn run_next(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let usage = "Send {\"issue\": n} naming an eligible issue of the Consumer's Queue.";
+    let map = object(&body, usage)?;
+    let issue = match (map.len(), map.get("issue").and_then(|v| v.as_u64())) {
+        (1, Some(n)) => n,
+        _ => return Err(bad_body(usage)),
+    };
+    state.consumers.get(&name).await?;
+    let queue = state.poller.queue(&name);
+    let eligible = queue.items.iter().any(|i| {
+        i.number == issue
+            && i.run.is_none()
+            && matches!(
+                (i.kind, i.status),
+                (
+                    QueueKind::Dispatch | QueueKind::Research,
+                    ItemStatus::Eligible
+                ) | (QueueKind::Recover, ItemStatus::Recover)
+            )
+    });
+    if !eligible {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_eligible",
+            format!("#{issue} is not an eligible item of {name}'s Queue."),
+        ));
+    }
+    state.admission.run_next(&name, issue);
+    actions::record(
+        &state.store,
+        NewAction {
+            actor,
+            consumer: Some(name.clone()),
+            issue: Some(issue),
+            run: None,
+            what: "run_next".into(),
+            detail: format!("Asked for #{issue} to run next."),
+        },
+    )
+    .await
+    .map_err(ApiError::internal)?;
+    state.admission.kick();
+    Ok((StatusCode::ACCEPTED, Json(state.poller.queue(&name))).into_response())
 }
 
 async fn pause(
