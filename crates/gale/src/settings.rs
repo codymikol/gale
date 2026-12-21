@@ -161,6 +161,70 @@ fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Settings> {
     Ok(s)
 }
 
+/// Where gale-wide Pause (G-2) is kept. It is not one of the [`Settings`]:
+/// it is a control, not a form field.
+const PAUSED: &str = "paused";
+
+/// Whether gale as a whole is Paused (G-2).
+pub async fn paused(store: &Store) -> Result<bool, StoreError> {
+    store
+        .call(|conn| {
+            let text: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![PAUSED],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(text.as_deref() == Some("true"))
+        })
+        .await
+}
+
+/// Pauses or Resumes gale as a whole, recorded as an Action by `actor`.
+/// Returns whether anything changed.
+pub async fn set_paused(store: &Store, paused: bool, actor: Actor) -> Result<bool, StoreError> {
+    let changed = store
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![PAUSED],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let was = old.as_deref() == Some("true");
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![PAUSED, paused.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(was != paused)
+        })
+        .await?;
+    if changed {
+        actions::record(
+            store,
+            NewAction {
+                actor,
+                consumer: None,
+                issue: None,
+                run: None,
+                what: if paused { "pause" } else { "resume" }.into(),
+                detail: if paused {
+                    "Paused all of gale: nothing new launches until Resume.".into()
+                } else {
+                    "Resumed all of gale.".into()
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(changed)
+}
+
 /// Replaces every setting with `new`, recording one Action by `actor` per
 /// changed field. Returns the settings now in force and whether anything
 /// changed. The caller checks [`Settings::invalid`] first.

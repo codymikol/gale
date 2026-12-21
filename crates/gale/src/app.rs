@@ -231,6 +231,7 @@ impl App {
         state.consumers.start().await?;
         tokio::spawn(follow_runs(state.clone(), state.runs.changes()));
         tokio::spawn(follow_polls(state.clone()));
+        tokio::spawn(follow_admission(state.clone()));
         state.runs.start().await?;
         if admit {
             state.admission.start();
@@ -419,6 +420,25 @@ async fn follow_polls(state: AppState) {
     let mut polls = state.poller.polls();
     while polls.changed().await.is_ok() {
         state.admission.kick();
+    }
+}
+
+/// After every admission pass, publishes every Queue (R-ADM-6: positions
+/// and verdicts) and `status` (the split and the candidates).
+async fn follow_admission(state: AppState) {
+    let mut passes = state.admission.changes();
+    while passes.changed().await.is_ok() {
+        match state.consumers.list().await {
+            Ok(all) => {
+                for c in all {
+                    state.poller.republish(&c.name).await;
+                }
+            }
+            Err(err) => tracing::error!(%err, "could not list Consumers"),
+        }
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
     }
 }
 
