@@ -49,6 +49,18 @@ impl LocalHost {
         self.runs.join(run)
     }
 
+    /// Deletes a Run's directory. `run` must look like a Run id, so it
+    /// names a directory under `runs/` and nothing else.
+    pub(super) fn remove_run_dir_now(&self, run: &str) -> io::Result<()> {
+        if run.is_empty() || !run.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a Run id"));
+        }
+        match std::fs::remove_dir_all(self.run_dir(run)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
     pub(super) async fn launch_now(&self, spec: LaunchSpec) -> Result<RunProcess, HostFailure> {
         let fail = |what: &str, e: io::Error| HostFailure(format!("{what}: {e}"));
         let dir = self.run_dir(&spec.run);
