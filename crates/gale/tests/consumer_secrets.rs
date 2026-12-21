@@ -98,6 +98,12 @@ fn codes(consumer: &Value) -> Vec<String> {
 async fn a_consumer_has_its_own_secrets_apart_from_the_gale_wide_ones() {
     let gale = TestGale::start().await;
     ready(&gale, "api").await;
+    // The names its Runs use, for the Consumer panel's Secrets section.
+    let api = get(&gale, "/api/consumers/api").await;
+    assert_eq!(
+        api["secret_names"],
+        json!(["GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"])
+    );
 
     let entry = put(
         &gale,

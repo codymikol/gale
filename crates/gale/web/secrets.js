@@ -54,8 +54,52 @@ export function changeFor(entry, draft) {
   return null;
 }
 
-async function call(method, path, body) {
-  const res = await fetch(`/api/secrets${path}`, {
+/** The `secrets` snapshot key of a scope: `gale`, or `consumer:<name>`. */
+export const scopeKey = (consumer) => (consumer ? `consumer:${consumer}` : 'gale');
+
+/**
+ * The Consumer panel's Secrets rows (R-WEB-4): each name its Runs use, in
+ * order, then any other entry of its own. `from` is `own` (Edit), `gale`
+ * (inherited: Override) or `unset`; `entry` is the entry that applies.
+ */
+export function consumerRows(names, ownEntries, galeEntries) {
+  const find = (list, name) => list.find((e) => e.name === name) ?? null;
+  const row = (name) => {
+    const mine = find(ownEntries, name);
+    if (mine) return { name, from: 'own', entry: mine };
+    const inherited = find(galeEntries, name);
+    return { name, from: inherited ? 'gale' : 'unset', entry: inherited };
+  };
+  const extra = ownEntries
+    .map((e) => e.name)
+    .filter((n) => !names.includes(n))
+    .sort();
+  return [...names, ...extra].map(row);
+}
+
+/**
+ * A Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN` Secret, else
+ * the gale-wide one, else none. (An App installation goes between the two
+ * once the App lands.)
+ */
+export function forgeCredential(ownEntries, galeEntries) {
+  const has = (list) => list.some((e) => e.name === 'GH_TOKEN');
+  if (has(ownEntries)) return { from: 'own', text: 'Its own GH_TOKEN Secret.' };
+  if (has(galeEntries)) return { from: 'gale', text: 'The gale-wide GH_TOKEN Secret.' };
+  return { from: 'none', text: 'None: gale fetches its Clone anonymously and its Runs get no GH_TOKEN.' };
+}
+
+/** The Consumers with entries of their own, by name (R-WEB-5). */
+export function consumersWithOwn(snapshots) {
+  return snapshots
+    .filter((s) => s.scope?.startsWith('consumer:') && s.entries?.length)
+    .map((s) => ({ consumer: s.scope.slice('consumer:'.length), names: s.entries.map((e) => e.name) }))
+    .sort((a, b) => a.consumer.localeCompare(b.consumer));
+}
+
+async function call(method, path, body, consumer) {
+  const base = consumer ? `/api/consumers/${encodeURIComponent(consumer)}/secrets` : '/api/secrets';
+  const res = await fetch(`${base}${path}`, {
     method,
     headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,
@@ -68,8 +112,11 @@ async function call(method, path, body) {
 
 const at = (name) => `/${encodeURIComponent(name)}`;
 
-/** PUTs a change from `changeFor`. Resolves to the saved entry. */
-export const save = ({ name, body }) => call('PUT', at(name), body);
-export const remove = (name) => call('DELETE', at(name));
-export const test = (name) => call('POST', `${at(name)}/test`);
-export const refresh = (name) => call('POST', `${at(name)}/refresh`);
+/**
+ * PUTs a change from `changeFor`. Resolves to the saved entry. Each call
+ * takes an optional Consumer name for that Consumer's own entries.
+ */
+export const save = ({ name, body }, consumer) => call('PUT', at(name), body, consumer);
+export const remove = (name, consumer) => call('DELETE', at(name), undefined, consumer);
+export const test = (name, consumer) => call('POST', `${at(name)}/test`, undefined, consumer);
+export const refresh = (name, consumer) => call('POST', `${at(name)}/refresh`, undefined, consumer);

@@ -129,6 +129,9 @@ pub struct Snapshot {
     /// What stops or explains the Consumer's work, most important first,
     /// each with a sentence for the app.
     pub conditions: Vec<Condition>,
+    /// The Secret names its Runs use (R-SEC-2, R-WEB-4): `GH_TOKEN`, then
+    /// the Prepared Driver's credentials.
+    pub secret_names: Vec<&'static str>,
 }
 
 /// A Prepared revision's facts, as the Consumer panel shows them.
@@ -494,6 +497,10 @@ impl Consumers {
             }
             _ => None,
         };
+        snapshot.secret_names = crate::spindrift::needed_secrets(
+            snapshot.prepared.as_ref().map_or("", |p| p.driver.as_str()),
+        )
+        .collect();
         snapshot.conditions = conditions(&snapshot);
         if let Some(why) = self.secrets_unavailable(&snapshot.name) {
             snapshot.conditions.insert(
@@ -887,6 +894,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<(Snapshot, Option<String>)> {
             prepared: None,
             prepare: None,
             conditions: Vec::new(),
+            secret_names: Vec::new(),
         },
         tip,
     ))

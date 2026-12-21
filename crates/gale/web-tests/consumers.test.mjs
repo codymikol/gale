@@ -112,4 +112,5 @@ test('a Prepared tip says so, and a failed tip is an attention condition', () =>
   assert.deepEqual(facts[2], { label: 'spindrift', value: 'v0.39.1' });
   assert.equal(facts[3].value, '7 GiB: 6 GiB memory limit plus the per-Run overhead');
   assert.equal(firstCondition({ conditions: [{ code: 'tip_failed', sentence: 'x' }] }).attention, true);
+  assert.equal(firstCondition({ conditions: [{ code: 'secrets_unavailable', sentence: 'x' }] }).attention, true);
 });
