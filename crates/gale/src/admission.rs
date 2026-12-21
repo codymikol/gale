@@ -8,8 +8,9 @@
 //!
 //! Nothing launches while the Host is No Linux builder (R-PRE-7) or has no
 //! Capacity figure. A Consumer is skipped while it is Unreachable or has no
-//! Prepared revision, and for the pass if a Secret its Runs need does not
-//! resolve. An issue is launched at most once per poll that lists it
+//! Prepared revision, and while it is Secrets unavailable (R-SEC-3): every
+//! pass resolves each cloned, reachable Consumer's Secrets first, which
+//! sets or clears that condition. An issue is launched at most once per poll that lists it
 //! eligible, so a Run that ends at once (Declined) is not retried before
 //! the next poll.
 //!
@@ -27,7 +28,7 @@ use crate::capacity::Meter;
 use crate::consumers::{CloneState, Consumers};
 use crate::linux_builder::LinuxBuilder;
 use crate::poll::{ItemStatus, Poller, QueueKind};
-use crate::prepare::Prepares;
+use crate::prepare::{PreparedRevision, Prepares};
 use crate::runs::{self, Launch, Runs, RunsError};
 use crate::settings;
 use crate::store::Store;
@@ -92,6 +93,28 @@ impl Admission {
         self.inner.kick.notify_one();
     }
 
+    /// Resolves the Secrets the Consumer's Runs need and records whether
+    /// it is Secrets unavailable (R-SEC-3). Every pass does this for every
+    /// cloned, reachable Consumer, so the condition clears on its own once
+    /// its Secrets resolve. Returns whether they all did.
+    async fn secrets_resolve(&self, consumer: &str, prepared: Option<&PreparedRevision>) -> bool {
+        let inner = &self.inner;
+        let driver = prepared.map_or("", |p| p.driver.as_str());
+        let why = match inner.runs.check_secrets(consumer, driver).await {
+            Ok(()) => None,
+            Err(RunsError::SecretsUnavailable(why)) => Some(why),
+            Err(err) => {
+                tracing::error!(%err, %consumer, "could not resolve a Consumer's Secrets");
+                return false;
+            }
+        };
+        let ok = why.is_none();
+        if let Err(err) = inner.consumers.set_secrets_unavailable(consumer, why).await {
+            tracing::error!(%err, %consumer, "could not record Secrets unavailable");
+        }
+        ok
+    }
+
     /// One admission pass, now.
     pub async fn pass(&self) {
         let inner = &self.inner;
@@ -131,12 +154,17 @@ impl Admission {
                 continue;
             }
             let prepared = match inner.prepares.prepared(&c.name).await {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
+                Ok(p) => p,
                 Err(err) => {
                     tracing::error!(%err, consumer = %c.name, "could not read a Prepared revision");
                     continue;
                 }
+            };
+            if !self.secrets_resolve(&c.name, prepared.as_ref()).await {
+                continue;
+            }
+            let Some(prepared) = prepared else {
+                continue;
             };
             let queue = inner.poller.queue(&c.name);
             let launched = inner.launched.lock().unwrap();
@@ -180,7 +208,13 @@ impl Admission {
                         .insert((consumer, item.number), poll);
                 }
                 Err(RunsError::SecretsUnavailable(why)) => {
-                    tracing::warn!(%consumer, reason = %why, "a Secret did not resolve: skipping the Consumer this pass");
+                    if let Err(err) = inner
+                        .consumers
+                        .set_secrets_unavailable(&consumer, Some(why))
+                        .await
+                    {
+                        tracing::error!(%err, %consumer, "could not record Secrets unavailable");
+                    }
                     unavailable.push(consumer);
                 }
                 Err(err) => {

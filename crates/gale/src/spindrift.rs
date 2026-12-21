@@ -415,6 +415,16 @@ pub fn driver_credentials(driver: &str) -> &'static [&'static str] {
     }
 }
 
+/// spindrift's forge token: the Forge credential when it is a Secret
+/// (R-SEC-6).
+pub const FORGE_SECRET: &str = "GH_TOKEN";
+
+/// Every Secret name a Run of a Consumer with `driver` uses (R-SEC-2):
+/// `GH_TOKEN`, then the Driver's credentials.
+pub fn needed_secrets(driver: &str) -> impl Iterator<Item = &'static str> {
+    std::iter::once(FORGE_SECRET).chain(driver_credentials(driver).iter().copied())
+}
+
 /// spindrift's research label (`forge/verdict.go`, `Dispatchable`).
 pub const RESEARCH_LABEL: &str = "agent-research";
 
