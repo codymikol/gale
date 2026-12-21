@@ -1,0 +1,32 @@
+{
+  "host": {
+    "arch": "amd64",
+    "cgroupVersion": "v2",
+    "cgroupControllers": [
+      "cpu",
+      "io",
+      "memory",
+      "pids"
+    ],
+    "cpus": 32,
+    "memFree": 7414878208,
+    "memTotal": 134952677376,
+    "os": "linux",
+    "swapFree": 0,
+    "swapTotal": 0,
+    "kernel": "6.18.66",
+    "distribution": {
+      "distribution": "nixos",
+      "version": "27.05",
+      "codename": "axolotl"
+    },
+    "security": {
+      "rootless": true
+    }
+  },
+  "version": {
+    "APIVersion": "6.2.1",
+    "Version": "6.2.1",
+    "OsArch": "linux/amd64"
+  }
+}

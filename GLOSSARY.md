@@ -95,6 +95,10 @@ _Avoid_: user, principal
 Something an **Actor** did that gale recorded: a control or change by the **Operator**, or a decision gale took on its own, such as launching a **Run**, an automatic recover or a re-**Prepare**. An outcome, such as a **Run** settling or a **Prepare** failing, is not an Action.
 _Avoid_: activity, event
 
+**Notice**:
+Something gale decided the **Operator** should know about: a **Run** ending, an issue that needs the **Operator**, or a **Consumer** or **Host** gaining a condition that stops work. It is a problem or an ending. Unlike an **Action**, it is usually an outcome, and the **Operator**'s own **Actions** never raise one.
+_Avoid_: alert, event, notification (that is how a Notice is shown)
+
 **Host**:
 A machine gale runs **Runs** on. It holds the **Clones**, **Prepares** revisions and has its own **Capacity**. v1 has exactly one, the machine gale itself runs on.
 _Avoid_: node, worker, executor, runner

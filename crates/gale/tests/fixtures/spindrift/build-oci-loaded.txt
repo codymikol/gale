@@ -1,0 +1,1 @@
+==> image 'spindrift:7l049c94qn1nnl8zkd9bgwi1w11dm4dd' already loaded
