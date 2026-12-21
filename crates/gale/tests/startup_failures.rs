@@ -115,6 +115,21 @@ fn codes(conditions: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Waits for an Action `what` on issue `issue` of `api`.
+async fn until_action(gale: &TestGale, issue: u64, what: &str) {
+    for _ in 0..200 {
+        let scope = Scope::Issue {
+            consumer: "api".into(),
+            issue,
+        };
+        if whats(gale, scope).await.iter().any(|w| w == what) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no {what} Action on #{issue}");
+}
+
 async fn whats(gale: &TestGale, scope: Scope) -> Vec<String> {
     actions::list(&gale.app.state().store, scope, 50)
         .await
@@ -157,12 +172,9 @@ async fn a_broken_flake_marks_its_issue_agent_startup_failed() {
                 || w.contains("/repos/acme/api/issues/4/labels")),
         "gale wrote nothing else: {writes:?}"
     );
-    // A decision gale took on its own: an Action by gale.
-    let issue = Scope::Issue {
-        consumer: "api".into(),
-        issue: 4,
-    };
-    assert!(whats(&gale, issue).await.contains(&"label".to_owned()));
+    // A decision gale took on its own: an Action by gale, recorded once
+    // GitHub took the swap (just after the labels changed).
+    until_action(&gale, 4, "label").await;
     // One Startup failure is not yet Unhealthy.
     let c = get(&gale, "/api/consumers/api").await;
     assert_eq!(c["unhealthy"], false, "{c:#}");

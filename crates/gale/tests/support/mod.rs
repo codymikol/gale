@@ -144,6 +144,7 @@ impl TestGale {
         leaks::capture_logs();
         let bin = data_dir.path().join("bin");
         nix::fake_nix(&bin);
+        nix::fake_podman(&bin);
         let mut options = Options {
             probe,
             github_api: github.url.clone(),

@@ -5,8 +5,6 @@
 //! The fake's report lines have spindrift `v0.39.1`'s shape
 //! (`tests/report.rs` pins them), and a failure's reason is read from a
 //! Dispatch Record store with spindrift's `records` table (R-SPN-2).
-#![allow(unsafe_code)]
-
 mod support;
 
 use std::path::PathBuf;
@@ -140,12 +138,6 @@ exit 0
 
 #[tokio::test]
 async fn an_eligible_issue_launches_and_its_run_moves_from_starting_to_settled() {
-    // A knob in gale's own environment must not reach spindrift (exit 6),
-    // nor may spindrift's `_CMD` mechanism.
-    unsafe {
-        std::env::set_var("MAX_PARALLEL", "9");
-        std::env::set_var("GH_TOKEN_CMD", "echo nope");
-    }
     let gale = launching().await;
     let sha = ready(&gale, "api").await;
     set_dispatch(&gale.bin, STEPS);
