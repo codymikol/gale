@@ -145,6 +145,8 @@ impl TestGale {
             // Tests that launch Runs turn it on (`start_tuned`), so a poll
             // elsewhere never starts one.
             admit: false,
+            // Tests prune when they ask (`state.retention.prune()`).
+            prune_every: None,
             ..Options::default()
         };
         tune(&bin, &mut options);
