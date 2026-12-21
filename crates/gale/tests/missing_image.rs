@@ -240,6 +240,45 @@ async fn a_second_miss_right_after_preparing_again_is_a_startup_failure() {
     assert_eq!(count(&nix, "launch-env 12 "), 2, "{nix}");
 }
 
+/// gale remembers that it Prepared a Run's revision again in the Run's
+/// row, so a second miss after a gale restart is still a Startup failure
+/// and not one more re-Prepare.
+#[tokio::test]
+async fn a_second_miss_after_a_restart_is_still_a_startup_failure() {
+    let gale = launching().await;
+    let sha = ready(&gale, "api", &Spindrift::default()).await;
+    // The first launch misses at once; the relaunch waits on a gate, then
+    // misses again.
+    set_dispatch(
+        &gale.bin,
+        r#"
+if [ -e "$FAKE_BIN/relaunched" ]; then gate miss; fi
+touch "$FAKE_BIN/relaunched"
+echo 'image absent; run `spindrift build`' >&2
+exit 1
+"#,
+    );
+    let gate = gale.bin.join("gate-12-miss");
+    std::fs::write(&gate, "").unwrap();
+    eligible(&gale, "api", "agent-ready", 12);
+    poll(&gale).await;
+    for _ in 0..400 {
+        if count(&log(&gale.bin), "launch-env 12 ") == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(count(&log(&gale.bin), "launch-env 12 "), 2, "relaunched");
+
+    let gale = gale.restart().await;
+    std::fs::remove_file(&gate).unwrap();
+
+    let run = ended(&gale, 12).await;
+    assert_eq!(run["state"], "startup_failed", "{run:#}");
+    let nix = log(&gale.bin);
+    assert_eq!(count(&nix, &format!("build-start {sha}")), 2, "{nix}");
+}
+
 #[tokio::test]
 async fn a_runtime_that_does_not_answer_is_not_prepared_again() {
     let gale = launching().await;
@@ -252,7 +291,26 @@ async fn a_runtime_that_does_not_answer_is_not_prepared_again() {
     poll(&gale).await;
 
     let run = ended(&gale, 12).await;
-    assert_eq!(run["state"], "startup_failed", "{run:#}");
+    // Not the Consumer's fault, so not a Startup failure (R-SUP-5, R-SEC-3):
+    // nothing is labelled, nothing counts towards Unhealthy.
+    assert_eq!(run["state"], "declined", "{run:#}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        gale.github.writes().is_empty(),
+        "{:?}",
+        gale.github.writes()
+    );
+    let c = get(&gale, "/api/consumers/api").await;
+    assert_eq!(c["unhealthy"], false, "{c:#}");
+    let counted: i64 = rusqlite::Connection::open(gale.app.data_dir().db_path())
+        .unwrap()
+        .query_row(
+            "SELECT startup_failures FROM consumers WHERE name = 'api'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(counted, 0);
     let reason = run["reason"].as_str().unwrap();
     assert!(reason.contains("podman"), "{reason}");
     let nix = log(&gale.bin);
@@ -261,8 +319,9 @@ async fn a_runtime_that_does_not_answer_is_not_prepared_again() {
 }
 
 #[tokio::test]
-async fn a_failure_that_only_looks_like_a_miss_is_a_startup_failure_at_once() {
-    // The text, but the report is not empty: spindrift got further.
+async fn a_failure_that_only_looks_like_a_miss_is_not_prepared_again() {
+    // The text, but the report is not empty: spindrift got further. It is
+    // an ordinary exit before a Box (a decline, R-RUN-4), not a miss.
     let gale = launching().await;
     let sha = ready(&gale, "api", &Spindrift::default()).await;
     set_dispatch(
@@ -277,7 +336,7 @@ exit 1
     poll(&gale).await;
 
     let run = ended(&gale, 12).await;
-    assert_eq!(run["state"], "startup_failed", "{run:#}");
+    assert_eq!(run["state"], "declined", "{run:#}");
     let nix = log(&gale.bin);
     assert_eq!(count(&nix, &format!("build-start {sha}")), 1, "{nix}");
 }

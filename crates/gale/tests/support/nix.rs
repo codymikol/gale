@@ -102,6 +102,24 @@ pub fn fake_nix(bin: &Path) {
     std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Installs a `podman` in `bin` that logs each call (`podman <args>`) to
+/// `<bin>/containers.log` and answers it with exit 0: the Host's runtime
+/// has every image, whatever the machine running the test has. Tests that
+/// need another answer write their own over it, which a restart keeps.
+pub fn fake_podman(bin: &Path) {
+    std::fs::create_dir_all(bin).unwrap();
+    let path = bin.join("podman");
+    if path.exists() {
+        return;
+    }
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nprintf 'podman %s\\n' \"$*\" >> \"$(dirname \"$0\")/containers.log\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Makes every launched Run run `script` (with `/bin/sh`) in place of the
 /// default, which reports a Box and a `complete` settle and exits 0. The
 /// script has fd 3 (the report pipe), `$FAKE_BIN` (the bin dir),

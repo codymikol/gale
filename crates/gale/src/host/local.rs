@@ -11,6 +11,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ use super::{
     Inspected, LOCAL, LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
     Signal, SignalFailure, Traces,
 };
+use crate::capacity::{Measurement, MemoryProbe};
+use crate::revision::short;
 use crate::run_log::LogSource;
 use crate::spindrift;
 
@@ -52,17 +55,21 @@ pub struct LocalHost {
     askpass: PathBuf,
     /// The `PATH` git runs with.
     path: OsString,
+    /// Measures this machine's memory for its Capacity (R-ADM-1).
+    memory: Arc<dyn MemoryProbe>,
 }
 
 impl LocalHost {
     /// A Host keeping Clones under `repos` and Run directories under
     /// `runs`, writing its askpass helper to `askpass` (no secret goes in
-    /// it), and running git, nix and Runs with `path`.
+    /// it), running git, nix and Runs with `path`, and measuring its
+    /// Capacity with `memory`.
     pub fn new(
         repos: PathBuf,
         runs: PathBuf,
         askpass: PathBuf,
         path: OsString,
+        memory: Arc<dyn MemoryProbe>,
     ) -> io::Result<LocalHost> {
         std::fs::create_dir_all(&repos)?;
         std::fs::create_dir_all(&runs)?;
@@ -75,6 +82,7 @@ impl LocalHost {
             runs,
             askpass,
             path,
+            memory,
         })
     }
 
@@ -328,10 +336,6 @@ fn forward_lines(
 }
 
 /// The first 12 hex of a commit.
-fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
-}
-
 /// The line of a failed `nix` run's stderr that says what went wrong: the
 /// last `error:` line, else the last line, cut to 300 characters.
 fn last_error(stderr: &str) -> String {
@@ -377,6 +381,14 @@ impl Drop for Group {
 impl Host for LocalHost {
     fn name(&self) -> &'static str {
         LOCAL
+    }
+
+    fn measure_memory(&self) -> HostFuture<'_, Measurement> {
+        self.memory.measure()
+    }
+
+    fn available_memory(&self) -> Option<u64> {
+        self.memory.available()
     }
 
     fn clone_consumer(&self, spec: CloneSpec) -> HostFuture<'_, Result<Cloned, HostFailure>> {

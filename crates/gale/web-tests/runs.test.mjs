@@ -143,6 +143,7 @@ const { controlsFor, CONTROL_LABELS, control } = await import('../web/runs.js');
 test('an eligible item with no Run offers Run next', () => {
   assert.deepEqual(controlsFor({ status: 'eligible', number: 7 }, null, null), ['run_next']);
   assert.deepEqual(controlsFor({ status: 'recover', number: 7 }, null, null), ['run_next']);
+  assert.deepEqual(controlsFor({ status: 'touch_gated', number: 7 }, null, null), ['run_next']);
   assert.deepEqual(controlsFor({ status: 'blocked', number: 7 }, null, null), []);
 });
 
@@ -152,6 +153,11 @@ test('a live Run offers the controls its snapshot lists', () => {
   const cancelling = run('01B', { status: 'cancelling', controls: ['force_kill'] });
   assert.deepEqual(controlsFor({ status: 'cancelling', run: '01B' }, cancelling, cancelling), ['force_kill']);
   assert.equal(CONTROL_LABELS.force_kill, 'Force kill');
+});
+
+test("an ended Run's row offers its controls even before its Run is loaded", () => {
+  const item = { status: 'failed', number: 7, run: '01A', controls: ['retry', 'recover'] };
+  assert.deepEqual(controlsFor(item, null, null), ['retry', 'recover']);
 });
 
 test('Retry is offered only on the latest Run', () => {
@@ -185,12 +191,12 @@ test('each control POSTs to its endpoint', async () => {
   await control('stop', { consumer: 'api', issue: 7, run: '01B' });
   await control('force_kill', { consumer: 'api', issue: 7, run: '01B' });
   await control('retry', { consumer: 'api', issue: 7, run: '01B' });
-  await control('run_next', { consumer: 'a b', issue: 7 });
+  await control('run_next', { consumer: 'a b', issue: 7, kind: 'research' });
   assert.deepEqual(calls, [
     ['POST', '/api/runs/01B/stop', undefined],
     ['POST', '/api/runs/01B/force-kill', undefined],
     ['POST', '/api/runs/01B/retry', undefined],
-    ['POST', '/api/consumers/a%20b/run-next', '{"issue":7}'],
+    ['POST', '/api/consumers/a%20b/run-next', '{"issue":7,"kind":"research"}'],
   ]);
   globalThis.fetch = async () => ({
     ok: false,

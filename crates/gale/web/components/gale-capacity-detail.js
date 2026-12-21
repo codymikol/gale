@@ -1,7 +1,7 @@
 import { GaleElement, sheet } from './base.js';
 import { capacitySentence, splitRows, candidateFacts, gib, setGalePaused } from '../capacity.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /** Verdicts that mean the candidate launched (or is launching). */
 const LAUNCHED = new Set(['launch']);

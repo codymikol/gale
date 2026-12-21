@@ -5,8 +5,6 @@
 //! The fake's report lines have spindrift `v0.39.1`'s shape
 //! (`tests/report.rs` pins them), and a failure's reason is read from a
 //! Dispatch Record store with spindrift's `records` table (R-SPN-2).
-#![allow(unsafe_code)]
-
 mod support;
 
 use std::path::PathBuf;
@@ -140,12 +138,6 @@ exit 0
 
 #[tokio::test]
 async fn an_eligible_issue_launches_and_its_run_moves_from_starting_to_settled() {
-    // A knob in gale's own environment must not reach spindrift (exit 6),
-    // nor may spindrift's `_CMD` mechanism.
-    unsafe {
-        std::env::set_var("MAX_PARALLEL", "9");
-        std::env::set_var("GH_TOKEN_CMD", "echo nope");
-    }
     let gale = launching().await;
     let sha = ready(&gale, "api").await;
     set_dispatch(&gale.bin, STEPS);
@@ -393,6 +385,82 @@ exit 0
     assert_eq!(ten["reason"], "CI stayed red");
 }
 
+/// Rows are issues (R-WEB-3): an issue whose latest Run ended and that no
+/// Queue list holds any more shows that Run's status, so failed and lost
+/// issues are under Needs attention (with their controls) and complete
+/// ones under Done, also after a restart. An issue the poll lists again
+/// shows as polled: labels win.
+#[tokio::test]
+async fn an_issue_whose_run_ended_is_a_row_with_the_runs_status() {
+    let gale = launching().await;
+    ready(&gale, "api").await;
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"initial"}'
+if [ "$FAKE_ISSUE" = 7 ]; then
+  report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"failed","note":"CI stayed red"}'
+else
+  report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
+fi
+exit 0
+"#,
+    );
+    eligible(&gale, "api", 7);
+    eligible(&gale, "api", 8);
+    poll(&gale).await;
+    let failed = until_run(&gale, 7, "settled", |r| r["live"] == false).await;
+    until_run(&gale, 8, "settled", |r| r["live"] == false).await;
+    // spindrift moved them off the dispatch label.
+    gale.github.issue(
+        "acme/api",
+        FakeIssue::new(7, "Issue 7").label("agent-failed"),
+    );
+    gale.github
+        .issue("acme/api", FakeIssue::new(8, "Issue 8").closed());
+    poll(&gale).await;
+
+    let rows = |q: &Value| -> Vec<(u64, String)> {
+        q["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["number"].as_u64().unwrap(),
+                    i["status"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(
+        rows(&q),
+        [(7, "failed".to_owned()), (8, "complete".to_owned())],
+        "{q:#}"
+    );
+    let seven = &q["items"][0];
+    assert_eq!(seven["run"], failed["id"]);
+    assert_eq!(seven["reason"], "CI stayed red");
+    assert_eq!(seven["controls"], json!(["retry"]));
+
+    let gale = gale.restart().await;
+    poll(&gale).await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(
+        rows(&q),
+        [(7, "failed".to_owned()), (8, "complete".to_owned())],
+        "{q:#}"
+    );
+
+    // Back on the dispatch label: the poll's status wins.
+    eligible(&gale, "api", 7);
+    poll(&gale).await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(q["items"][0]["status"], "eligible", "{q:#}");
+    assert!(q["items"][0]["run"].is_null(), "{q:#}");
+}
+
 #[tokio::test]
 async fn a_run_that_fails_before_its_box_is_a_startup_failure() {
     let gale = launching().await;
@@ -411,6 +479,41 @@ async fn a_run_that_fails_before_its_box_is_a_startup_failure() {
     let reason = run["reason"].as_str().unwrap();
     assert!(reason.contains("exited 1"), "{reason}");
     assert!(reason.contains("does not provide attribute"), "{reason}");
+}
+
+/// Lost is only "no exit_code and the pid is gone" (R-SUP-4). A spindrift
+/// that exits after its Box without settling did end, so its outcome is
+/// one gale cannot tell: ambiguous. spindrift tore its own Box down, so
+/// gale removes nothing.
+#[tokio::test]
+async fn a_run_that_exits_after_its_box_without_settling_is_ambiguous_not_lost() {
+    let gale = launching().await;
+    ready(&gale, "api").await;
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"initial"}'
+echo "panic: runtime error" >&2
+exit 1
+"#,
+    );
+    eligible(&gale, "api", 6);
+
+    poll(&gale).await;
+
+    let run = until_run(&gale, 6, "ended", |r| r["live"] == false).await;
+    assert_eq!(run["state"], "settled", "{run:#}");
+    assert_eq!(run["outcome"], "ambiguous", "{run:#}");
+    assert_eq!(run["status"], "ambiguous", "{run:#}");
+    assert_eq!(run["exit_code"], 1);
+    let reason = run["reason"].as_str().unwrap();
+    assert!(reason.contains("without settling"), "{reason}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let containers = std::fs::read_to_string(gale.bin.join("containers.log")).unwrap_or_default();
+    assert!(
+        !containers.contains(" rm "),
+        "gale removed a Box: {containers}"
+    );
 }
 
 #[tokio::test]

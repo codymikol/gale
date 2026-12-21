@@ -644,6 +644,52 @@ async fn run_next_is_only_for_an_eligible_item() {
     std::fs::remove_file(gale.bin.join("gate-40-end")).unwrap();
 }
 
+/// R-API-3's body is `{issue, kind}`; Run next on a Touch-gated item is
+/// taken (it goes first once the gate clears, R-RUN-6: Run next never
+/// overrides the touch gate, but the item is still an eligible one).
+#[tokio::test]
+async fn run_next_takes_a_kind_and_a_touch_gated_item() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    set_dispatch(&gale.bin, HOLD_OPEN);
+    gate(&gale, 50, "end");
+    let touching = |n: u64| {
+        support::github::FakeIssue::new(n, &format!("Issue {n}"))
+            .label(DISPATCH)
+            .body("## Touches\n- src/**\n")
+    };
+    gale.github.issue("acme/api", touching(50));
+    poll_and_pass(&gale).await;
+    until_run(&gale, 50, "running", |r| r["state"] == "running").await;
+    gale.github.issue("acme/api", touching(51));
+    issue(&gale, 52, &[DISPATCH]);
+    poll_and_pass(&gale).await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 51)["status"], "touch_gated", "{q:#}");
+
+    let post_next = async |body: Value| {
+        let res = gale
+            .send_authed(request_json("POST", "/api/consumers/api/run-next", body))
+            .await;
+        let status = res.status();
+        (status, body_json(res).await)
+    };
+    let (status, body) = post_next(json!({ "issue": 51, "kind": "dispatch" })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+    gale.app.state().admission.pass().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 51)["position"], 1, "{q:#}");
+    assert_eq!(item(&q, 51)["verdict"], "touch_gated", "{q:#}");
+
+    // A kind the item is not in is refused; an unknown one is a bad body.
+    let (status, err) = post_next(json!({ "issue": 52, "kind": "research" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err:#}");
+    assert_eq!(err["error"]["code"], "not_eligible");
+    let (status, _) = post_next(json!({ "issue": 52, "kind": "sideways" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    std::fs::remove_file(gale.bin.join("gate-50-end")).unwrap();
+}
+
 /// A fake container CLI that logs `<name> <args>` to `<bin>/containers.log`.
 fn fake_container_cli(bin: &Path, name: &str) {
     use std::os::unix::fs::PermissionsExt;

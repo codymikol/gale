@@ -1,7 +1,7 @@
 import { GaleElement, sheet } from './base.js';
 import { LogLines, SOURCES, atBottom, logStreams } from '../runs.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * A Run's live log (R-WEB-6): output, report and agent (Pass log) lines on

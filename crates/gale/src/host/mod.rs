@@ -6,13 +6,14 @@
 //! signals Runs. It is handed everything already resolved: it never resolves
 //! a Secret, never touches SQLite and never talks to GitHub's API.
 //!
-//! v1 has one Host, [`local::LocalHost`], named [`LOCAL`]. Its Capacity is
-//! still measured by [`crate::capacity`]; moving that behind this trait is
-//! left for when there is a second Host.
+//! v1 has one Host, [`local::LocalHost`], named [`LOCAL`]. It knows its own
+//! Capacity: the scheduler reads it only through [`Host::measure_memory`]
+//! and [`Host::available_memory`] (kept by [`crate::capacity::Meter`]).
 
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::capacity::Measurement;
 use crate::run_log::LogSource;
 use crate::secrets::Secret;
 
@@ -244,6 +245,13 @@ pub struct Failure {
 pub trait Host: Send + Sync + 'static {
     /// The Host's name: `local` in v1.
     fn name(&self) -> &'static str;
+
+    /// Measures the memory this Host can give Runs (R-ADM-1, ADR 0008: a
+    /// Host knows its own Capacity).
+    fn measure_memory(&self) -> HostFuture<'_, Measurement>;
+
+    /// The memory available on this Host right now, if it can tell.
+    fn available_memory(&self) -> Option<u64>;
 
     /// Clones `spec.url` in full (non-bare) as the Consumer's Clone,
     /// replacing whatever partial Clone a crash left, then checks that the

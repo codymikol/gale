@@ -41,33 +41,49 @@ pub fn router() -> Router<AppState> {
         .route("/consumers/{name}/run-next", axum::routing::post(run_next))
 }
 
-/// Run next (R-RUN-6, R-ADM-5): puts an eligible Queue item at the front
-/// of the order, past Pause and the Consumer cap but never Capacity or the
-/// touch gate, with the Capacity hold at once. A pass follows.
+/// Run next (R-RUN-6, R-ADM-5): puts an eligible Queue item (one waiting
+/// on the touch gate included) at the front of the order, past Pause and
+/// the Consumer cap but never Capacity or the touch gate, with the
+/// Capacity hold at once. The body is `{issue, kind}`; `kind` is optional
+/// and, when given, must be the item's Kind. A pass follows.
 async fn run_next(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let usage = "Send {\"issue\": n} naming an eligible issue of the Consumer's Queue.";
+    let usage = "Send {\"issue\": n, \"kind\": \"dispatch\" | \"research\" | \"recover\"} naming \
+                 an eligible issue of the Consumer's Queue; kind is optional.";
     let map = object(&body, usage)?;
-    let issue = match (map.len(), map.get("issue").and_then(|v| v.as_u64())) {
-        (1, Some(n)) => n,
-        _ => return Err(bad_body(usage)),
+    let issue = map
+        .get("issue")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| bad_body(usage))?;
+    let kind = match map.get("kind") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(QueueKind::parse)
+                .ok_or_else(|| bad_body(usage))?,
+        ),
     };
+    if map.keys().any(|k| k != "issue" && k != "kind") {
+        return Err(bad_body(usage));
+    }
     state.consumers.get(&name).await?;
     let queue = state.poller.queue(&name);
     let eligible = queue.items.iter().any(|i| {
         i.number == issue
             && i.run.is_none()
-            && matches!(
-                (i.kind, i.status),
-                (
-                    QueueKind::Dispatch | QueueKind::Research,
-                    ItemStatus::Eligible
-                ) | (QueueKind::Recover, ItemStatus::Recover)
-            )
+            && kind.is_none_or(|k| k == i.kind)
+            && (i.status == ItemStatus::TouchGated
+                || matches!(
+                    (i.kind, i.status),
+                    (
+                        QueueKind::Dispatch | QueueKind::Research,
+                        ItemStatus::Eligible
+                    ) | (QueueKind::Recover, ItemStatus::Recover)
+                ))
     });
     if !eligible {
         return Err(ApiError::new(

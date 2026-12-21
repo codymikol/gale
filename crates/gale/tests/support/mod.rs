@@ -105,6 +105,24 @@ impl TestGale {
         self.restart_after(async |_| {}).await
     }
 
+    /// [`TestGale::restart`], letting `tune` change the next gale's options
+    /// as [`TestGale::start_tuned`] does.
+    pub async fn restart_tuned(
+        self,
+        tune: impl FnOnce(&std::path::Path, &mut Options),
+    ) -> TestGale {
+        let TestGale {
+            app,
+            data_dir,
+            responses,
+            github,
+            forge,
+            ..
+        } = self;
+        drop(app);
+        TestGale::start_on_tuned(data_dir, responses, github, forge, podman_32_gib(), tune).await
+    }
+
     /// [`TestGale::restart`], calling `while_down` with gale's data dir
     /// (`<tempdir>/.gale`) once this gale has stopped and before the next
     /// one boots.
@@ -144,6 +162,7 @@ impl TestGale {
         leaks::capture_logs();
         let bin = data_dir.path().join("bin");
         nix::fake_nix(&bin);
+        nix::fake_podman(&bin);
         let mut options = Options {
             probe,
             github_api: github.url.clone(),

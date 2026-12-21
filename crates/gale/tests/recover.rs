@@ -12,7 +12,7 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -47,19 +47,9 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
     panic!("{path} never got {what}: {last:#}");
 }
 
-/// A `podman` that answers every call with exit 0: a recover launch probes
-/// the Box image first (R-SUP-6).
-fn fake_podman(bin: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let path = bin.join("podman");
-    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 /// A gale with `acme/api` Prepared.
 async fn ready() -> TestGale {
     let gale = TestGale::start().await;
-    fake_podman(&gale.bin);
     gale.forge.consumer_repo("acme/api");
     gale.github.repo("acme/api");
     let res = gale
@@ -568,10 +558,31 @@ async fn automatic_recover_stops_after_three_attempts_even_across_a_restart() {
     );
 
     let gale = gale.restart().await;
-    fake_podman(&gale.bin);
     set_dispatch(&gale.bin, RECOVER_FAILS);
     assert_eq!(auto_recover_once(&gale, 40).await, 3);
     assert_stopped(&gale, 40).await;
+}
+
+/// The cap counts automatic recovers of an `agent-failed` issue only
+/// (R-REC-1): recovers the trigger label asked for are not among them.
+#[tokio::test]
+async fn trigger_label_recovers_do_not_count_towards_the_cap() {
+    let gale = ready().await;
+    set_dispatch(&gale.bin, RECOVER_FAILS);
+    issue(&gale, 44, &["agent-recover-trigger"], "");
+    for attempt in 1..=3 {
+        assert_eq!(auto_recover_once(&gale, 44).await, attempt);
+    }
+    // spindrift takes the trigger label off and fails it unexpectedly.
+    failed_record(&gale, 44, "relay-failed", "");
+    issue(&gale, 44, &[FAILED], "");
+
+    assert_eq!(
+        auto_recover_once(&gale, 44).await,
+        4,
+        "gale recovers it on its own"
+    );
+    assert_ne!(row(&gale, 44).await["status"], "failed", "not stopped");
 }
 
 #[tokio::test]
@@ -687,7 +698,6 @@ async fn hitting_the_automatic_recover_cap_raises_one_problem_notice() {
     // Still stopped after another poll and a restart: no repeat.
     poll_and_pass(&gale).await;
     let gale = gale.restart().await;
-    fake_podman(&gale.bin);
     set_dispatch(&gale.bin, RECOVER_FAILS);
     poll_and_pass(&gale).await;
     assert_stopped(&gale, 44).await;

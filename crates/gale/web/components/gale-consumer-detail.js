@@ -8,7 +8,7 @@ import { forgeCredential, scopeKey } from '../secrets.js';
 import { appForge } from '../credential.js';
 import './gale-secrets-settings.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * The `#consumer=<name>` panel (R-WEB-4). So far: the conditions, Pause /

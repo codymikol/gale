@@ -2,7 +2,7 @@ import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import * as secrets from '../secrets.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * Settings → Secrets (R-WEB-5, R-SEC-1): the gale-wide entries with their

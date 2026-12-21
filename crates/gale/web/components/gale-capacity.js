@@ -1,7 +1,7 @@
 import { GaleElement, sheet } from './base.js';
 import { capacitySentence, usedFraction } from '../capacity.js';
 
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * Capacity as a sentence with a hairline bar (R-WEB-1), following the

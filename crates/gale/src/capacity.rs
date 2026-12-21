@@ -8,7 +8,9 @@
 //! `/proc/meminfo` capped by the cgroup v2 `memory.max` above gale. The
 //! parsers are public so captured output can pin them.
 //!
-//! The [`Meter`] keeps the latest measurement for the `status` snapshot and
+//! The [`LocalHost`](crate::host::local::LocalHost) owns its probe (ADR 0008:
+//! a Host knows its own Capacity); the [`Meter`] asks the Host through the
+//! seam and keeps the latest measurement for the `status` snapshot and
 //! re-measures every [`REMEASURE_EVERY`].
 
 use std::ffi::OsString;
@@ -20,6 +22,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::host::Host;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
@@ -352,20 +356,21 @@ pub fn bwrap_total(meminfo: Option<u64>, cgroup_ceiling: Option<u64>) -> Option<
     Some(cgroup_ceiling.map_or(total, |c| c.min(total)))
 }
 
-/// Holds the `local` Host's latest measurement. Cheap to clone.
+/// Holds the `local` Host's latest Capacity measurement, which only the
+/// Host takes (ADR 0008). Cheap to clone.
 #[derive(Clone)]
 pub struct Meter {
-    probe: Arc<dyn MemoryProbe>,
+    host: Arc<dyn Host>,
     latest: Arc<RwLock<Measurement>>,
 }
 
 impl Meter {
-    /// Measures once with `probe` and keeps the result.
-    pub async fn start(probe: Arc<dyn MemoryProbe>) -> Meter {
-        let first = probe.measure().await;
-        tracing::info!(?first, "measured the Host's memory");
+    /// Asks `host` to measure once and keeps the result.
+    pub async fn start(host: Arc<dyn Host>) -> Meter {
+        let first = host.measure_memory().await;
+        tracing::info!(?first, host = host.name(), "measured the Host's memory");
         Meter {
-            probe,
+            host,
             latest: Arc::new(RwLock::new(first)),
         }
     }
@@ -375,14 +380,14 @@ impl Meter {
         *self.latest.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The memory available right now, if the probe can see it.
+    /// The memory available on the Host right now, if it can tell.
     pub fn available(&self) -> Option<u64> {
-        self.probe.available()
+        self.host.available_memory()
     }
 
-    /// Measures again; returns whether anything changed.
+    /// Asks the Host to measure again; returns whether anything changed.
     pub async fn remeasure(&self) -> bool {
-        let now = self.probe.measure().await;
+        let now = self.host.measure_memory().await;
         let mut latest = self.latest.write().unwrap_or_else(|e| e.into_inner());
         let changed = *latest != now;
         if changed {

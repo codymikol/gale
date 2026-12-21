@@ -2,7 +2,7 @@ import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import { firstRunStep, statusText } from '../credential.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * The empty app (R-WEB-9): with no Consumers, it asks for a working gale

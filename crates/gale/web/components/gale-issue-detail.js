@@ -4,7 +4,7 @@ import { actionLine } from '../consumers.js';
 import { groupOf, statusWord } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor, issueActivity, issueRuns, pickRun, runFacts } from '../runs.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * The `#issue=<consumer>/<n>[&run=<id>]` panel (R-WEB-4): the title and
@@ -166,7 +166,8 @@ class GaleIssueDetail extends GaleElement {
   async #control(button, run) {
     button.disabled = true;
     try {
-      await control(button.dataset.control, { consumer: this.consumer, issue: this.issue, run: run?.id });
+      const item = store.get('queue', this.consumer)?.items?.find((i) => i.number === this.issue);
+      await control(button.dataset.control, { consumer: this.consumer, issue: this.issue, run: run?.id, kind: item?.kind });
       this.#error = '';
       this.#actions = await issueActivity(this.consumer, this.issue);
     } catch (err) {

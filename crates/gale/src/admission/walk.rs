@@ -32,6 +32,9 @@ pub struct Candidate {
     /// (R-RUN-2).
     #[serde(skip)]
     pub touches: Vec<String>,
+    /// A recover of an `agent-failed` issue (R-REC-1).
+    #[serde(skip)]
+    pub failed_recover: bool,
 }
 
 impl Candidate {
@@ -395,6 +398,7 @@ mod tests {
             tier: Tier::Normal,
             footprint_bytes: gib_ * GIB,
             run_next: false,
+            failed_recover: false,
             touches: Vec::new(),
         }
     }

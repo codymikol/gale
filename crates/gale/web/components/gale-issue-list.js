@@ -4,7 +4,7 @@ import { firstCondition, runsLine, setPaused } from '../consumers.js';
 import { age, filters, groupOf, rowLine, visible } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor } from '../runs.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /** The dot class for a group. */
 const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 'waiting', done: 'done' };
@@ -15,7 +15,7 @@ const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 
  * the Footprint, the first condition as a sentence, and Pause / Resume. Under each, the issues the state and text filters keep: the
  * number and title, then the status and its reason in words, with the
  * Kind, age and only the controls the status allows on the right
- * (R-RUN-6: Run next, Stop, Cancel, Force kill). A Consumer with no matching issues stays
+ * (R-RUN-6: Run next, Stop, Cancel, Force kill, Retry, Recover). A Consumer with no matching issues stays
  * visible. A header opens `#consumer=<name>`, a row `#issue=<name>/<n>`.
  */
 class GaleIssueList extends GaleElement {
@@ -109,6 +109,7 @@ class GaleIssueList extends GaleElement {
             consumer: b.dataset.consumer,
             issue: Number(b.dataset.issue),
             run: b.dataset.run,
+            kind: b.dataset.kind,
           });
         } catch (err) {
           b.disabled = false;
@@ -133,8 +134,7 @@ class GaleIssueList extends GaleElement {
     const href = `#issue=${encodeURIComponent(consumer.name)}/${item.number}`;
     const run = item.run ? store.get('run', item.run) : null;
     const buttons = controlsFor(item, run, run)
-      .filter((c) => c !== 'retry')
-      .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
+      .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}" data-kind="${esc(item.kind)}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
       .join('');
     return `<li><a href="${href}">
       <span class="mark ${MARK[groupOf(item.status)]}"></span>

@@ -115,6 +115,21 @@ fn codes(conditions: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Waits for an Action `what` on issue `issue` of `api`.
+async fn until_action(gale: &TestGale, issue: u64, what: &str) {
+    for _ in 0..200 {
+        let scope = Scope::Issue {
+            consumer: "api".into(),
+            issue,
+        };
+        if whats(gale, scope).await.iter().any(|w| w == what) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no {what} Action on #{issue}");
+}
+
 async fn whats(gale: &TestGale, scope: Scope) -> Vec<String> {
     actions::list(&gale.app.state().store, scope, 50)
         .await
@@ -157,12 +172,9 @@ async fn a_broken_flake_marks_its_issue_agent_startup_failed() {
                 || w.contains("/repos/acme/api/issues/4/labels")),
         "gale wrote nothing else: {writes:?}"
     );
-    // A decision gale took on its own: an Action by gale.
-    let issue = Scope::Issue {
-        consumer: "api".into(),
-        issue: 4,
-    };
-    assert!(whats(&gale, issue).await.contains(&"label".to_owned()));
+    // A decision gale took on its own: an Action by gale, recorded once
+    // GitHub took the swap (just after the labels changed).
+    until_action(&gale, 4, "label").await;
     // One Startup failure is not yet Unhealthy.
     let c = get(&gale, "/api/consumers/api").await;
     assert_eq!(c["unhealthy"], false, "{c:#}");
@@ -171,6 +183,89 @@ async fn a_broken_flake_marks_its_issue_agent_startup_failed() {
     poll_and_pass(&gale).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(runs(&gale).await.len(), 1);
+}
+
+/// The label swap (R-RUN-4) is gale's to finish: when GitHub refuses it,
+/// gale keeps it and tries again, also after a restart, and the Run's
+/// reason does not claim a label gale has not written yet.
+#[tokio::test]
+async fn a_label_swap_github_refused_is_retried_even_across_a_restart() {
+    let gale = TestGale::start_tuned(|_, o| o.label_retry = Duration::from_millis(50)).await;
+    ready(&gale, "api").await;
+    set_dispatch(&gale.bin, BROKEN_FLAKE);
+    eligible(&gale, "api", 4);
+    gale.github.fail_writes(true);
+
+    poll_and_pass(&gale).await;
+
+    let run = &ended(&gale, 1).await[0];
+    assert_eq!(run["state"], "startup_failed");
+    let reason = run["reason"].as_str().unwrap();
+    assert!(!reason.contains("gale labelled"), "{reason}");
+    assert!(reason.contains("labelling #4"), "{reason}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        gale.github.labels_of("acme/api", 4),
+        vec![DISPATCH.to_owned()]
+    );
+
+    let gale = gale
+        .restart_tuned(|_, o| o.label_retry = Duration::from_millis(50))
+        .await;
+    gale.github.fail_writes(false);
+
+    let labels = until_labels(&gale, 4, |l| !l.iter().any(|l| l == DISPATCH)).await;
+    assert_eq!(labels, vec![STARTUP_FAILED.to_owned()]);
+    until_action(&gale, 4, "label").await;
+}
+
+/// R-RUN-4 names the Startup failures: three declines in a row, spindrift
+/// missing, the flake broken, the Footprint eval failing. Any other exit
+/// before a Box (a config-invalid 6, a transient fetch error) is a
+/// decline: nothing is labelled, and only a third in a row counts.
+#[tokio::test]
+async fn an_unexplained_exit_before_a_box_is_a_decline_not_a_startup_failure() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    set_dispatch(
+        &gale.bin,
+        "echo \"error: unable to download 'https://cache.nixos.org/x.narinfo': Couldn't resolve host name\" >&2\nexit 1\n",
+    );
+    eligible(&gale, "api", 4);
+    poll_and_pass(&gale).await;
+    let run = &ended(&gale, 1).await[0];
+    assert_eq!(run["state"], "declined", "{run:#}");
+    assert!(
+        run["reason"].as_str().unwrap().contains("(exit 1)"),
+        "{run:#}"
+    );
+
+    set_dispatch(
+        &gale.bin,
+        "echo 'config-invalid: MAX_PARALLEL is set' >&2\nexit 6\n",
+    );
+    poll_and_pass(&gale).await;
+    let run = &ended(&gale, 2).await[0];
+    assert_eq!(run["state"], "declined", "{run:#}");
+
+    // Neither labelled the issue nor counted towards Unhealthy.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        gale.github.labels_of("acme/api", 4),
+        vec![DISPATCH.to_owned()]
+    );
+    assert!(
+        gale.github.writes().is_empty(),
+        "{:?}",
+        gale.github.writes()
+    );
+    let c = get(&gale, "/api/consumers/api").await;
+    assert_eq!(c["unhealthy"], false, "{c:#}");
+
+    // The third in a row is the Startup failure.
+    poll_and_pass(&gale).await;
+    let run = &ended(&gale, 3).await[0];
+    assert_eq!(run["state"], "startup_failed", "{run:#}");
 }
 
 #[tokio::test]
@@ -206,7 +301,8 @@ async fn a_second_startup_failure_makes_the_consumer_unhealthy_until_resume() {
         vec![DISPATCH.to_owned()]
     );
 
-    // Nothing launches for it, and the Queue says why.
+    // Nothing launches for it, and the Queue says why (#4, labelled, is the
+    // row of its ended Run, not a candidate).
     set_dispatch(&gale.bin, "exit 0\n");
     eligible(&gale, "api", 6);
     poll_and_pass(&gale).await;
@@ -217,7 +313,7 @@ async fn a_second_startup_failure_makes_the_consumer_unhealthy_until_resume() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["verdict"].as_str().unwrap())
+        .filter_map(|i| i["verdict"].as_str())
         .collect();
     assert!(!verdicts.is_empty());
     assert!(verdicts.iter().all(|v| *v == "unhealthy"), "{q:#}");

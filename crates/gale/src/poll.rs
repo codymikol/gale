@@ -40,9 +40,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::actor::Actor;
 use crate::admission::walk::{self, Code, Key, Verdict, Walk};
 use crate::blockers::{self, Ref};
-use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
+use crate::consumers::{CloneState, Consumers, ConsumersError, Repo, Snapshot};
 use crate::credential::{Credential, Serving};
 use crate::events::{Events, Kind};
 use crate::github::{
@@ -50,7 +51,7 @@ use crate::github::{
     QueryError, Resolved, TouchAsk, Touched,
 };
 use crate::host::{Host, Traces};
-use crate::runs::{self, Filter, Overlay, Run, RunState, Runs};
+use crate::runs::{self, Control, Filter, Overlay, Run, RunState, Runs, Status};
 use crate::secrets::Secret;
 use crate::spindrift::{self, Labels, Tier};
 use crate::touches;
@@ -68,6 +69,26 @@ pub enum QueueKind {
     Dispatch,
     Research,
     Recover,
+}
+
+impl QueueKind {
+    /// The Kind as spindrift's verb and gale's wire word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueKind::Dispatch => "dispatch",
+            QueueKind::Research => "research",
+            QueueKind::Recover => "recover",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<QueueKind> {
+        Some(match text {
+            "dispatch" => QueueKind::Dispatch,
+            "research" => QueueKind::Research,
+            "recover" => QueueKind::Recover,
+            _ => return None,
+        })
+    }
 }
 
 /// A Queue item's status (R-RUN-1), or its live Run's state (R-WEB-3:
@@ -91,6 +112,15 @@ pub enum ItemStatus {
     Gating,
     Stopping,
     Cancelling,
+    // The issue's latest Run ended and no Queue list holds it now: its
+    // Run's status (R-WEB-3). `Failed` above doubles as a failed Run's.
+    StartupFailed,
+    Ambiguous,
+    Recoverable,
+    Lost,
+    Complete,
+    Declined,
+    Cancelled,
 }
 
 /// One issue in a Consumer's Queue.
@@ -122,6 +152,13 @@ pub struct Item {
     /// open PR's changed files (R-RUN-2).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub touches: Vec<String>,
+    /// A recover of an `agent-failed` issue, not one the trigger label asked
+    /// for: it counts towards the automatic recover cap (R-REC-1).
+    #[serde(skip)]
+    pub failed_recover: bool,
+    /// The controls its ended Run allows (R-RUN-6): Retry, Recover.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<Control>,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -135,6 +172,10 @@ pub struct Queue {
     /// launches an issue at most once per poll that shows it eligible.
     #[serde(skip)]
     pub poll: u64,
+    /// When this poll asked GitHub, in Unix milliseconds: a Run that ended
+    /// after then is newer than the labels it read.
+    #[serde(skip)]
+    pub asked_ms: i64,
 }
 
 impl Queue {
@@ -144,13 +185,59 @@ impl Queue {
             polled_at: None,
             items: Vec::new(),
             poll: 0,
+            asked_ms: 0,
         }
     }
 
     /// The Queue with each live Run shown on its issue, adding the issue
     /// when the poll no longer lists it (spindrift swapped its label on
-    /// claiming it).
-    fn with_runs(mut self, live: &[Run]) -> Queue {
+    /// claiming it); then a row for each issue whose latest Run ended and
+    /// that no list holds now, with that Run's status (R-WEB-3: rows are
+    /// issues). An issue listed by a poll after its Run ended shows as
+    /// polled (labels win); a poll from before then is out of date for it.
+    fn with_runs(mut self, live: &[Run], ended: &[Run]) -> Queue {
+        for run in ended.iter().filter(|r| r.consumer == self.consumer) {
+            if live.iter().any(|l| l.issue == run.issue) {
+                continue;
+            }
+            // The poll asked GitHub before the Run ended: its labels are
+            // older than the Run's ending.
+            let stale = run
+                .ended_at
+                .as_deref()
+                .and_then(rfc3339_ms)
+                .is_some_and(|ended| self.asked_ms < ended);
+            // A failed automatic recover leaves the issue as it was: gale is
+            // still recovering it (R-REC-1), as its polled row says.
+            let recovering = run.kind == QueueKind::Recover
+                && run.actor == Actor::Gale
+                && run.status == Status::Failed;
+            if let Some(at) = self.items.iter().position(|i| i.number == run.issue) {
+                if !stale || recovering {
+                    continue;
+                }
+                self.items.remove(at);
+            }
+            let Some(status) = ended_status(run) else {
+                continue;
+            };
+            self.items.push(Item {
+                number: run.issue,
+                title: run.title.clone(),
+                kind: run.kind,
+                status,
+                reason: run.reason.clone().unwrap_or_default(),
+                blockers: Vec::new(),
+                updated_at: run.ended_at.clone().unwrap_or(run.created_at.clone()),
+                run: Some(run.id.clone()),
+                tier: Tier::Normal,
+                position: None,
+                verdict: None,
+                touches: Vec::new(),
+                failed_recover: false,
+                controls: run.controls.clone(),
+            });
+        }
         for run in live.iter().filter(|r| r.consumer == self.consumer) {
             let status = match (run.overlay, run.state) {
                 (Some(Overlay::Stopping), _) => ItemStatus::Stopping,
@@ -175,6 +262,8 @@ impl Queue {
                         position: None,
                         verdict: None,
                         touches: Vec::new(),
+                        failed_recover: false,
+                        controls: Vec::new(),
                     });
                     self.items.last_mut().expect("just pushed")
                 }
@@ -183,6 +272,7 @@ impl Queue {
             item.reason = run.describe();
             item.blockers.clear();
             item.run = Some(run.id.clone());
+            item.controls.clear();
         }
         self.items.sort_by_key(|i| i.number);
         self
@@ -353,7 +443,10 @@ impl Poller {
             (polled, m.walk.clone())
         };
         polled
-            .with_runs(&self.inner.runs.live_for(consumer))
+            .with_runs(
+                &self.inner.runs.live_for(consumer),
+                &self.inner.runs.ended_for(consumer),
+            )
             .with_walk(&walk)
     }
 
@@ -457,7 +550,7 @@ impl Poller {
         // App installation, or the one Token.
         let mut groups: Vec<(Secret, Vec<Snapshot>)> = Vec::new();
         for c in cloned {
-            let owner = c.repo.split('/').next().unwrap_or_default().to_owned();
+            let owner = Repo::owner_of(&c.repo).to_owned();
             let token = match self.inner.credential.serve(&owner).await {
                 Ok(Serving::Token(token)) => token,
                 Ok(Serving::NoInstallation) => {
@@ -473,6 +566,7 @@ impl Poller {
                         polled_at: Some(github::rfc3339(unix_now())),
                         items: Vec::new(),
                         poll: 0,
+                        asked_ms: unix_ms(),
                     })
                     .await;
                     continue;
@@ -617,6 +711,7 @@ impl Poller {
                 }),
             })
             .collect();
+        let asked_ms = unix_ms();
         let github = &self.inner.github;
         let answers = match self
             .ask(&mut token, |t| {
@@ -641,6 +736,7 @@ impl Poller {
                         polled_at: Some(polled_at.clone()),
                         items: Vec::new(),
                         poll: 0,
+                        asked_ms,
                     })
                     .await;
                 }
@@ -828,6 +924,7 @@ impl Poller {
                 polled_at: Some(polled_at.clone()),
                 items,
                 poll: 0,
+                asked_ms,
             })
             .await;
         }
@@ -959,7 +1056,8 @@ impl Poller {
         }
         let live = self.inner.runs.live_for(&queue.consumer);
         let walk = self.inner.memory.lock().unwrap().walk.clone();
-        let shown = queue.with_runs(&live).with_walk(&walk);
+        let ended = self.inner.runs.ended_for(&queue.consumer);
+        let shown = queue.with_runs(&live, &ended).with_walk(&walk);
         self.inner
             .events
             .publish(Kind::Queue, &shown.consumer, &shown);
@@ -975,6 +1073,25 @@ impl Poller {
             }
         })
     }
+}
+
+/// The row status of an issue whose latest Run ended (R-WEB-3).
+fn ended_status(run: &Run) -> Option<ItemStatus> {
+    Some(match run.status {
+        Status::Complete => ItemStatus::Complete,
+        Status::Failed => ItemStatus::Failed,
+        Status::Recoverable => ItemStatus::Recoverable,
+        Status::Ambiguous => ItemStatus::Ambiguous,
+        Status::Declined => ItemStatus::Declined,
+        Status::StartupFailed => ItemStatus::StartupFailed,
+        Status::Cancelled => ItemStatus::Cancelled,
+        Status::Lost => ItemStatus::Lost,
+        Status::Starting
+        | Status::Running
+        | Status::Gating
+        | Status::Stopping
+        | Status::Cancelling => return None,
+    })
 }
 
 /// A failed or in-progress issue gale acts on.
@@ -1239,8 +1356,29 @@ impl Planned {
             position: None,
             verdict: matches!(self.found, Some(Found::Stopped(_))).then_some(Code::RecoverStopped),
             touches: touches::parse(&self.polled.body),
+            failed_recover: matches!(self.found, Some(Found::Recover(_))),
+            controls: Vec::new(),
         }
     }
+}
+
+/// Now, in Unix milliseconds.
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// An RFC 3339 UTC time with optional fraction, in Unix milliseconds.
+fn rfc3339_ms(text: &str) -> Option<i64> {
+    let secs = github::parse_rfc3339(text)?;
+    let frac = text
+        .trim()
+        .trim_end_matches('Z')
+        .split_once('.')
+        .map_or("", |(_, f)| f);
+    let ms: String = frac.chars().chain("000".chars()).take(3).collect();
+    Some(secs * 1000 + ms.parse::<i64>().ok()?)
 }
 
 fn unix_now() -> i64 {
