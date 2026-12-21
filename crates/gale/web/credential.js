@@ -43,12 +43,21 @@ export function firstRunStep(view) {
   return 'credential';
 }
 
+/** The credential's kind in words. */
+export function kindText(view) {
+  if (view?.kind === 'app') return `GitHub App ${view.app_id}`;
+  if (view?.kind === 'token') return 'Token';
+  return 'None';
+}
+
 /**
- * What saving `draft` ({ from, command, value }) would do to `view`: the
- * PUT body, or `null` when there is nothing to save. "Save changes" stays
- * disabled while it is null.
+ * What saving `draft` ({ kind, app_id, from, command, value }) would do to
+ * `view`: the PUT body, or `null` when there is nothing to save. "Save
+ * changes" stays disabled while it is null. An App needs its ID, and a key
+ * (Command or Value) unless it already is an App, whose key it then keeps.
  */
 export function changeFor(view, draft) {
+  if (draft.kind === 'app') return appChangeFor(view, draft);
   if (draft.from === 'command') {
     const command = (draft.command ?? '').trim();
     if (!command) return null;
@@ -61,6 +70,75 @@ export function changeFor(view, draft) {
     return { kind: 'token', value };
   }
   return null;
+}
+
+function appChangeFor(view, draft) {
+  const text = String(draft.app_id ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(text)) return null;
+  const appId = Number(text);
+  let key = null;
+  if (draft.from === 'command') {
+    const command = (draft.command ?? '').trim();
+    if (command && !(view?.kind === 'app' && view.from === 'command' && view.command === command)) {
+      key = { command };
+    }
+  } else if (draft.from === 'value') {
+    const value = (draft.value ?? '').trim();
+    if (value) key = { value };
+  }
+  if (view?.kind !== 'app') return key ? { kind: 'app', app_id: appId, ...key } : null;
+  if (!key && view.app_id === appId) return null;
+  return { kind: 'app', app_id: appId, ...(key ?? {}) };
+}
+
+const ownerOf = (repo) => String(repo ?? '').split('/')[0].toLowerCase();
+const live = (consumers) => consumers.filter((c) => !c.removed);
+
+/**
+ * The App's installations as the GitHub tab lists them (R-WEB-5): owner,
+ * the Consumers it covers, and requests left this hour. Empty for a Token.
+ */
+export function installationRows(view, consumers) {
+  if (view?.kind !== 'app') return [];
+  return (view.installations ?? []).map((i) => ({
+    id: i.id,
+    owner: i.owner,
+    consumers: live(consumers).filter((c) => ownerOf(c.repo) === i.owner.toLowerCase())
+      .map((c) => c.name).sort(),
+    requestsLeft: i.requests_left,
+    token: i.token,
+    reason: i.reason,
+  }));
+}
+
+/**
+ * Owners with Consumers but no installation, with those Consumers: the App
+ * makes them Unreachable (R-POL-1, R-WEB-5). Empty for a Token, or before
+ * the installations are listed.
+ */
+export function uncoveredOwners(view, consumers) {
+  if (view?.kind !== 'app' || !view.installations) return [];
+  const covered = new Set(view.installations.map((i) => i.owner.toLowerCase()));
+  const byOwner = new Map();
+  for (const c of live(consumers)) {
+    const owner = ownerOf(c.repo);
+    if (covered.has(owner)) continue;
+    if (!byOwner.has(owner)) byOwner.set(owner, []);
+    byOwner.get(owner).push(c.name);
+  }
+  return [...byOwner].sort(([a], [b]) => a.localeCompare(b))
+    .map(([owner, names]) => ({ owner, consumers: names.sort() }));
+}
+
+/**
+ * The App's installation that serves `repo` (for its Forge credential,
+ * R-SEC-6): `{ owner, bot }`, or null for a Token or an uncovered owner.
+ */
+export function appForge(view, repo) {
+  if (view?.kind !== 'app') return null;
+  const owner = ownerOf(repo);
+  const inst = (view.installations ?? []).find((i) => i.owner.toLowerCase() === owner);
+  return inst ? { owner: inst.owner, bot: view.bot } : null;
 }
 
 async function call(method, path, body) {

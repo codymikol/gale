@@ -4,6 +4,7 @@ import {
   actionLine, removeStep, remove, activity, prepareFacts, canRetryPrepare, retryPrepare,
 } from '../consumers.js';
 import { forgeCredential, scopeKey } from '../secrets.js';
+import { appForge } from '../credential.js';
 import './gale-secrets-settings.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -65,6 +66,7 @@ class GaleConsumerDetail extends GaleElement {
       this.#loadActivity();
     });
     this.listen('secrets', () => this.#renderForge());
+    this.listen('status', () => this.#renderForge());
     this.#loadActivity();
   }
 
@@ -148,7 +150,8 @@ class GaleConsumerDetail extends GaleElement {
     if (!slot) return;
     const own = store.get('secrets', scopeKey(this.name))?.entries ?? [];
     const gale = store.get('secrets', 'gale')?.entries ?? [];
-    slot.textContent = `Forge credential: ${forgeCredential(own, gale).text}`;
+    const app = appForge(store.get('status')?.credential, store.get('consumer', this.name)?.repo);
+    slot.textContent = `Forge credential: ${forgeCredential(own, gale, app).text}`;
   }
 
   async #onRetry() {
