@@ -228,6 +228,9 @@ pub trait Host: Send + Sync + 'static {
     /// from `offset` on, and whether it is gone without one.
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, std::io::Result<Observed>>;
 
+    /// Deletes an ended Run's directory, if there is one (R-PKG-4).
+    fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, std::io::Result<()>>;
+
     /// The last lines of a Run's stdout and stderr.
     fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput>;
 
