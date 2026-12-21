@@ -22,7 +22,7 @@ export function parseRepo(text) {
 }
 
 /** Conditions that need the Operator, shown in the attention colour. */
-const ATTENTION = new Set(['add_failed', 'tip_failed', 'unreachable', 'secrets_unavailable']);
+const ATTENTION = new Set(['add_failed', 'tip_failed', 'unreachable', 'secrets_unavailable', 'unhealthy']);
 
 const GIB = 1024 ** 3;
 const gib = (bytes) => String(Math.round((bytes / GIB) * 10) / 10);

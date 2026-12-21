@@ -53,13 +53,14 @@ export class GaleCapacityDetail extends GaleElement {
       this.shadowRoot.innerHTML = '<h2>Capacity</h2><p class="muted">Loading…</p>';
       return;
     }
-    const paused = Boolean(status.paused);
     const hosts = status.hosts ?? [];
+    // Resume all also lifts a host-tainted pause (R-RUN-5).
+    const paused = Boolean(status.paused) || hosts.some((h) => h.tainted);
     this.shadowRoot.innerHTML = `
       <h2>Capacity</h2>
       <div class="controls">
         <button type="button" data-pause ${this.#busy ? 'disabled' : ''}>${paused ? 'Resume all' : 'Pause all'}</button>
-        ${paused ? '<span class="muted">gale is Paused: nothing new launches.</span>' : ''}
+        ${status.paused ? '<span class="muted">gale is Paused: nothing new launches.</span>' : ''}
       </div>
       ${this.#error ? `<p class="error" role="alert">${esc(this.#error)}</p>` : ''}
       ${hosts.map((h) => this.host(h, hosts.length > 1)).join('')}`;

@@ -276,7 +276,101 @@ fn unseen(alias: &str, types: &std::collections::HashMap<String, String>) -> Pol
     }
 }
 
+/// Colour and description of `agent-startup-failed` when gale creates it.
+const STARTUP_FAILED_COLOR: &str = "b60205";
+const STARTUP_FAILED_DESCRIPTION: &str =
+    "gale could not start a Run for this issue; fix the cause, then Retry";
+
 impl GitHub {
+    /// Sends one REST request; its status, or why it got none.
+    async fn rest(
+        &self,
+        token: &Secret,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<StatusCode, String> {
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.api))
+            .bearer_auth(token.expose())
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28");
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        match req.send().await {
+            Ok(res) => Ok(res.status()),
+            Err(e) if e.is_timeout() => Err("GitHub did not answer".into()),
+            Err(_) => Err("could not reach GitHub".into()),
+        }
+    }
+
+    /// Swaps `agent-startup-failed` onto issue `number` of `repo`
+    /// (`owner/name`) after a Startup failure (ADR 0002), the only label
+    /// gale ever writes: it creates the label if `repo` lacks it, adds it,
+    /// then takes `remove` off (labels the issue does not carry are fine).
+    /// The error is a sentence gale wrote.
+    pub async fn swap_startup_failed(
+        &self,
+        token: &Secret,
+        repo: &str,
+        number: u64,
+        remove: &[String],
+    ) -> Result<(), String> {
+        let label = crate::spindrift::STARTUP_FAILED_LABEL;
+        let created = self
+            .rest(
+                token,
+                reqwest::Method::POST,
+                &format!("/repos/{repo}/labels"),
+                Some(json!({
+                    "name": label,
+                    "color": STARTUP_FAILED_COLOR,
+                    "description": STARTUP_FAILED_DESCRIPTION,
+                })),
+            )
+            .await?;
+        // 422: it exists already.
+        if !created.is_success() && created != StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(format!(
+                "GitHub answered {} creating the label",
+                created.as_u16()
+            ));
+        }
+        let added = self
+            .rest(
+                token,
+                reqwest::Method::POST,
+                &format!("/repos/{repo}/issues/{number}/labels"),
+                Some(json!({ "labels": [label] })),
+            )
+            .await?;
+        if !added.is_success() {
+            return Err(format!(
+                "GitHub answered {} adding the label",
+                added.as_u16()
+            ));
+        }
+        for old in remove {
+            let removed = self
+                .rest(
+                    token,
+                    reqwest::Method::DELETE,
+                    &format!("/repos/{repo}/issues/{number}/labels/{}", encode_path(old)),
+                    None,
+                )
+                .await?;
+            if !removed.is_success() && removed != StatusCode::NOT_FOUND {
+                return Err(format!(
+                    "GitHub answered {} removing {old}",
+                    removed.as_u16()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Sends one GraphQL query; the answer's `data` and `errors`.
     async fn graphql(
         &self,
@@ -487,6 +581,19 @@ impl GitHub {
         }
         Ok(out)
     }
+}
+
+/// Percent-encodes `text` as one URL path segment (a label name may hold
+/// spaces, `/` or `:`).
+fn encode_path(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Parses GitHub's token expiration header, `2026-12-27 10:23:47 UTC` (or

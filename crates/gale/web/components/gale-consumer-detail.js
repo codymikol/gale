@@ -25,7 +25,7 @@ class GaleConsumerDetail extends GaleElement {
     h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 8px; }
     ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
     .cond { color: var(--cond-quiet); }
-    .cond.add_failed, .cond.tip_failed, .cond.secrets_unavailable, .cond.unreachable { color: var(--attention); }
+    .cond.add_failed, .cond.tip_failed, .cond.secrets_unavailable, .cond.unreachable, .cond.unhealthy { color: var(--attention); }
     .cond.untested_spindrift { color: var(--attention); }
     dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 16px 0 0; }
     dt { color: var(--muted); }
@@ -103,7 +103,9 @@ class GaleConsumerDetail extends GaleElement {
     const retry = canRetryPrepare(c)
       ? `<button type="button" class="retry" data-retry ${this.#retrying ? 'disabled' : ''}>Retry prepare</button>`
       : '';
-    const pause = `<button type="button" data-pause ${this.#pausing ? 'disabled' : ''}>${c.paused ? 'Resume' : 'Pause'}</button>`;
+    // Resume also clears Unhealthy (R-RUN-5).
+    const stopped = c.paused || c.unhealthy;
+    const pause = `<button type="button" data-pause ${this.#pausing ? 'disabled' : ''}>${stopped ? 'Resume' : 'Pause'}</button>`;
     const saved = c.cap == null ? '' : String(c.cap);
     const typed = this.#capText ?? saved;
     const timeline = this.#actions === null
@@ -156,7 +158,7 @@ class GaleConsumerDetail extends GaleElement {
       b.addEventListener('click', () => this.#onRemove(b.dataset.act));
     }
     this.shadowRoot.querySelector('[data-retry]')?.addEventListener('click', () => this.#onRetry());
-    this.shadowRoot.querySelector('[data-pause]').addEventListener('click', () => this.#onPause(!c.paused));
+    this.shadowRoot.querySelector('[data-pause]').addEventListener('click', () => this.#onPause(!stopped));
     const form = this.shadowRoot.querySelector('[data-cap]');
     const input = form.querySelector('input');
     input.addEventListener('input', () => {
