@@ -1121,7 +1121,7 @@ fn conditions(s: &Snapshot) -> Vec<Condition> {
         (None, Some(p)) => out.push(Condition {
             code: "preparing",
             sentence: format!(
-                "Not ready: gale is Preparing {} ({}).{}",
+                "Waiting for its first Prepared revision: gale is Preparing {} ({}).{}",
                 short(&p.sha),
                 phase_words(p),
                 retry_note(p)

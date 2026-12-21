@@ -7,10 +7,10 @@
 
 import { ago } from './secrets.js';
 
-/** Shown under a Token: polling and every Run share its one budget. */
+/** Shown under a Token: polling and every Run share its one rate limit. */
 export const RATE_LIMIT_WARNING =
   'With a Token, gale\'s polling and every Run share one GitHub rate limit of 5,000 requests an hour. ' +
-  'Many Runs at once can trip GitHub\'s secondary limits; a GitHub App gives each owner its own budget.';
+  'Many Runs at once can trip GitHub\'s secondary limits; a GitHub App gives each owner its own rate limit.';
 
 /** Where the Token comes from: its Command, or when its Value was set. */
 export function sourceText(view, now = Date.now()) {

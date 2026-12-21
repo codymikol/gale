@@ -57,7 +57,7 @@ impl GitHub {
     }
 
     /// Asks GitHub whether `token` works, with `GET /rate_limit` (which
-    /// costs no requests from the budget).
+    /// costs no requests from the rate limit).
     pub async fn check(&self, token: &Secret) -> Check {
         let res = self
             .http

@@ -96,7 +96,7 @@ async fn adding_a_valid_consumer_goes_preparing_then_prepared_with_its_spindrift
         building["conditions"][0]["sentence"]
             .as_str()
             .unwrap()
-            .starts_with("Not ready: gale is Preparing"),
+            .starts_with("Waiting for its first Prepared revision: gale is Preparing"),
         "{building:#}"
     );
     std::fs::remove_file(gate).unwrap();

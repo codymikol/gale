@@ -95,6 +95,7 @@ test('an App-backed Consumer pushes as the App\'s bot', () => {
   assert.equal(kindText(null), 'None');
 });
 
-test('the rate-limit warning says a Token is one shared budget', () => {
+test('the rate-limit warning says a Token is one shared rate limit', () => {
   assert.match(RATE_LIMIT_WARNING, /share one GitHub rate limit/);
+  assert.doesNotMatch(RATE_LIMIT_WARNING, /budget/);
 });
