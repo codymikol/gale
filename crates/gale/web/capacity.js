@@ -32,3 +32,39 @@ export function usedFraction(host) {
   if (!host?.capacity_bytes) return 0;
   return Math.min(1, Math.max(0, host.used_bytes / host.capacity_bytes));
 }
+
+/**
+ * The `#capacity` panel's split of one Host's Capacity (R-WEB-4): each live
+ * Run's Footprint, the Prepare reservation, held Capacity naming its
+ * candidate, then what is free (or over-committed), as `{label, bytes}`.
+ */
+export function splitRows(host) {
+  const rows = (host?.runs ?? []).map((r) => ({
+    label: `${r.consumer}#${r.issue} (Run ${r.run})`,
+    bytes: r.footprint_bytes,
+  }));
+  if (host?.prepare) {
+    rows.push({ label: `Prepare reservation (${host.prepare.consumer})`, bytes: host.prepare.reservation_bytes });
+  }
+  if (host?.held) {
+    rows.push({ label: `Held for ${host.held.consumer}#${host.held.issue}`, bytes: host.held.bytes });
+  }
+  if (host?.capacity_bytes != null) {
+    const left = host.capacity_bytes - (host.used_bytes ?? 0);
+    rows.push(left >= 0 ? { label: 'Free', bytes: left } : { label: 'Over-committed', bytes: -left });
+  }
+  return rows;
+}
+
+/** A candidate's facts for the walk-order list: "dispatch · high · 7 GiB". */
+export function candidateFacts(c) {
+  return `${c.kind} · ${c.tier} · ${gib(c.footprint_bytes)} GiB${c.run_next ? ' · Run next' : ''}`;
+}
+
+/** Pauses (`true`) or Resumes all of gale (G-2). Resolves to `status`. */
+export async function setGalePaused(paused) {
+  const res = await fetch(paused ? '/api/pause' : '/api/resume', { method: 'POST' });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json?.error?.message ?? `gale answered ${res.status}.`);
+  return json;
+}

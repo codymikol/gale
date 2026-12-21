@@ -2,6 +2,7 @@ import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import {
   actionLine, removeStep, remove, activity, prepareFacts, canRetryPrepare, retryPrepare,
+  setPaused, setCap, parseCap,
 } from '../consumers.js';
 import { forgeCredential, scopeKey } from '../secrets.js';
 import './gale-secrets-settings.js';
@@ -9,13 +10,12 @@ import './gale-secrets-settings.js';
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /**
- * The `#consumer=<name>` panel (R-WEB-4). So far: the conditions, Retry
- * prepare (only when the tip failed Prepare), the facts (Prepared revision,
- * tip, spindrift release, Footprint), the Clone, its Secrets (each name it
- * uses: Edit for its own, Override for inherited ones), GitHub (its Forge
- * credential), the Action timeline and a
- * two-step Remove. Pause / Resume and Settings come with
- * their tickets.
+ * The `#consumer=<name>` panel (R-WEB-4). So far: the conditions, Pause /
+ * Resume, Retry prepare (only when the tip failed Prepare), the facts
+ * (Prepared revision, tip, spindrift release, Footprint), the Clone,
+ * Settings (Most Runs at once), its Secrets (each name it uses: Edit for
+ * its own, Override for inherited ones), GitHub (its Forge credential), the
+ * Action timeline and a two-step Remove.
  * Attribute `name`: the Consumer.
  */
 class GaleConsumerDetail extends GaleElement {
@@ -37,6 +37,10 @@ class GaleConsumerDetail extends GaleElement {
     .remove p { margin: 0; flex-basis: 100%; }
     .danger { border-color: var(--attention); color: var(--attention); }
     .error { color: var(--attention); }
+    .controls { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+    form { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+    label { display: grid; gap: 4px; color: var(--muted); }
+    input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; width: 8em; }
   `);
 
   static observedAttributes = ['name'];
@@ -45,6 +49,9 @@ class GaleConsumerDetail extends GaleElement {
   #step = 'idle';
   #error = '';
   #retrying = false;
+  #pausing = false;
+  /** What the Operator has typed in Most Runs at once, until saved. */
+  #capText = null;
 
   get name() {
     return this.getAttribute('name') ?? '';
@@ -54,6 +61,7 @@ class GaleConsumerDetail extends GaleElement {
     if (!this.isConnected) return;
     this.#actions = null;
     this.#step = 'idle';
+    this.#capText = null;
     this.render();
     this.#loadActivity();
   }
@@ -95,6 +103,9 @@ class GaleConsumerDetail extends GaleElement {
     const retry = canRetryPrepare(c)
       ? `<button type="button" class="retry" data-retry ${this.#retrying ? 'disabled' : ''}>Retry prepare</button>`
       : '';
+    const pause = `<button type="button" data-pause ${this.#pausing ? 'disabled' : ''}>${c.paused ? 'Resume' : 'Pause'}</button>`;
+    const saved = c.cap == null ? '' : String(c.cap);
+    const typed = this.#capText ?? saved;
     const timeline = this.#actions === null
       ? '<p class="muted">Loading…</p>'
       : this.#actions.length
@@ -128,8 +139,13 @@ class GaleConsumerDetail extends GaleElement {
       <h2>${esc(c.name)}</h2>
       <p class="muted">${esc(c.repo)}</p>
       ${c.conditions?.length ? `<ul>${c.conditions.map((k) => `<li class="cond ${esc(k.code)}">${esc(k.sentence)}</li>`).join('')}</ul>` : ''}
-      ${retry}
-      ${facts}`;
+      <div class="controls">${pause}${retry}</div>
+      ${facts}
+      <h3>Settings</h3>
+      <form data-cap>
+        <label>Most Runs at once<input name="cap" inputmode="numeric" placeholder="No limit" value="${esc(typed)}"></label>
+        <button type="submit" ${typed.trim() === saved ? 'disabled' : ''}>Save changes</button>
+      </form>`;
     this.#renderForge();
     this.shadowRoot.querySelector('.bottom').innerHTML = `
       <h3>Activity</h3>
@@ -140,6 +156,46 @@ class GaleConsumerDetail extends GaleElement {
       b.addEventListener('click', () => this.#onRemove(b.dataset.act));
     }
     this.shadowRoot.querySelector('[data-retry]')?.addEventListener('click', () => this.#onRetry());
+    this.shadowRoot.querySelector('[data-pause]').addEventListener('click', () => this.#onPause(!c.paused));
+    const form = this.shadowRoot.querySelector('[data-cap]');
+    const input = form.querySelector('input');
+    input.addEventListener('input', () => {
+      this.#capText = input.value;
+      form.querySelector('button').disabled = input.value.trim() === saved;
+    });
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.#onCap(input.value);
+    });
+  }
+
+  async #onPause(paused) {
+    this.#pausing = true;
+    this.#error = '';
+    this.render();
+    try {
+      await setPaused(this.name, paused);
+    } catch (err) {
+      this.#error = err.message;
+    }
+    this.#pausing = false;
+    this.render();
+  }
+
+  async #onCap(text) {
+    const { cap, error } = parseCap(text);
+    this.#error = error ?? '';
+    if (error) {
+      this.render();
+      return;
+    }
+    try {
+      await setCap(this.name, cap);
+      this.#capText = null;
+    } catch (err) {
+      this.#error = err.message;
+    }
+    this.render();
   }
 
   /** The GitHub section: its Forge credential (R-WEB-4, R-SEC-6). */

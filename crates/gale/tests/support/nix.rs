@@ -46,8 +46,8 @@ case "$*" in
     exit 0 ;;
 esac
 case "$*" in
-  *" run "*"-- dispatch "*)
-    issue=$(printf '%s\n' "$*" | sed -n 's/.*-- dispatch \([0-9]*\).*/\1/p')
+  *" run "*"-- dispatch "*|*" run "*"-- research "*|*" run "*"-- recover "*)
+    issue=$(printf '%s\n' "$*" | sed -n 's/.*-- [a-z]* \([0-9]*\).*/\1/p')
     printf 'launch %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$bin/nix.log"
     fd3=not-pipe; [ -p /dev/fd/3 ] && fd3=pipe
     printf 'launch-env %s cwd=%s fd3=%s report_fd=%s gh_token=%s max_parallel=%s gh_token_cmd=%s\n' \

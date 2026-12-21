@@ -72,6 +72,14 @@ fn meminfo_reports_mem_total_in_bytes() {
     );
 }
 
+#[test]
+fn meminfo_reports_mem_available_for_the_brake() {
+    assert_eq!(
+        capacity::parse_mem_available(&fixture("meminfo")),
+        Some(98_417_160 * 1024)
+    );
+}
+
 /// A cgroup v2 tree under `root` with `memory.max` files.
 fn cgroup_tree(root: &Path, limits: &[(&str, &str)]) {
     for (dir, max) in limits {

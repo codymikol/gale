@@ -5,7 +5,7 @@ import { parseRoute } from '../routes.js';
  * The right-hand panel (R-WEB-1, R-WEB-4). It follows the URL hash, parsed
  * by `parseRoute` in routes.js, and shows the element `PANELS` gives for the
  * route's name; tickets add theirs there. No route, or a route with no
- * element yet (such as `#capacity` today), and the panel is hidden.
+ * element yet, and the panel is hidden.
  */
 export const PANELS = {
   settings: (route) => {
@@ -14,6 +14,7 @@ export const PANELS = {
     return el;
   },
   add: () => document.createElement('gale-add-consumer'),
+  capacity: () => document.createElement('gale-capacity-detail'),
   consumer: (route) => {
     const el = document.createElement('gale-consumer-detail');
     el.setAttribute('name', route.consumer);
