@@ -635,3 +635,111 @@ mod tier_tests {
         assert!(Tier::Normal < Tier::Low);
     }
 }
+
+/// The failure reasons spindrift did not mean as final (R-REC-1): the work
+/// may have survived, and `recover <N>` may land it. `*-check-error`
+/// reasons are unexpected too, and `box-failed` is when an outbox bundle
+/// exists.
+pub const UNEXPECTED_FAILURES: &[&str] = &[
+    "relay-failed",
+    "fix-relay-failed",
+    "landing-failed",
+    "mergeable-unknown",
+    "rebase-push-retries-exhausted",
+];
+
+/// spindrift's failed reason classes that are final (`dispatchrecord`
+/// v0.39.1): the explicit failures.
+const EXPLICIT_FAILURES: &[&str] = &[
+    "mark-ready-failed",
+    "gate-terminal",
+    "ci-red",
+    "fix-exhausted",
+    "budget-exhausted",
+    "fix-failed",
+    "fix-no-op",
+    "draft-pr-failed",
+    "blocked",
+    "no-outcome",
+    "merge-unverified",
+    "no-pr",
+    "research-failed",
+    "chore-failed",
+    "ledger-finish-failed",
+    "stopped",
+    "unreviewed",
+    "marker-rejected",
+];
+
+fn unexpected(token: &str, bundle: bool) -> bool {
+    UNEXPECTED_FAILURES.contains(&token)
+        || (token.ends_with("-check-error") && token.len() > "-check-error".len())
+        || (token == "box-failed" && bundle)
+}
+
+/// Whether an issue spindrift labelled failed is one gale recovers on its
+/// own (R-REC-1), from its newest failed Dispatch Record. The reason class
+/// decides; with no class gale knows, the settle status the note leads with
+/// (`relay-failed: …`) or names (`status=…`) does. An explicit failure is
+/// final whatever its note says.
+pub fn recoverable_failure(reason: &str, note: &str, bundle: bool) -> bool {
+    if unexpected(reason, bundle) {
+        return true;
+    }
+    if reason == "box-failed" || EXPLICIT_FAILURES.contains(&reason) {
+        return false;
+    }
+    let lead = note.split([':', ' ', ';', ',']).next().unwrap_or_default();
+    unexpected(lead, bundle)
+        || note
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix("status="))
+            .any(|s| unexpected(s, bundle))
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::recoverable_failure;
+
+    #[test]
+    fn unexpected_reasons_are_recovered_and_explicit_ones_are_final() {
+        assert!(recoverable_failure("relay-failed", "", false));
+        assert!(recoverable_failure("landing-failed", "x", false));
+        assert!(recoverable_failure("merge-guard-check-error", "", false));
+        assert!(!recoverable_failure("-check-error", "", false));
+        assert!(!recoverable_failure("ci-red", "relay-failed: no", false));
+        assert!(!recoverable_failure("fix-exhausted", "", true));
+        assert!(!recoverable_failure("", "", false));
+    }
+
+    #[test]
+    fn box_failed_is_unexpected_only_with_an_outbox_bundle() {
+        assert!(recoverable_failure("box-failed", "", true));
+        assert!(!recoverable_failure(
+            "box-failed",
+            "mergeable-unknown",
+            false
+        ));
+    }
+
+    #[test]
+    fn with_no_known_reason_the_notes_settle_status_decides() {
+        assert!(recoverable_failure(
+            "",
+            "fix-relay-failed: commits lost",
+            false
+        ));
+        assert!(recoverable_failure("", "mergeable-unknown", false));
+        assert!(recoverable_failure(
+            "",
+            "landing  status=rebase-push-retries-exhausted attempts=3",
+            false
+        ));
+        assert!(recoverable_failure(
+            "",
+            "status=needs-update-check-error",
+            false
+        ));
+        assert!(!recoverable_failure("", "the tests failed", false));
+    }
+}

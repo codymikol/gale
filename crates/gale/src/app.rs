@@ -235,7 +235,7 @@ impl App {
             controls,
         )
         .with_credential(credential.clone());
-        let logs = Logs::new(host, runs.clone(), observe_every);
+        let logs = Logs::new(host.clone(), runs.clone(), observe_every);
         let labeller = github.clone();
         let relabeller = github.clone();
         let poller = Poller::new(
@@ -244,6 +244,7 @@ impl App {
             consumers.clone(),
             events.clone(),
             runs.clone(),
+            host,
         );
         let meter = Meter::start(probe).await;
         let admission = Admission::new(
