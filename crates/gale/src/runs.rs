@@ -1316,8 +1316,9 @@ impl Runs {
         let this = self.clone();
         tokio::spawn(async move {
             let mut tail = Tail::new(offset);
-            // Pass logs named by `box` records, not linked yet (R-SUP-7).
-            let mut passes: Vec<String> = Vec::new();
+            // Pass logs named by `box` records, not linked yet (R-SUP-7):
+            // after a restart, those named before the saved offset too.
+            let mut passes: Vec<String> = this.passes_before(&id, offset).await;
             while !this.stopped() {
                 let observed = match this
                     .inner
@@ -1370,6 +1371,51 @@ impl Runs {
                 }
             }
         });
+    }
+
+    /// The Pass logs the `box` records of the Run's issue name in its
+    /// report before `offset`: what an earlier gale had read (R-SUP-7).
+    /// Already-linked ones link again as a no-op.
+    async fn passes_before(&self, id: &str, offset: u64) -> Vec<String> {
+        let Some(issue) = self.inner.live.lock().unwrap().get(id).map(|r| r.issue) else {
+            return Vec::new();
+        };
+        let mut tail = Tail::new(0);
+        let mut passes = Vec::new();
+        while tail.offset() < offset {
+            let limit = (offset - tail.offset()).min(OBSERVE_LIMIT as u64) as usize;
+            let chunk = match self
+                .inner
+                .host
+                .read_log(id, &run_log::LogSource::Report, tail.offset(), limit)
+                .await
+            {
+                Ok(chunk) if !chunk.is_empty() => chunk,
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::warn!(run = %id, %err, "could not read a Run's report");
+                    break;
+                }
+            };
+            let before = tail.offset();
+            for record in tail.feed(&chunk) {
+                if let Record::Box {
+                    issue: n,
+                    pass_log: Some(pass_log),
+                    ..
+                } = &record
+                    && *n == issue
+                    && let Some(file) = run_log::pass_log_file(pass_log)
+                    && !passes.iter().any(|p| p == file)
+                {
+                    passes.push(file.to_owned());
+                }
+            }
+            if tail.offset() == before {
+                break;
+            }
+        }
+        passes
     }
 
     /// Hardlinks each of `passes` that exists by now into the Run's

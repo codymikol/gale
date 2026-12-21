@@ -157,6 +157,34 @@ async fn each_pass_log_is_hardlinked_into_the_run_directory_as_soon_as_it_appear
     .await;
 }
 
+/// "As soon as it appears" holds across a gale restart: a Pass log named
+/// by a `box` record the last gale read, but not there yet when it
+/// stopped, is linked by the next.
+#[tokio::test]
+async fn a_pass_log_named_before_a_restart_is_linked_after_it() {
+    let gale = ready().await;
+    let gates = ["log", "fix", "end"].map(|g| gate(&gale, 12, g));
+    let id = launch(&gale, 12, TWO_PASSES).await;
+    until(&gale, &format!("/api/runs/{id}"), "running", |r| {
+        r["state"] == "running"
+    })
+    .await;
+    // The `box` record is read and its offset saved.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let gale = gale.restart().await;
+    open(&gates[0]);
+
+    let linked = run_dir(&gale, &id).join("pass/issue-12.log");
+    eventually("the initial Pass log is linked", || linked.exists()).await;
+    open(&gates[1]);
+    open(&gates[2]);
+    until(&gale, &format!("/api/runs/{id}"), "settled", |r| {
+        r["state"] == "settled"
+    })
+    .await;
+}
+
 async fn watch(gale: &TestGale, id: &str, from: Option<&str>) -> Stream {
     let uri = match from {
         Some(c) => format!("/api/runs/{id}/log?from={}", encode(c)),
