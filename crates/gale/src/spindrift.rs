@@ -155,23 +155,24 @@ pub fn release_expr(flakeref: &str, input: &str) -> String {
 ///
 /// The document is a `writeText` whose store path the CLI wrapper script
 /// passes as `--input`. `packages.<system>.spindrift` is a `symlinkJoin`
-/// whose first path is that wrapper. The expression reads the wrapper's
-/// `.drv` (which names the document's path and derivation), then reads the
-/// document with only its own derivation in its context, so the eval
-/// realises nothing but that one text file. Checked against a `v0.39.1`
-/// Consumer.
+/// whose first path is that wrapper. The expression builds the wrapper
+/// (import from derivation), reads the document's path out of its script and
+/// reads the document, which is in the wrapper's closure.
+///
+/// Pure eval only lets it read store paths a build in this eval produced,
+/// and their closures: the wrapper's `.drv` is neither, so it cannot be read
+/// (#54). The build is a host build, so a darwin Host needs no Linux builder
+/// for it, and `spindrift build` builds the same wrapper right after.
+/// Checked against a `v0.39.1` Consumer.
 pub fn run_input_expr(flakeref: &str, system: &str) -> String {
     format!(
         r#"let
   f = builtins.getFlake {flake};
   pkg = f.packages.${{{system}}}.spindrift;
   bin = builtins.head pkg.paths;
-  binDrv = builtins.head (builtins.attrNames (builtins.getContext bin));
-  drvText = builtins.readFile (builtins.appendContext binDrv {{ ${{binDrv}} = {{ path = true; }}; }});
-  pick = re: builtins.head (builtins.head (builtins.filter builtins.isList (builtins.split re drvText)));
-  out = pick "(/nix/store/[a-z0-9]{{32}}-launcher-run-input\\.json)[^.]";
-  drv = pick "(/nix/store/[a-z0-9]{{32}}-launcher-run-input\\.json\\.drv)";
-  path = builtins.appendContext out {{ ${{drv}} = {{ outputs = [ "out" ]; }}; }};
+  script = builtins.readFile "${{bin}}/bin/spindrift";
+  path = builtins.head (builtins.head (builtins.filter builtins.isList
+    (builtins.split "(/nix/store/[a-z0-9]{{32}}-launcher-run-input\\.json)" script)));
   doc = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile path));
 in
 {{ inherit (doc) settings artifacts; }}"#,
