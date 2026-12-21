@@ -470,7 +470,7 @@ fn consumer_triggers(name: &str, data: &Value) -> Vec<Trigger> {
     let prepare = &data["prepare"];
     if prepare["state"] == "failed" {
         let sha = prepare["sha"].as_str().unwrap_or_default();
-        let short = sha.get(..7).unwrap_or(sha);
+        let short = crate::revision::short(sha);
         let reason = prepare["reason"]
             .as_str()
             .map(|r| format!(": {r}"))
@@ -611,7 +611,7 @@ mod tests {
         );
         assert_eq!(
             t.1[2].text,
-            "api: gale could not Prepare abcdef0: below the floor"
+            "api: gale could not Prepare abcdef0123: below the floor"
         );
         assert!(t.1.iter().all(|t| t.subject == "consumer=api"));
         let removed = json!({"name": "api", "removed": true});

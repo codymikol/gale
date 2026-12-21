@@ -29,6 +29,7 @@ use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::host::{Built, Host, Inspected, PrepareFailure, PrepareSpec};
 use crate::linux_builder::{Builder, LinuxBuilder};
+use crate::revision::KEY as REVISION;
 use crate::spindrift::{FLOOR, Labels, Release, RunInput, Support};
 use crate::store::{Store, StoreError};
 
@@ -117,10 +118,10 @@ pub fn load(
         .optional()?;
     let tip = match tip {
         Some(tip) => conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT state, attempts, reason FROM revisions \
-                 WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
-            )?
+                 WHERE {REVISION}"
+            ))?
             .query_row(params![consumer, host, tip], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -185,7 +186,7 @@ pub fn load_prepared(
 ) -> rusqlite::Result<Option<PreparedRevision>> {
     conn.prepare_cached(&format!(
         "SELECT {PREPARED_COLUMNS} FROM revisions \
-         WHERE consumer = ?1 AND host = ?2 AND sha = ?3 AND state = 'prepared'"
+         WHERE {REVISION} AND state = 'prepared'"
     ))?
     .query_row(params![consumer, host, sha], prepared_from_row)
     .optional()
@@ -350,8 +351,10 @@ impl Prepares {
             .store
             .call(move |conn| {
                 conn.execute(
-                    "DELETE FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3 \
-                     AND state = 'failed'",
+                    &format!(
+                        "DELETE FROM revisions WHERE {REVISION} \
+                     AND state = 'failed'"
+                    ),
                     params![c, host, s],
                 )
             })
@@ -596,7 +599,7 @@ impl Prepares {
                 let tx = conn.transaction()?;
                 let state: Option<String> = tx
                     .query_row(
-                        "SELECT state FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
+                        &format!("SELECT state FROM revisions WHERE {REVISION}"),
                         params![c, host, s],
                         |r| r.get(0),
                     )
@@ -676,8 +679,10 @@ impl Prepares {
                 self.store
                     .call(move |conn| {
                         conn.execute(
-                            "DELETE FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3 \
-                             AND state = 'preparing'",
+                            &format!(
+                                "DELETE FROM revisions WHERE {REVISION} \
+                             AND state = 'preparing'"
+                            ),
                             params![c, host, s],
                         )
                     })
@@ -746,7 +751,7 @@ impl Prepares {
                         )?;
                         let attempts = conn
                             .query_row(
-                                "SELECT attempts FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
+                                &format!("SELECT attempts FROM revisions WHERE {REVISION}"),
                                 params![c, host, s],
                                 |r| r.get(0),
                             )
@@ -754,8 +759,10 @@ impl Prepares {
                             .unwrap_or(ATTEMPTS);
                         if !failure.retry || attempts >= ATTEMPTS {
                             conn.execute(
-                                "UPDATE revisions SET state = 'failed' \
-                                 WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
+                                &format!(
+                                    "UPDATE revisions SET state = 'failed' \
+                                 WHERE {REVISION}"
+                                ),
                                 params![c, host, s],
                             )?;
                         }

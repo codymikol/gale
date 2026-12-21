@@ -24,6 +24,7 @@ use super::{
     Signal, SignalFailure, Traces,
 };
 use crate::capacity::{Measurement, MemoryProbe};
+use crate::revision::short;
 use crate::run_log::LogSource;
 use crate::spindrift;
 
@@ -335,10 +336,6 @@ fn forward_lines(
 }
 
 /// The first 12 hex of a commit.
-fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
-}
-
 /// The line of a failed `nix` run's stderr that says what went wrong: the
 /// last `error:` line, else the last line, cut to 300 characters.
 fn last_error(stderr: &str) -> String {

@@ -89,6 +89,8 @@ use crate::host::{
 use crate::poll::QueueKind;
 use crate::prepare::{self, PreparedRevision, Prepares};
 use crate::report::{Record, SettledState, Tail};
+use crate::revision::KEY as REVISION;
+use crate::revision::short;
 use crate::run_log;
 use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::settings;
@@ -670,7 +672,7 @@ impl Runs {
             })
             .await?
             .unwrap_or_default();
-        let owner = repo.split('/').next().unwrap_or_default();
+        let owner = crate::consumers::Repo::owner_of(&repo);
         match credential.app_forge(owner).await? {
             Ok(app) => Ok(app),
             Err(failure) => Err(RunsError::SecretsUnavailable(format!(
@@ -2160,7 +2162,7 @@ impl Runs {
             .store
             .call(move |conn| {
                 conn.query_row(
-                    "SELECT runtime FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
+                    &format!("SELECT runtime FROM revisions WHERE {REVISION}"),
                     [consumer, host, sha],
                     |r| r.get::<_, Option<String>>(0),
                 )
@@ -2351,10 +2353,6 @@ fn full_stop(reason: Option<&str>) -> String {
     } else {
         format!("{text}.")
     }
-}
-
-fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
 }
 
 /// A new ULID (R-STO-4): 48 bits of milliseconds and 80 random bits, in

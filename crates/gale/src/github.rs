@@ -13,6 +13,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
+use crate::consumers::Repo;
 use crate::secrets::Secret;
 
 /// GitHub's API, unless gale is told otherwise (tests point it at a fake).
@@ -377,17 +378,13 @@ pub struct Touched {
 
 const ISSUE_FIELDS: &str = "totalCount nodes { number title updatedAt body labels(first: 50) { nodes { name } } issueDependenciesSummary { blockedBy totalBlockedBy } }";
 
-fn split_repo(repo: &str) -> (&str, &str) {
-    repo.split_once('/').unwrap_or((repo, ""))
-}
-
 /// The `Poll` query and its variables for one batch.
 fn poll_query(targets: &[PollTarget]) -> (String, serde_json::Map<String, Value>) {
     let mut params = Vec::new();
     let mut body = String::new();
     let mut vars = serde_json::Map::new();
     for (i, t) in targets.iter().enumerate() {
-        let (owner, name) = split_repo(&t.repo);
+        let (owner, name) = Repo::split(&t.repo);
         params.push(format!("$o{i}: String!, $n{i}: String!"));
         vars.insert(format!("o{i}"), owner.into());
         vars.insert(format!("n{i}"), name.into());
@@ -725,7 +722,7 @@ impl GitHub {
             let (mut x, mut b) = (0, 0);
             let mut aliases = Vec::new();
             for (is_state, (repo, number)) in batch {
-                let (owner, name) = split_repo(repo);
+                let (owner, name) = Repo::split(repo);
                 let (p, j) = if *is_state {
                     ("x", &mut x)
                 } else {
@@ -792,7 +789,7 @@ impl GitHub {
             let mut body = String::new();
             let mut vars = serde_json::Map::new();
             for (j, ask) in batch.iter().enumerate() {
-                let (owner, name) = split_repo(&ask.repo);
+                let (owner, name) = Repo::split(&ask.repo);
                 params.push(format!(
                     "$o{j}: String!, $n{j}: String!, $k{j}: Int!, $h{j}: String!"
                 ));
@@ -843,7 +840,7 @@ impl GitHub {
             let mut body = String::new();
             let mut vars = serde_json::Map::new();
             for (i, repo) in batch.iter().enumerate() {
-                let (owner, name) = split_repo(repo);
+                let (owner, name) = Repo::split(repo);
                 params.push(format!("$o{i}: String!, $n{i}: String!"));
                 vars.insert(format!("o{i}"), owner.into());
                 vars.insert(format!("n{i}"), name.into());

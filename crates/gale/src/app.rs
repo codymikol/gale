@@ -567,7 +567,7 @@ async fn label(state: &AppState, github: &GitHub, swap: &runs::LabelSwap) -> Swa
             return Swapped::Done;
         }
     };
-    let owner = repo.split('/').next().unwrap_or_default().to_owned();
+    let owner = crate::consumers::Repo::owner_of(&repo).to_owned();
     let token = match state.credential.token_for(&owner).await {
         Ok(Ok(token)) => token,
         Ok(Err(failure)) => {

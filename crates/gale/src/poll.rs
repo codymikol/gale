@@ -43,7 +43,7 @@ use tokio::time::Instant;
 use crate::actor::Actor;
 use crate::admission::walk::{self, Code, Key, Verdict, Walk};
 use crate::blockers::{self, Ref};
-use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
+use crate::consumers::{CloneState, Consumers, ConsumersError, Repo, Snapshot};
 use crate::credential::{Credential, Serving};
 use crate::events::{Events, Kind};
 use crate::github::{
@@ -551,7 +551,7 @@ impl Poller {
         // App installation, or the one Token.
         let mut groups: Vec<(Secret, Vec<Snapshot>)> = Vec::new();
         for c in cloned {
-            let owner = c.repo.split('/').next().unwrap_or_default().to_owned();
+            let owner = Repo::owner_of(&c.repo).to_owned();
             let token = match self.inner.credential.serve(&owner).await {
                 Ok(Serving::Token(token)) => token,
                 Ok(Serving::NoInstallation) => {

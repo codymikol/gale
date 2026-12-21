@@ -8,6 +8,7 @@
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::app::AppState;
+use crate::consumers::Repo;
 use crate::poll::QueueKind;
 use crate::runs::{self, ControlError, Launch, Run, RunsError};
 use crate::settings;
@@ -63,7 +64,7 @@ pub async fn retry(state: &AppState, id: &str, actor: Actor) -> Result<Run, Cont
         labels.in_progress.clone(),
         STARTUP_FAILED_LABEL.to_owned(),
     ];
-    let owner = consumer.repo.split('/').next().unwrap_or_default();
+    let owner = Repo::owner_of(&consumer.repo);
     let token = match state.credential.token_for(owner).await? {
         Ok(token) => token,
         Err(failure) => {

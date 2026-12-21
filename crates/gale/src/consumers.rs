@@ -26,6 +26,7 @@ use crate::credential::Credential;
 use crate::events::{Events, Kind};
 use crate::host::{CloneSpec, FetchSpec, Host, HostFailure};
 use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
+use crate::revision::short;
 use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::settings;
 use crate::spindrift::{Labels, TESTED};
@@ -70,6 +71,18 @@ impl Repo {
 
     fn full(&self) -> String {
         format!("{}/{}", self.owner, self.name)
+    }
+
+    /// The owner and name of a repo gale stored as `owner/name` (it was
+    /// parsed on the way in); the name is empty if there is no `/`.
+    pub fn split(repo: &str) -> (&str, &str) {
+        repo.split_once('/').unwrap_or((repo, ""))
+    }
+
+    /// The owner of a repo gale stored as `owner/name`: whose App
+    /// installation, if any, serves it.
+    pub fn owner_of(repo: &str) -> &str {
+        Repo::split(repo).0
     }
 }
 
@@ -584,7 +597,7 @@ impl Consumers {
                     "Unreachable: the GitHub App has no installation for {}, so gale does not \
                      poll {}. Install the App there, then Refresh installations in Settings → \
                      GitHub.",
-                    snapshot.repo.split('/').next().unwrap_or_default(),
+                    Repo::owner_of(&snapshot.repo),
                     snapshot.repo
                 ),
             };
@@ -954,7 +967,7 @@ impl Consumers {
             })
             .await?
             .unwrap_or_default();
-        Ok(repo.split('/').next().unwrap_or_default().to_owned())
+        Ok(Repo::owner_of(&repo).to_owned())
     }
 
     async fn finish_clone(
@@ -1086,10 +1099,6 @@ fn prepared_view(p: PreparedRevision, overhead: u64) -> PreparedView {
 }
 
 /// The first 12 hex of a commit.
-fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
-}
-
 /// The Consumer's conditions, most important first.
 fn conditions(s: &Snapshot) -> Vec<Condition> {
     let clone = &s.clone;
@@ -1190,5 +1199,17 @@ fn retry_note(p: &PrepareView) -> String {
             format!(" Attempt {n} of {} failed: {reason}", prepare::ATTEMPTS)
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod repo_tests {
+    use super::Repo;
+
+    #[test]
+    fn a_stored_repo_splits_into_owner_and_name() {
+        assert_eq!(Repo::split("acme/api"), ("acme", "api"));
+        assert_eq!(Repo::owner_of("acme/api"), "acme");
+        assert_eq!(Repo::split("odd"), ("odd", ""));
     }
 }
