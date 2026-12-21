@@ -281,6 +281,23 @@ fn an_issue_route_adds_labels_every_dispatch_issue_must_carry() {
 }
 
 #[test]
+fn an_issues_pr_branch_follows_the_branch_prefix() {
+    // `BRANCH_PREFIX` (`git.branchPrefix`), `forge.AgentBranchName`.
+    assert_eq!(
+        run_input("run-input-v0.39.1.json").labels.branch(12),
+        "agent/issue-12"
+    );
+    let mut doc: serde_json::Value = serde_json::from_str(&fixture("run-input-oci.json")).unwrap();
+    doc["settings"]["BRANCH_PREFIX"] = "bot/".into();
+    assert_eq!(RunInput::parse(&doc).unwrap().labels.branch(7), "bot/7");
+    // Labels stored before gale read it get the default.
+    let mut stored = serde_json::to_value(&RunInput::parse(&doc).unwrap().labels).unwrap();
+    stored.as_object_mut().unwrap().remove("branch_prefix");
+    let labels: gale::spindrift::Labels = serde_json::from_value(stored).unwrap();
+    assert_eq!(labels.branch(3), "agent/issue-3");
+}
+
+#[test]
 fn an_issue_route_github_cannot_filter_is_refused() {
     for route in ["milestone=v2", "label=", "orders-api"] {
         let mut doc: serde_json::Value =

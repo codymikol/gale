@@ -238,9 +238,10 @@ async fn an_issue_with_an_open_native_or_body_blocker_is_blocked_naming_it() {
     assert!(item(&q, 3)["reason"].as_str().unwrap().contains("#10"));
     assert_eq!(item(&q, 5)["blockers"], json!(["acme/web#7"]));
 
-    // One Poll and one Refs query resolve it all.
+    // One Poll and one Refs query resolve it all (and one Touches query
+    // reads the touch-sets, R-RUN-2).
     let ops: Vec<String> = gh.queries().into_iter().map(|q| q.op).collect();
-    assert_eq!(ops, vec!["Poll", "Refs"]);
+    assert_eq!(ops, vec!["Poll", "Refs", "Touches"]);
 
     // Closing the blocker frees its dependents on the next poll.
     gh.issue("acme/api", FakeIssue::new(10, "Open blocker").closed());
