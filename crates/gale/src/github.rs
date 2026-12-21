@@ -276,13 +276,17 @@ pub enum QueryError {
     Failed(String),
 }
 
-/// The labels of a Consumer's three Queue lists (R-POL-2). An issue is in a
-/// list when it carries any of its labels.
+/// The labels of a Consumer's three Queue lists (R-POL-2), and of the two
+/// lists spindrift leaves issues on that gale may act on: failed (R-REC-1)
+/// and in progress (Stranded, R-REC-4). An issue is in a list when it
+/// carries any of its labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lists {
     pub dispatch: Vec<String>,
     pub research: Vec<String>,
     pub recover: Vec<String>,
+    pub failed: Vec<String>,
+    pub in_progress: Vec<String>,
 }
 
 /// One repo to poll.
@@ -318,6 +322,8 @@ pub struct PolledRepo {
     pub dispatch: Vec<PolledIssue>,
     pub research: Vec<PolledIssue>,
     pub recover: Vec<PolledIssue>,
+    pub failed: Vec<PolledIssue>,
+    pub in_progress: Vec<PolledIssue>,
 }
 
 /// What a poll learned about one repo.
@@ -393,6 +399,8 @@ fn poll_query(targets: &[PollTarget]) -> (String, serde_json::Map<String, Value>
                 ("dispatch", "d", &lists.dispatch),
                 ("research", "r", &lists.research),
                 ("recover", "t", &lists.recover),
+                ("failed", "f", &lists.failed),
+                ("in_progress", "w", &lists.in_progress),
             ] {
                 params.push(format!("${var}{i}: [String!]"));
                 vars.insert(format!("{var}{i}"), json!(labels));
@@ -675,24 +683,20 @@ impl GitHub {
                         (Some(name), Some(oid)) => Some((name.to_owned(), oid.to_owned())),
                         _ => None,
                     };
-                let lists = t.lists.is_some();
+                let list = |field: &str| {
+                    if t.lists.is_some() {
+                        parse_issues(&repo[field])
+                    } else {
+                        Vec::new()
+                    }
+                };
                 out.push(Polled::Repo(PolledRepo {
                     default_branch,
-                    dispatch: if lists {
-                        parse_issues(&repo["dispatch"])
-                    } else {
-                        Vec::new()
-                    },
-                    research: if lists {
-                        parse_issues(&repo["research"])
-                    } else {
-                        Vec::new()
-                    },
-                    recover: if lists {
-                        parse_issues(&repo["recover"])
-                    } else {
-                        Vec::new()
-                    },
+                    dispatch: list("dispatch"),
+                    research: list("research"),
+                    recover: list("recover"),
+                    failed: list("failed"),
+                    in_progress: list("in_progress"),
                 }));
             }
         }

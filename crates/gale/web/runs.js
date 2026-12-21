@@ -162,12 +162,16 @@ export const CONTROL_LABELS = {
   cancel: 'Cancel',
   force_kill: 'Force kill',
   retry: 'Retry',
+  recover: 'Recover',
 };
+
+/** Controls offered only on the issue's newest Run. */
+const ONLY_LATEST = ['retry', 'recover'];
 
 /**
  * The controls an issue's status allows (R-WEB-3): Run next on an eligible
  * Queue item with no Run, else what the shown Run's snapshot lists, with
- * Retry only when that Run is the issue's latest. `item` is the Queue item
+ * Retry and Recover only when that Run is the issue's latest. `item` is the Queue item
  * (if any), `run` the shown Run, `latest` the issue's newest Run.
  */
 export function controlsFor(item, run, latest) {
@@ -175,7 +179,7 @@ export function controlsFor(item, run, latest) {
     return ['run_next'];
   }
   if (!run) return [];
-  return (run.controls ?? []).filter((c) => c !== 'retry' || run.id === latest?.id);
+  return (run.controls ?? []).filter((c) => !ONLY_LATEST.includes(c) || run.id === latest?.id);
 }
 
 /**

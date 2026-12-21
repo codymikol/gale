@@ -217,6 +217,29 @@ pub struct RunOutput {
     pub stderr: Option<String>,
 }
 
+/// What spindrift's files in a Consumer's Clone (`.spindrift/`) say of one
+/// issue, for automatic recover (R-REC-1) and Stranded (R-REC-4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Traces {
+    /// The newest failed Dispatch Record of the issue: its reason class and
+    /// note, either possibly empty.
+    pub failure: Option<Failure>,
+    /// An outbox bundle waits to be relayed (`outbox/<N>/seam.bundle`).
+    pub bundle: bool,
+    /// The recover attempt record (`logs/issue-<N>.recover.json`) gave up
+    /// on the current bundle.
+    pub gave_up: bool,
+    /// A process holds the issue's claim lock (`logs/issue-<N>.lock`).
+    pub claimed: bool,
+}
+
+/// A failed Dispatch Record's reason class and note.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Failure {
+    pub reason: String,
+    pub note: String,
+}
+
 /// A machine gale runs Runs on.
 pub trait Host: Send + Sync + 'static {
     /// The Host's name: `local` in v1.
@@ -336,4 +359,9 @@ pub trait Host: Send + Sync + 'static {
         consumer: &'a str,
         record_id: &'a str,
     ) -> HostFuture<'a, Option<String>>;
+
+    /// What spindrift's files in the Consumer's Clone say of each of
+    /// `issues`, in order. Reading the claim lock takes it for an instant
+    /// when it is free.
+    fn traces<'a>(&'a self, consumer: &'a str, issues: Vec<u64>) -> HostFuture<'a, Vec<Traces>>;
 }

@@ -20,13 +20,14 @@ use tokio::process::Command;
 use super::{
     BoxSpec, Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, ImageSpec,
     Inspected, LOCAL, LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
-    Signal, SignalFailure,
+    Signal, SignalFailure, Traces,
 };
 use crate::run_log::LogSource;
 use crate::spindrift;
 
 mod image;
 mod run;
+mod traces;
 
 pub use run::process_start;
 
@@ -514,6 +515,15 @@ impl Host for LocalHost {
         record_id: &'a str,
     ) -> HostFuture<'a, Option<String>> {
         Box::pin(self.dispatch_reason_now(consumer, record_id))
+    }
+
+    fn traces<'a>(&'a self, consumer: &'a str, issues: Vec<u64>) -> HostFuture<'a, Vec<Traces>> {
+        let dir = self.clone_dir(consumer).join(".spindrift");
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || traces::read(&dir, &issues))
+                .await
+                .unwrap_or_default()
+        })
     }
 
     fn log_sources<'a>(

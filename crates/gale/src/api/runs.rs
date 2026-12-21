@@ -5,13 +5,14 @@
 //! GET /api/runs/{id}                                    run
 //! GET /api/runs/{id}/log?from=<cursor>                  SSE (R-API-2, see crate::run_log)
 //! POST /api/runs/{id}/stop|cancel|force-kill|retry       202 run (R-RUN-6)
+//! POST /api/runs/{id}/recover                           202 the new recover run
 //! ```
 //!
 //! A control answers `202` with the Run's snapshot once it acted; the
 //! outcome follows on the stream. `409 not_running` (ended, or no process
 //! yet), `409 already_signalled`, `409 not_cancelling` and `409 too_soon`
 //! (Force kill), `409 pid_mismatch` (R-SUP-4: nothing was sent),
-//! `409 not_retryable`, `409 issue_live`.
+//! `409 not_retryable`, `409 not_recoverable`, `409 issue_live`.
 //!
 //! `state` matches a state (`running`, `settled`…) or a settled outcome
 //! (`complete`, `failed`…). `before` is the cursor: the `next` of the
@@ -45,6 +46,7 @@ pub fn router() -> Router<AppState> {
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/force-kill", post(force_kill))
         .route("/runs/{id}/retry", post(retry))
+        .route("/runs/{id}/recover", post(recover))
 }
 
 impl From<ControlError> for ApiError {
@@ -62,6 +64,7 @@ impl From<ControlError> for ApiError {
             ControlError::TooSoon(m) => conflict("too_soon", m),
             ControlError::PidMismatch(m) => conflict("pid_mismatch", m),
             ControlError::NotRetryable(m) => conflict("not_retryable", m),
+            ControlError::NotRecoverable(m) => conflict("not_recoverable", m),
             ControlError::IssueLive(m) => conflict("issue_live", m),
             ControlError::Failed(m) => ApiError::new(StatusCode::BAD_GATEWAY, "control_failed", m),
             ControlError::Store(err) => ApiError::internal(err),
@@ -103,6 +106,16 @@ async fn retry(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     Ok(accepted(crate::controls::retry(&state, &id, actor).await?))
+}
+
+async fn recover(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let run = crate::controls::recover(&state, &id, actor).await?;
+    state.admission.kick();
+    Ok(accepted(run))
 }
 
 impl From<RunsError> for ApiError {

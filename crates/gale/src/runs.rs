@@ -139,6 +139,9 @@ pub enum Control {
     Cancel,
     ForceKill,
     Retry,
+    /// Launch `spindrift recover <N>` now: the Run failed with its work
+    /// still there to land.
+    Recover,
 }
 
 /// A Run's state (R-RUN-3). The overlays (stopping, cancelling) are
@@ -269,6 +272,10 @@ pub struct Run {
     /// The Operator SIGKILLed it.
     #[serde(skip)]
     pub force_killed: bool,
+    /// It settled failed with an outbox bundle or an open PR left: Recover
+    /// is offered (R-RUN-6).
+    #[serde(skip)]
+    pub salvage: bool,
 }
 
 impl Run {
@@ -289,8 +296,16 @@ impl Run {
                 vec![Control::ForceKill]
             }
             (true, Some(Overlay::Cancelling)) => Vec::new(),
-            (false, _) if retryable(self.status) => vec![Control::Retry],
-            (false, _) => Vec::new(),
+            (false, _) => {
+                let mut controls = Vec::new();
+                if retryable(self.status) {
+                    controls.push(Control::Retry);
+                }
+                if self.salvage && self.outcome == Some(SettledState::Failed) {
+                    controls.push(Control::Recover);
+                }
+                controls
+            }
         };
     }
 
@@ -331,7 +346,7 @@ impl Run {
 const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
      state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
      wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned, overlay, \
-     overlay_ms, force_killed";
+     overlay_ms, force_killed, salvage";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(9)?;
@@ -355,6 +370,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         overlay_ms: row.get(26)?,
         overdue: false,
         force_killed: row.get(27)?,
+        salvage: row.get(28)?,
         controls: Vec::new(),
         status: "",
         live: false,
@@ -433,6 +449,9 @@ pub enum ControlError {
     /// Retry on a Run that did not fail.
     #[error("{0}")]
     NotRetryable(String),
+    /// Recover on a Run that did not fail with its work left to land.
+    #[error("{0}")]
+    NotRecoverable(String),
     /// The issue has a live Run.
     #[error("{0}")]
     IssueLive(String),
@@ -1454,6 +1473,16 @@ impl Runs {
         run.state = state;
         run.reason = reason;
         run.exit_code = code;
+        if run.outcome == Some(SettledState::Failed) {
+            run.salvage = run.pr_url.is_some()
+                || self
+                    .inner
+                    .host
+                    .traces(&run.consumer, vec![run.issue])
+                    .await
+                    .first()
+                    .is_some_and(|t| t.bundle);
+        }
         run.refresh_status();
         let counted = match self.count(&run).await {
             Ok(counted) => counted,
@@ -1894,7 +1923,7 @@ impl Runs {
                 conn.execute(
                     "UPDATE runs SET state = ?1, phase = ?2, outcome = ?3, reason = ?4, \
                      pr_url = ?5, record_id = ?6, boxed = ?7, report_offset = ?8, exit_code = ?9, \
-                     overlay = ?11, overlay_ms = ?12, force_killed = ?13, \
+                     overlay = ?11, overlay_ms = ?12, force_killed = ?13, salvage = ?14, \
                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?10",
                     params![
                         r.state.as_str(),
@@ -1909,7 +1938,8 @@ impl Runs {
                         r.id,
                         r.overlay.map(Overlay::as_str),
                         r.overlay_ms,
-                        r.force_killed
+                        r.force_killed,
+                        r.salvage
                     ],
                 )
             })

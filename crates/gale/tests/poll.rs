@@ -358,6 +358,8 @@ fn targets(n: usize) -> Vec<PollTarget> {
                 dispatch: vec!["ready-for-agent".into()],
                 research: vec!["agent-research".into()],
                 recover: vec!["agent-recover-trigger".into()],
+                failed: vec!["agent-failed".into()],
+                in_progress: vec!["agent-in-progress".into()],
             }),
         })
         .collect()

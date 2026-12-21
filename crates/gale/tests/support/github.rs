@@ -540,7 +540,13 @@ async fn graphql(
                         None => Value::Null,
                     },
                 );
-                for (field, var) in [("dispatch", "d"), ("research", "r"), ("recover", "t")] {
+                for (field, var) in [
+                    ("dispatch", "d"),
+                    ("research", "r"),
+                    ("recover", "t"),
+                    ("failed", "f"),
+                    ("in_progress", "w"),
+                ] {
                     let Some(labels) = vars.get(format!("{var}{i}")).and_then(Value::as_array)
                     else {
                         continue;

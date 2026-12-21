@@ -161,6 +161,21 @@ test('Retry is offered only on the latest Run', () => {
   assert.deepEqual(controlsFor(undefined, failed, newer), []);
 });
 
+test('Recover is offered only on the latest Run, and POSTs to its endpoint', async () => {
+  const failed = run('01A', { live: false, status: 'failed', controls: ['retry', 'recover'] });
+  assert.deepEqual(controlsFor(undefined, failed, failed), ['retry', 'recover']);
+  const newer = run('01B', { live: false, status: 'complete', controls: [] });
+  assert.deepEqual(controlsFor(undefined, failed, newer), []);
+  assert.equal(CONTROL_LABELS.recover, 'Recover');
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url]);
+    return { ok: true, status: 202, json: async () => ({}) };
+  };
+  await control('recover', { consumer: 'api', issue: 7, run: '01A' });
+  assert.deepEqual(calls, [['POST', '/api/runs/01A/recover']]);
+});
+
 test('each control POSTs to its endpoint', async () => {
   const calls = [];
   globalThis.fetch = async (url, init) => {

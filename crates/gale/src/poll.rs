@@ -49,9 +49,10 @@ use crate::github::{
     self, GitHub, IssueRef, Lists, NativeBlocker, PollTarget, Polled, PolledIssue, PolledRepo,
     QueryError, Resolved, TouchAsk, Touched,
 };
-use crate::runs::{Overlay, Run, RunState, Runs};
+use crate::host::{Host, Traces};
+use crate::runs::{Filter, Overlay, Run, RunState, Runs};
 use crate::secrets::Secret;
-use crate::spindrift::{Labels, Tier};
+use crate::spindrift::{self, Labels, Tier};
 use crate::touches;
 
 /// How often gale polls (R-POL-1).
@@ -71,7 +72,7 @@ pub enum QueueKind {
 
 /// A Queue item's status (R-RUN-1), or its live Run's state (R-WEB-3:
 /// rows are issues, and an issue being worked shows its Run). Touch-gated
-/// comes from the admission walk's verdict; Stranded comes later.
+/// comes from the admission walk's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {
@@ -79,6 +80,9 @@ pub enum ItemStatus {
     Recover,
     Blocked,
     TouchGated,
+    /// spindrift shows it in progress, but nothing holds its claim and gale
+    /// did not start it (R-REC-4): treated as locked, left to the Operator.
+    Stranded,
     Starting,
     Running,
     Gating,
@@ -246,6 +250,8 @@ struct Inner {
     events: Events,
     /// Live Runs show on their issues' rows.
     runs: Runs,
+    /// Reads spindrift's traces of failed and in-progress issues.
+    host: Arc<dyn Host>,
     /// One poll at a time.
     running: tokio::sync::Mutex<()>,
     memory: Mutex<Memory>,
@@ -276,6 +282,7 @@ impl Poller {
         consumers: Consumers,
         events: Events,
         runs: Runs,
+        host: Arc<dyn Host>,
     ) -> Poller {
         Poller {
             inner: Arc::new(Inner {
@@ -284,6 +291,7 @@ impl Poller {
                 consumers,
                 events,
                 runs,
+                host,
                 running: tokio::sync::Mutex::new(()),
                 memory: Mutex::new(Memory {
                     queues: HashMap::new(),
@@ -586,6 +594,13 @@ impl Poller {
         if polled.is_empty() {
             return Outcome::Answer(());
         }
+        // Issues worked by a Run live when the poll began are never
+        // Stranded: the poll may show a label the Run has since swapped.
+        let was_live: HashSet<(String, u64)> = polled
+            .iter()
+            .flat_map(|c| self.inner.runs.live_for(&c.name))
+            .map(|r| (r.consumer, r.issue))
+            .collect();
         let targets: Vec<PollTarget> = polled
             .iter()
             .map(|c| PollTarget {
@@ -594,6 +609,8 @@ impl Poller {
                     dispatch: vec![p.labels.dispatch.clone()],
                     research: vec![p.labels.research.clone()],
                     recover: vec![p.labels.recover_trigger.clone()],
+                    failed: vec![p.labels.failed.clone()],
+                    in_progress: vec![p.labels.in_progress.clone()],
                 }),
             })
             .collect();
@@ -639,10 +656,18 @@ impl Poller {
             }
         }
 
+        // Failed issues gale recovers and Stranded ones (R-REC-1, R-REC-4).
+        let mut found = Vec::with_capacity(seen.len());
+        for (c, repo) in &seen {
+            found.push(self.found(&c.name, repo, &was_live).await);
+        }
         // What blockers need resolving (R-POL-3).
         let plans: Vec<Vec<Planned>> = seen
             .iter()
-            .map(|(c, repo)| plan(&c.repo, repo, c.prepared.as_ref().map(|p| &p.labels)))
+            .zip(&found)
+            .map(|((c, repo), found)| {
+                plan(&c.repo, repo, c.prepared.as_ref().map(|p| &p.labels), found)
+            })
             .collect();
         let (states, natives) = {
             let m = self.inner.memory.lock().unwrap();
@@ -806,6 +831,85 @@ impl Poller {
         Outcome::Answer(())
     }
 
+    /// What gale makes of the issues spindrift left failed or in progress
+    /// and that no other list holds: failed ones with an unexpected reason
+    /// and no give-up are recovered (R-REC-1); in-progress ones that no
+    /// gale Run works or lost, and whose claim lock nothing holds, are
+    /// Stranded (R-REC-4).
+    async fn found(
+        &self,
+        consumer: &str,
+        repo: &PolledRepo,
+        was_live: &HashSet<(String, u64)>,
+    ) -> HashMap<u64, Found> {
+        let listed: HashSet<u64> = [&repo.recover, &repo.research, &repo.dispatch]
+            .into_iter()
+            .flatten()
+            .map(|i| i.number)
+            .collect();
+        let live: HashSet<u64> = self
+            .inner
+            .runs
+            .live_for(consumer)
+            .into_iter()
+            .map(|r| r.issue)
+            .chain(
+                was_live
+                    .iter()
+                    .filter(|(c, _)| c == consumer)
+                    .map(|(_, n)| *n),
+            )
+            .collect();
+        let open = |issues: &[PolledIssue]| -> Vec<u64> {
+            issues
+                .iter()
+                .map(|i| i.number)
+                .filter(|n| !listed.contains(n) && !live.contains(n))
+                .collect()
+        };
+        let failed = open(&repo.failed);
+        let mut working = Vec::new();
+        for n in open(&repo.in_progress) {
+            if failed.contains(&n) {
+                continue;
+            }
+            // A Run gale started that ended Lost shows as Lost instead.
+            let latest = self
+                .inner
+                .runs
+                .list(Filter {
+                    consumer: Some(consumer.to_owned()),
+                    issue: Some(n),
+                    limit: 1,
+                    ..Filter::default()
+                })
+                .await;
+            match latest {
+                Ok(runs) if runs.first().is_some_and(|r| r.state == RunState::Lost) => {}
+                Ok(_) => working.push(n),
+                Err(err) => {
+                    tracing::error!(%err, %consumer, issue = n, "could not read an issue's Runs")
+                }
+            }
+        }
+        let asked: Vec<u64> = failed.iter().chain(&working).copied().collect();
+        if asked.is_empty() {
+            return HashMap::new();
+        }
+        let traces = self.inner.host.traces(consumer, asked.clone()).await;
+        let mut out = HashMap::new();
+        for (n, t) in asked.into_iter().zip(traces) {
+            if failed.contains(&n) {
+                if let Some(why) = recover_reason(&t) {
+                    out.insert(n, Found::Recover(why));
+                }
+            } else if !t.claimed {
+                out.insert(n, Found::Stranded);
+            }
+        }
+        out
+    }
+
     async fn reachable(&self, name: &str, reachable: bool) {
         match self.inner.consumers.set_reachable(name, reachable).await {
             // Installations are re-listed when a Consumer turns Unreachable
@@ -859,6 +963,36 @@ impl Poller {
     }
 }
 
+/// A failed or in-progress issue gale acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Found {
+    /// Recovered on its own: the reason, as a sentence.
+    Recover(String),
+    Stranded,
+}
+
+/// Why gale recovers a failed issue on its own, or `None` when its failure
+/// is explicit, unknown, or spindrift gave up on it (R-REC-1).
+fn recover_reason(t: &Traces) -> Option<String> {
+    let failure = t.failure.as_ref()?;
+    if t.gave_up || !spindrift::recoverable_failure(&failure.reason, &failure.note, t.bundle) {
+        return None;
+    }
+    let what = if failure.reason.is_empty() {
+        failure.note.as_str()
+    } else {
+        failure.reason.as_str()
+    };
+    let bundle = if t.bundle {
+        " Its outbox bundle waits to be relayed."
+    } else {
+        ""
+    };
+    Some(format!(
+        "spindrift failed it with {what}, which recover may still land.{bundle}"
+    ))
+}
+
 /// How an issue's blockers are found.
 enum Blockers {
     /// Recover items are not gated.
@@ -875,12 +1009,21 @@ struct Planned {
     kind: QueueKind,
     polled: PolledIssue,
     blockers: Blockers,
+    /// A failed or in-progress issue gale acts on.
+    found: Option<Found>,
 }
 
 /// One item per open issue, in the first list it is in: recover, then
 /// research, then dispatch. A dispatch issue off the Consumer's issue route
 /// is left out: launched with `--yes`, spindrift would dispatch it anyway.
-fn plan(repo: &str, polled: &PolledRepo, labels: Option<&Labels>) -> Vec<Planned> {
+/// Then the failed and in-progress issues in `found`: recovered ones as
+/// recover items, Stranded ones as dispatch items.
+fn plan(
+    repo: &str,
+    polled: &PolledRepo,
+    labels: Option<&Labels>,
+    found: &HashMap<u64, Found>,
+) -> Vec<Planned> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (kind, issues) in [
@@ -921,8 +1064,27 @@ fn plan(repo: &str, polled: &PolledRepo, labels: Option<&Labels>) -> Vec<Planned
                 kind,
                 polled: issue.clone(),
                 blockers,
+                found: None,
             });
         }
+    }
+    for issue in polled.failed.iter().chain(&polled.in_progress) {
+        let Some(f) = found.get(&issue.number) else {
+            continue;
+        };
+        if !seen.insert(issue.number) {
+            continue;
+        }
+        out.push(Planned {
+            issue: (repo.to_owned(), issue.number),
+            kind: match f {
+                Found::Recover(_) => QueueKind::Recover,
+                Found::Stranded => QueueKind::Dispatch,
+            },
+            polled: issue.clone(),
+            blockers: Blockers::None,
+            found: Some(f.clone()),
+        });
     }
     out.sort_by_key(|p| p.polled.number);
     out
@@ -1022,14 +1184,23 @@ impl Planned {
                 }
             }
         };
-        let (status, reason) = match (self.kind, reason) {
-            (QueueKind::Recover, _) => (
+        let (status, reason) = match (self.kind, reason, &self.found) {
+            (_, _, Some(Found::Stranded)) => (
+                ItemStatus::Stranded,
+                "Stranded: spindrift shows it in progress, but nothing holds its claim and gale \
+                 did not start it. gale keeps it locked until you free it."
+                    .to_owned(),
+            ),
+            (QueueKind::Recover, _, Some(Found::Recover(why))) => {
+                (ItemStatus::Recover, why.clone())
+            }
+            (QueueKind::Recover, _, _) => (
                 ItemStatus::Recover,
                 "The recover trigger label asks gale to adopt its open PR.".to_owned(),
             ),
-            (_, Some(reason)) => (ItemStatus::Blocked, reason),
-            (QueueKind::Research, None) => (ItemStatus::Eligible, "Queued for research.".into()),
-            (QueueKind::Dispatch, None) => (ItemStatus::Eligible, "Queued for dispatch.".into()),
+            (_, Some(reason), _) => (ItemStatus::Blocked, reason),
+            (QueueKind::Research, None, _) => (ItemStatus::Eligible, "Queued for research.".into()),
+            (QueueKind::Dispatch, None, _) => (ItemStatus::Eligible, "Queued for dispatch.".into()),
         };
         Item {
             number: self.polled.number,

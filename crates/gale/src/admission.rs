@@ -237,6 +237,23 @@ impl Admission {
                 continue;
             };
             let footprint = runs::footprint(&prepared, settings.overhead_bytes);
+            let queue = inner.poller.queue(&c.name);
+            // Live Runs and Stranded issues hold their touch-sets (R-RUN-2,
+            // R-REC-4).
+            let mut touching: Vec<(u64, Vec<String>)> = inner
+                .runs
+                .live_for(&c.name)
+                .iter()
+                .filter(|r| walk::gated(r.kind))
+                .map(|r| (r.issue, inner.poller.touches(&c.name, r.issue)))
+                .collect();
+            touching.extend(
+                queue
+                    .items
+                    .iter()
+                    .filter(|i| i.status == ItemStatus::Stranded)
+                    .map(|i| (i.number, i.touches.clone())),
+            );
             consumers.insert(
                 c.name.clone(),
                 ConsumerState {
@@ -245,17 +262,10 @@ impl Admission {
                     cap: c.cap,
                     live: inner.runs.live_for(&c.name).len() as u32,
                     secrets_unavailable: !secrets,
-                    touching: inner
-                        .runs
-                        .live_for(&c.name)
-                        .iter()
-                        .filter(|r| walk::gated(r.kind))
-                        .map(|r| (r.issue, inner.poller.touches(&c.name, r.issue)))
-                        .collect(),
+                    touching,
                     unhealthy: c.unhealthy,
                 },
             );
-            let queue = inner.poller.queue(&c.name);
             let launched = inner.launched.lock().unwrap();
             for item in queue.items {
                 // Touch-gated is the last walk's verdict, not the poll's.
