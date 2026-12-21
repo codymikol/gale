@@ -113,3 +113,20 @@ test('a Prepared tip says so, and a failed tip is an attention condition', () =>
   assert.equal(facts[3].value, '7 GiB: 6 GiB memory limit plus the per-Run overhead');
   assert.equal(firstCondition({ conditions: [{ code: 'tip_failed', sentence: 'x' }] }).attention, true);
 });
+
+test('Most Runs at once is empty for no limit or a whole number of at least 1', async () => {
+  const { parseCap } = await import('../web/consumers.js');
+  assert.deepEqual(parseCap(''), { cap: null });
+  assert.deepEqual(parseCap(' 2 '), { cap: 2 });
+  assert.match(parseCap('0').error, /at least 1/);
+  assert.match(parseCap('1.5').error, /whole number/);
+});
+
+test('a header counts live Runs against the cap', async () => {
+  const { runsLine } = await import('../web/consumers.js');
+  const queue = { items: [{ number: 1, run: 'A' }, { number: 2 }, { number: 3, run: 'B' }] };
+  assert.equal(runsLine({ cap: 2 }, queue), '2 of 2 Runs');
+  assert.equal(runsLine({ cap: 1 }, { items: [] }), '0 of 1 Run');
+  assert.equal(runsLine({ cap: null }, queue), '2 Runs');
+  assert.equal(runsLine({ cap: null }, { items: [{ run: 'A' }] }), '1 Run');
+});
