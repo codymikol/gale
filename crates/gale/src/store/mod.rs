@@ -56,6 +56,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: include_str!("migrations/0008_pause.sql"),
     },
+    Migration {
+        version: 9,
+        sql: include_str!("migrations/0009_startup_failures.sql"),
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]

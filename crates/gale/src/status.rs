@@ -57,6 +57,10 @@ pub struct HostStatus {
     pub candidates: Vec<Placed>,
     /// Host conditions, each with a sentence for the app (R-WEB-9).
     pub conditions: Vec<Condition>,
+    /// Why launches are paused on this Host after a Run exited 5
+    /// (host-tainted, R-RUN-5); `None` when they are not. gale-wide Resume
+    /// lifts it.
+    pub tainted: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -95,8 +99,18 @@ impl Status {
     pub async fn current(state: &AppState) -> Result<Status, StoreError> {
         let settings = settings::load(&state.store).await?;
         let paused = settings::paused(&state.store).await?;
+        let tainted = settings::tainted(&state.store).await?;
         let measured = state.meter.latest();
         let mut conditions = Vec::new();
+        if let Some(why) = &tainted {
+            conditions.push(Condition {
+                code: "host_tainted",
+                sentence: format!(
+                    "Host tainted: {why} gale launches nothing on this Host until you fix it \
+                     and Resume all. Runs already going carry on."
+                ),
+            });
+        }
         if paused {
             conditions.push(Condition {
                 code: "paused",
@@ -159,6 +173,7 @@ impl Status {
             held: walk.held,
             candidates: walk.candidates,
             conditions,
+            tainted,
         };
         Ok(Status {
             version: env!("CARGO_PKG_VERSION"),
