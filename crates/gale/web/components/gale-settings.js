@@ -3,7 +3,7 @@ import { FIELDS, toInputs, fromInputs, isChanged } from '../settings-form.js';
 import { gib } from '../capacity.js';
 import { SETTINGS_TABS } from '../routes.js';
 
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * Settings (R-WEB-5): one panel of tabbed forms, at `#settings=<tab>`. The

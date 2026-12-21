@@ -4,7 +4,7 @@ import { firstCondition, runsLine, setPaused } from '../consumers.js';
 import { age, filters, groupOf, rowLine, visible } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor } from '../runs.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /** The dot class for a group. */
 const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 'waiting', done: 'done' };

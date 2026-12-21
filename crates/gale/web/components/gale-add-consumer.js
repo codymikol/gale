@@ -1,7 +1,7 @@
 import { GaleElement, sheet } from './base.js';
 import { parseRepo, add } from '../consumers.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * The `#add` panel (R-WEB-4, US-4): one field, `owner/name`. gale records

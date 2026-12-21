@@ -4,7 +4,7 @@ import { actionLine } from '../consumers.js';
 import { groupOf, statusWord } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor, issueActivity, issueRuns, pickRun, runFacts } from '../runs.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * The `#issue=<consumer>/<n>[&run=<id>]` panel (R-WEB-4): the title and

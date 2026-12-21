@@ -3,7 +3,7 @@ import * as credential from '../credential.js';
 import { store } from '../store.js';
 import { forgeCredential, scopeKey } from '../secrets.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+import { esc } from '../html.js';
 
 /**
  * Settings → GitHub (R-WEB-5, R-SEC-5): the gale credential's kind (Token
