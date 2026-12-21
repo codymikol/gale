@@ -1630,7 +1630,7 @@ impl Runs {
         match counted {
             Some(Counted::Label) => {
                 run.reason = Some(format!(
-                    "{} gale labelled #{} {} so it is not picked again.",
+                    "{} gale is labelling #{} {} so it is not picked again.",
                     full_stop(run.reason.as_deref()),
                     run.issue,
                     spindrift::STARTUP_FAILED_LABEL
@@ -1796,12 +1796,63 @@ impl Runs {
             QueueKind::Research => vec![labels.research.clone()],
             QueueKind::Recover => vec![labels.recover_trigger.clone(), labels.failed.clone()],
         };
-        let _ = self.inner.label_swaps.send(LabelSwap {
+        let swap = LabelSwap {
             consumer: run.consumer.clone(),
             run: run.id.clone(),
             issue: run.issue,
             remove,
-        });
+        };
+        let row = swap.clone();
+        let kept = self
+            .inner
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO label_swaps (run, consumer, issue, remove) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        row.run,
+                        row.consumer,
+                        row.issue as i64,
+                        serde_json::to_string(&row.remove).expect("strings serialize")
+                    ],
+                )
+            })
+            .await;
+        if let Err(err) = kept {
+            tracing::error!(run = %run.id, %err, "could not record a label swap");
+        }
+        let _ = self.inner.label_swaps.send(swap);
+    }
+
+    /// The label swaps GitHub has not taken yet, oldest first.
+    pub async fn pending_label_swaps(&self) -> Result<Vec<LabelSwap>, StoreError> {
+        self.inner
+            .store
+            .call(|conn| {
+                conn.prepare("SELECT run, consumer, issue, remove FROM label_swaps ORDER BY run")?
+                    .query_map([], |r| {
+                        let remove: String = r.get(3)?;
+                        Ok(LabelSwap {
+                            run: r.get(0)?,
+                            consumer: r.get(1)?,
+                            issue: r.get::<_, i64>(2)? as u64,
+                            remove: serde_json::from_str(&remove).unwrap_or_default(),
+                        })
+                    })?
+                    .collect()
+            })
+            .await
+    }
+
+    /// Forgets a label swap: GitHub took it, or it can no longer be done.
+    pub async fn label_swap_done(&self, run: &str) -> Result<(), StoreError> {
+        let run = run.to_owned();
+        self.inner
+            .store
+            .call(move |conn| conn.execute("DELETE FROM label_swaps WHERE run = ?1", [run]))
+            .await?;
+        Ok(())
     }
 
     /// The automatic recovers (Actor gale) of the issue as an `agent-failed`
@@ -1832,7 +1883,8 @@ impl Runs {
             .await
     }
 
-    /// Every label swap a Startup failure asks for, as it happens.
+    /// Every label swap a Startup failure asks for, as it happens; each is
+    /// also kept in [`Runs::pending_label_swaps`] until it is done.
     pub fn label_swaps(&self) -> broadcast::Receiver<LabelSwap> {
         self.inner.label_swaps.subscribe()
     }

@@ -115,6 +115,9 @@ pub struct Options {
     /// How long after a start a problem held before it is not cleared
     /// ([`notices::GRACE`]).
     pub notice_grace: Duration,
+    /// How long a label swap GitHub refused waits before gale tries it
+    /// again ([`LABEL_RETRY`]).
+    pub label_retry: Duration,
 }
 
 impl Default for Options {
@@ -135,6 +138,7 @@ impl Default for Options {
             mint_retry: credential::MINT_RETRY,
             remint: true,
             notice_grace: notices::GRACE,
+            label_retry: LABEL_RETRY,
         }
     }
 }
@@ -194,6 +198,7 @@ impl App {
             mint_retry,
             remint,
             notice_grace,
+            label_retry,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -297,6 +302,7 @@ impl App {
             state.clone(),
             labeller,
             state.runs.label_swaps(),
+            label_retry,
         ));
         tokio::spawn(follow_polls(state.clone()));
         tokio::spawn(follow_admission(state.clone()));
@@ -499,73 +505,109 @@ async fn follow_runs(state: AppState, mut changes: broadcast::Receiver<runs::Cha
     }
 }
 
+/// How long gale waits before trying again a label swap GitHub refused.
+pub const LABEL_RETRY: Duration = Duration::from_secs(60);
+
 /// Swaps `agent-startup-failed` onto each issue a Startup failure asks
-/// for (ADR 0002), with the gale credential, recording it as an Action by
-/// gale. A swap GitHub refuses is logged and not retried: the Operator
-/// sees the `startup_failed` Run either way.
+/// for (R-RUN-4, ADR 0002), with the gale credential, recording it as an
+/// Action by gale. Every swap is kept until GitHub takes it
+/// ([`Runs::pending_label_swaps`]), so one GitHub refused is tried again
+/// every `retry`, and those a stopped gale left are done at the next start.
 async fn follow_label_swaps(
     state: AppState,
     github: GitHub,
     mut swaps: broadcast::Receiver<runs::LabelSwap>,
+    retry: Duration,
 ) {
     loop {
-        let swap = match swaps.recv().await {
-            Ok(swap) => swap,
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                tracing::error!(missed = n, "missed Startup-failure label swaps");
-                continue;
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
-        };
-        let repo = match state.consumers.get(&swap.consumer).await {
-            Ok(c) => c.repo,
+        let pending = match state.runs.pending_label_swaps().await {
+            Ok(pending) => pending,
             Err(err) => {
-                tracing::warn!(%err, consumer = %swap.consumer, "cannot label a Startup failure");
-                continue;
+                tracing::error!(%err, "could not read the label swaps");
+                Vec::new()
             }
         };
-        let owner = repo.split('/').next().unwrap_or_default().to_owned();
-        let token = match state.credential.token_for(&owner).await {
-            Ok(Ok(token)) => token,
-            Ok(Err(failure)) => {
-                tracing::warn!(reason = %failure.reason(), issue = swap.issue, "no gale credential to label a Startup failure");
-                continue;
+        let mut waiting = false;
+        for swap in pending {
+            match label(&state, &github, &swap).await {
+                Swapped::Done => {
+                    if let Err(err) = state.runs.label_swap_done(&swap.run).await {
+                        tracing::error!(%err, "could not record a label swap");
+                    }
+                }
+                Swapped::Later => waiting = true,
             }
-            Err(err) => {
-                tracing::error!(%err, "could not read the gale credential");
-                continue;
-            }
-        };
-        if let Err(why) = github
-            .swap_startup_failed(&token, &repo, swap.issue, &swap.remove)
-            .await
-        {
-            tracing::warn!(reason = %why, %repo, issue = swap.issue, "could not label a Startup failure");
-            continue;
         }
-        tracing::info!(%repo, issue = swap.issue, "labelled a Startup failure");
-        let detail = format!(
-            "Labelled #{} {} after a Startup failure, taking off {}.",
-            swap.issue,
-            crate::spindrift::STARTUP_FAILED_LABEL,
-            swap.remove.join(", ")
-        );
-        if let Err(err) = crate::actions::record(
-            &state.store,
-            crate::actions::NewAction {
-                actor: Actor::Gale,
-                consumer: Some(swap.consumer.clone()),
-                issue: Some(swap.issue),
-                run: Some(swap.run.clone()),
-                what: "label".into(),
-                detail,
-            },
-        )
-        .await
-        {
-            tracing::error!(%err, "could not record an Action");
+        let next = tokio::time::sleep(retry);
+        tokio::select! {
+            got = swaps.recv() => {
+                if let Err(broadcast::error::RecvError::Closed) = got {
+                    return;
+                }
+            }
+            _ = next, if waiting => {}
         }
     }
+}
+
+/// What became of one label swap.
+enum Swapped {
+    /// GitHub took it, or it can no longer be done: forget it.
+    Done,
+    /// Try again later.
+    Later,
+}
+
+async fn label(state: &AppState, github: &GitHub, swap: &runs::LabelSwap) -> Swapped {
+    let repo = match state.consumers.get(&swap.consumer).await {
+        Ok(c) => c.repo,
+        Err(err) => {
+            tracing::warn!(%err, consumer = %swap.consumer, "cannot label a Startup failure");
+            return Swapped::Done;
+        }
+    };
+    let owner = repo.split('/').next().unwrap_or_default().to_owned();
+    let token = match state.credential.token_for(&owner).await {
+        Ok(Ok(token)) => token,
+        Ok(Err(failure)) => {
+            tracing::warn!(reason = %failure.reason(), issue = swap.issue, "no gale credential to label a Startup failure");
+            return Swapped::Later;
+        }
+        Err(err) => {
+            tracing::error!(%err, "could not read the gale credential");
+            return Swapped::Later;
+        }
+    };
+    if let Err(why) = github
+        .swap_startup_failed(&token, &repo, swap.issue, &swap.remove)
+        .await
+    {
+        tracing::warn!(reason = %why, %repo, issue = swap.issue, "could not label a Startup failure: trying again later");
+        return Swapped::Later;
+    }
+    tracing::info!(%repo, issue = swap.issue, "labelled a Startup failure");
+    let detail = format!(
+        "Labelled #{} {} after a Startup failure, taking off {}.",
+        swap.issue,
+        crate::spindrift::STARTUP_FAILED_LABEL,
+        swap.remove.join(", ")
+    );
+    if let Err(err) = crate::actions::record(
+        &state.store,
+        crate::actions::NewAction {
+            actor: Actor::Gale,
+            consumer: Some(swap.consumer.clone()),
+            issue: Some(swap.issue),
+            run: Some(swap.run.clone()),
+            what: "label".into(),
+            detail,
+        },
+    )
+    .await
+    {
+        tracing::error!(%err, "could not record an Action");
+    }
+    Swapped::Done
 }
 
 /// An admission pass after every poll (R-ADM-6).

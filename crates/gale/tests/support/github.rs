@@ -143,6 +143,8 @@ struct Inner {
     queries: Vec<Query>,
     /// Every REST write, as `METHOD path`.
     writes: Vec<String>,
+    /// Whether REST writes fail (502), as when GitHub is down.
+    failing_writes: bool,
 }
 
 #[derive(Clone)]
@@ -296,6 +298,11 @@ impl FakeGitHub {
         let id = 1000 + app.installations.len() as u64 + 1;
         app.installations.push((id, owner.into()));
         id
+    }
+
+    /// Makes every REST write fail with 502 (or work again).
+    pub fn fail_writes(&self, failing: bool) {
+        self.inner.lock().unwrap().failing_writes = failing;
     }
 
     /// Makes minting installation tokens fail (or work again).
@@ -693,6 +700,9 @@ fn write(
         return Err((StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials"}"#).into_response());
     }
     inner.writes.push(what);
+    if inner.failing_writes {
+        return Err((StatusCode::BAD_GATEWAY, r#"{"message":"Server Error"}"#).into_response());
+    }
     if inner.repos.get(repo).is_none_or(|r| r.hidden) {
         return Err((StatusCode::NOT_FOUND, r#"{"message":"Not Found"}"#).into_response());
     }

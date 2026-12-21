@@ -185,6 +185,40 @@ async fn a_broken_flake_marks_its_issue_agent_startup_failed() {
     assert_eq!(runs(&gale).await.len(), 1);
 }
 
+/// The label swap (R-RUN-4) is gale's to finish: when GitHub refuses it,
+/// gale keeps it and tries again, also after a restart, and the Run's
+/// reason does not claim a label gale has not written yet.
+#[tokio::test]
+async fn a_label_swap_github_refused_is_retried_even_across_a_restart() {
+    let gale = TestGale::start_tuned(|_, o| o.label_retry = Duration::from_millis(50)).await;
+    ready(&gale, "api").await;
+    set_dispatch(&gale.bin, BROKEN_FLAKE);
+    eligible(&gale, "api", 4);
+    gale.github.fail_writes(true);
+
+    poll_and_pass(&gale).await;
+
+    let run = &ended(&gale, 1).await[0];
+    assert_eq!(run["state"], "startup_failed");
+    let reason = run["reason"].as_str().unwrap();
+    assert!(!reason.contains("gale labelled"), "{reason}");
+    assert!(reason.contains("labelling #4"), "{reason}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        gale.github.labels_of("acme/api", 4),
+        vec![DISPATCH.to_owned()]
+    );
+
+    let gale = gale
+        .restart_tuned(|_, o| o.label_retry = Duration::from_millis(50))
+        .await;
+    gale.github.fail_writes(false);
+
+    let labels = until_labels(&gale, 4, |l| !l.iter().any(|l| l == DISPATCH)).await;
+    assert_eq!(labels, vec![STARTUP_FAILED.to_owned()]);
+    until_action(&gale, 4, "label").await;
+}
+
 /// R-RUN-4 names the Startup failures: three declines in a row, spindrift
 /// missing, the flake broken, the Footprint eval failing. Any other exit
 /// before a Box (a config-invalid 6, a transient fetch error) is a
