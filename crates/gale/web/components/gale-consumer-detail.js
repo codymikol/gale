@@ -4,6 +4,8 @@ import {
   actionLine, removeStep, remove, activity, prepareFacts, canRetryPrepare, retryPrepare,
   setPaused, setCap, parseCap,
 } from '../consumers.js';
+import { forgeCredential, scopeKey } from '../secrets.js';
+import './gale-secrets-settings.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -11,8 +13,9 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(
  * The `#consumer=<name>` panel (R-WEB-4). So far: the conditions, Pause /
  * Resume, Retry prepare (only when the tip failed Prepare), the facts
  * (Prepared revision, tip, spindrift release, Footprint), the Clone,
- * Settings (Most Runs at once), the Action timeline and a two-step Remove.
- * Secrets and GitHub come with their tickets.
+ * Settings (Most Runs at once), its Secrets (each name it uses: Edit for
+ * its own, Override for inherited ones), GitHub (its Forge credential), the
+ * Action timeline and a two-step Remove.
  * Attribute `name`: the Consumer.
  */
 class GaleConsumerDetail extends GaleElement {
@@ -22,7 +25,7 @@ class GaleConsumerDetail extends GaleElement {
     h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 8px; }
     ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
     .cond { color: var(--cond-quiet); }
-    .cond.add_failed, .cond.tip_failed { color: var(--attention); }
+    .cond.add_failed, .cond.tip_failed, .cond.secrets_unavailable, .cond.unreachable { color: var(--attention); }
     .cond.untested_spindrift { color: var(--attention); }
     dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 16px 0 0; }
     dt { color: var(--muted); }
@@ -69,6 +72,7 @@ class GaleConsumerDetail extends GaleElement {
       this.render();
       this.#loadActivity();
     });
+    this.listen('secrets', () => this.#renderForge());
     this.#loadActivity();
   }
 
@@ -118,7 +122,20 @@ class GaleConsumerDetail extends GaleElement {
       default:
         removal = '<button type="button" class="danger" data-act="click">Remove</button>';
     }
-    this.shadowRoot.innerHTML = `
+    // The Secrets section keeps its element (and any open form) across
+    // renders; only the parts around it are redrawn.
+    if (!this.shadowRoot.querySelector('.top')) {
+      this.shadowRoot.innerHTML = `
+        <div class="top"></div>
+        <h3>Secrets</h3>
+        <gale-secrets-settings></gale-secrets-settings>
+        <h3>GitHub</h3>
+        <p class="forge"></p>
+        <div class="bottom"></div>`;
+    }
+    const own = this.shadowRoot.querySelector('gale-secrets-settings');
+    if (own.getAttribute('consumer') !== c.name) own.setAttribute('consumer', c.name);
+    this.shadowRoot.querySelector('.top').innerHTML = `
       <h2>${esc(c.name)}</h2>
       <p class="muted">${esc(c.repo)}</p>
       ${c.conditions?.length ? `<ul>${c.conditions.map((k) => `<li class="cond ${esc(k.code)}">${esc(k.sentence)}</li>`).join('')}</ul>` : ''}
@@ -128,7 +145,9 @@ class GaleConsumerDetail extends GaleElement {
       <form data-cap>
         <label>Most Runs at once<input name="cap" inputmode="numeric" placeholder="No limit" value="${esc(typed)}"></label>
         <button type="submit" ${typed.trim() === saved ? 'disabled' : ''}>Save changes</button>
-      </form>
+      </form>`;
+    this.#renderForge();
+    this.shadowRoot.querySelector('.bottom').innerHTML = `
       <h3>Activity</h3>
       ${timeline}
       <div class="remove">${removal}</div>
@@ -177,6 +196,15 @@ class GaleConsumerDetail extends GaleElement {
       this.#error = err.message;
     }
     this.render();
+  }
+
+  /** The GitHub section: its Forge credential (R-WEB-4, R-SEC-6). */
+  #renderForge() {
+    const slot = this.shadowRoot.querySelector('.forge');
+    if (!slot) return;
+    const own = store.get('secrets', scopeKey(this.name))?.entries ?? [];
+    const gale = store.get('secrets', 'gale')?.entries ?? [];
+    slot.textContent = `Forge credential: ${forgeCredential(own, gale).text}`;
   }
 
   async #onRetry() {

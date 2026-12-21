@@ -21,8 +21,9 @@
 //! `status` and the Queues, and ticks [`Admission::changes`].
 //!
 //! A Consumer is left out while it is Unreachable or has no Prepared
-//! revision. A Consumer whose Secrets do not resolve launches nothing this
-//! pass. An issue is launched at most once per poll that lists it, so a
+//! revision. Every pass resolves each cloned, reachable Consumer's Secrets
+//! first, which sets or clears its Secrets unavailable condition (R-SEC-3);
+//! while it is, its candidates' verdict says so and none launches. An issue is launched at most once per poll that lists it, so a
 //! Run that ends at once (Declined) is not retried before the next poll.
 
 pub mod walk;
@@ -43,7 +44,7 @@ use crate::prepare::{PreparedRevision, Prepares};
 use crate::runs::{self, Launch, Runs, RunsError};
 use crate::settings;
 use crate::store::Store;
-use walk::{Candidate, Code, ConsumerState, HostState, Key, Verdict, Waits, Walk};
+use walk::{Candidate, Code, ConsumerState, HostState, Key, Waits, Walk, secrets_unavailable};
 
 struct Inner {
     store: Store,
@@ -137,6 +138,28 @@ impl Admission {
             .insert((consumer.to_owned(), issue));
     }
 
+    /// Resolves the Secrets the Consumer's Runs need and records whether
+    /// it is Secrets unavailable (R-SEC-3). Every pass does this for every
+    /// cloned, reachable Consumer, so the condition clears on its own once
+    /// its Secrets resolve. Returns whether they all did.
+    async fn secrets_resolve(&self, consumer: &str, prepared: Option<&PreparedRevision>) -> bool {
+        let inner = &self.inner;
+        let driver = prepared.map_or("", |p| p.driver.as_str());
+        let why = match inner.runs.check_secrets(consumer, driver).await {
+            Ok(()) => None,
+            Err(RunsError::SecretsUnavailable(why)) => Some(why),
+            Err(err) => {
+                tracing::error!(%err, %consumer, "could not resolve a Consumer's Secrets");
+                return false;
+            }
+        };
+        let ok = why.is_none();
+        if let Err(err) = inner.consumers.set_secrets_unavailable(consumer, why).await {
+            tracing::error!(%err, %consumer, "could not record Secrets unavailable");
+        }
+        ok
+    }
+
     /// One admission pass, now.
     pub async fn pass(&self) {
         let inner = &self.inner;
@@ -193,12 +216,15 @@ impl Admission {
                 continue;
             }
             let prepared = match inner.prepares.prepared(&c.name).await {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
+                Ok(p) => p,
                 Err(err) => {
                     tracing::error!(%err, consumer = %c.name, "could not read a Prepared revision");
                     continue;
                 }
+            };
+            let secrets = self.secrets_resolve(&c.name, prepared.as_ref()).await;
+            let Some(prepared) = prepared else {
+                continue;
             };
             let footprint = runs::footprint(&prepared, settings.overhead_bytes);
             consumers.insert(
@@ -208,6 +234,7 @@ impl Admission {
                     paused: c.paused,
                     cap: c.cap,
                     live: inner.runs.live_for(&c.name).len() as u32,
+                    secrets_unavailable: !secrets,
                 },
             );
             let queue = inner.poller.queue(&c.name);
@@ -290,6 +317,13 @@ impl Admission {
                 }
                 Err(RunsError::SecretsUnavailable(why)) => {
                     tracing::warn!(consumer = %c.consumer, reason = %why, "a Secret did not resolve: skipping the Consumer this pass");
+                    if let Err(err) = inner
+                        .consumers
+                        .set_secrets_unavailable(&c.consumer, Some(why))
+                        .await
+                    {
+                        tracing::error!(%err, consumer = %c.consumer, "could not record Secrets unavailable");
+                    }
                     unavailable.push(c.consumer.clone());
                     placed.verdict = secrets_unavailable();
                 }
@@ -314,14 +348,5 @@ impl Admission {
                     .collect()
             })
             .await
-    }
-}
-
-fn secrets_unavailable() -> Verdict {
-    Verdict {
-        code: Code::SecretsUnavailable,
-        sentence: "Secrets unavailable: a Secret its Runs need did not resolve, so its Consumer \
-                   launches nothing this pass."
-            .into(),
     }
 }

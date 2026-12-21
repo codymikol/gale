@@ -45,6 +45,8 @@ pub struct ConsumerState {
     pub cap: Option<u32>,
     /// Its live Runs.
     pub live: u32,
+    /// A Secret its Runs need does not resolve (R-SEC-3).
+    pub secrets_unavailable: bool,
 }
 
 /// What the walk knows of the Host.
@@ -206,6 +208,8 @@ pub fn walk(
             Verdict::new(Code::GalePaused, "gale is Paused.")
         } else if state.paused && !c.run_next {
             Verdict::new(Code::ConsumerPaused, "Consumer Paused.")
+        } else if state.secrets_unavailable {
+            secrets_unavailable()
         } else if let Some(cap) = state.cap.filter(|cap| running >= *cap && !c.run_next) {
             Verdict::new(Code::ConsumerCap, format!("Consumer cap {running}/{cap}."))
         } else if let Some(block) = &host_block {
@@ -251,6 +255,15 @@ pub fn walk(
         candidates: out,
         held,
     }
+}
+
+/// The verdict of a candidate whose Consumer is Secrets unavailable.
+pub fn secrets_unavailable() -> Verdict {
+    Verdict::new(
+        Code::SecretsUnavailable,
+        "Secrets unavailable: a Secret its Runs need did not resolve, so its Consumer launches \
+         nothing until it does.",
+    )
 }
 
 /// What stops every launch on the Host, if anything.

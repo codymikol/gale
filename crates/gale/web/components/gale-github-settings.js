@@ -1,12 +1,15 @@
 import { GaleElement, sheet } from './base.js';
 import * as credential from '../credential.js';
+import { store } from '../store.js';
+import { forgeCredential, scopeKey } from '../secrets.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /**
  * Settings → GitHub (R-WEB-5, R-SEC-5): the gale credential's kind, where
  * its Token comes from, its status, Test, and the shared rate-limit warning
- * under a Token. It follows `status.credential`; the form keeps what the
+ * under a Token, and each Consumer's Forge credential. It follows
+ * `status.credential`; the form keeps what the
  * Operator typed while that updates. The Value field is write-only.
  */
 class GaleGithubSettings extends GaleElement {
@@ -34,6 +37,7 @@ class GaleGithubSettings extends GaleElement {
     .warn { color: var(--cond-quiet); margin: 0; }
     .note { color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; margin: 18px 0 0; }
     button:disabled { opacity: .45; cursor: default; }
+    h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 22px 0 8px; }
   `);
 
   #view = null;
@@ -46,15 +50,36 @@ class GaleGithubSettings extends GaleElement {
       this.#renderFacts();
       this.#ensureForm();
     });
+    this.listen('consumer', () => this.#renderForges());
+    this.listen('secrets', () => this.#renderForges());
   }
 
   render() {
     this.shadowRoot.innerHTML = `
       <dl class="facts"></dl>
       <div class="form"></div>
+      <div class="forges"></div>
       <p class="note">${esc(credential.RATE_LIMIT_WARNING)}</p>`;
     this.#renderFacts();
     this.#ensureForm();
+    this.#renderForges();
+  }
+
+  /** Each Consumer's Forge credential (R-WEB-5, R-SEC-6). */
+  #renderForges() {
+    const slot = this.shadowRoot.querySelector('.forges');
+    if (!slot) return;
+    const consumers = store.all('consumer').filter((c) => !c.removed)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const gale = store.get('secrets', 'gale')?.entries ?? [];
+    slot.innerHTML = `
+      <h3 class="sub">Each Consumer’s Forge credential</h3>
+      ${consumers.length
+        ? `<dl class="facts">${consumers.map((c) => {
+          const own = store.get('secrets', scopeKey(c.name))?.entries ?? [];
+          return `<dt><a href="#consumer=${encodeURIComponent(c.name)}">${esc(c.name)}</a></dt><dd>${esc(forgeCredential(own, gale).text)}</dd>`;
+        }).join('')}</dl>`
+        : '<p class="hint">No Consumers yet.</p>'}`;
   }
 
   #renderFacts() {

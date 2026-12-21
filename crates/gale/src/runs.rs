@@ -63,7 +63,7 @@ use tokio::sync::broadcast;
 
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
-use crate::consumers::{ASSUMED_MEMORY_LIMIT, FORGE_SECRET};
+use crate::consumers::ASSUMED_MEMORY_LIMIT;
 use crate::events::{Events, Kind};
 use crate::host::{
     BoxSpec, Host, HostFailure, ImageSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess,
@@ -71,7 +71,7 @@ use crate::host::{
 use crate::poll::QueueKind;
 use crate::prepare::{self, PreparedRevision, Prepares};
 use crate::report::{Record, SettledState, Tail};
-use crate::secrets::{Name, Scope, Secret, Secrets, SecretsError};
+use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::spindrift;
 use crate::store::{Store, StoreError};
 
@@ -332,7 +332,7 @@ struct Inner {
     live: Mutex<HashMap<String, Run>>,
     /// The Secret names each live Run was given, dropped from the cache on
     /// an ending that looks like an auth failure (R-SEC-2).
-    resolved: Mutex<HashMap<String, Vec<Name>>>,
+    resolved: Mutex<HashMap<String, Vec<(Scope, Name)>>>,
     /// Held while launching, and while a Consumer is removed, so no Run
     /// starts for a Consumer on its way out.
     launching: tokio::sync::Mutex<()>,
@@ -555,7 +555,7 @@ impl Runs {
     /// resolve, or on a store error; a Host that cannot launch it ends the
     /// Run `startup_failed`.
     pub async fn launch(&self, launch: Launch) -> Result<Run, RunsError> {
-        let (env, unset, names) = self.resolve(&launch.prepared).await?;
+        let (env, unset, names) = self.resolve(&launch.consumer, &launch.prepared).await?;
         let id = ulid();
         let host = self.inner.host.name();
         let row = {
@@ -756,7 +756,7 @@ impl Runs {
                 "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
             ));
         }
-        let (env, unset, names) = self.resolve(&prepared).await.map_err(|err| match err {
+        let (env, unset, names) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
             RunsError::SecretsUnavailable(why) => why,
             other => {
                 tracing::error!(err = %other, run = %run.id, "could not resolve a Run's Secrets");
@@ -840,36 +840,56 @@ impl Runs {
         self.relaunch_later(updated, line.to_owned());
     }
 
-    /// The Run's Secret env (R-SEC-2): the Driver's credential and the
-    /// gale-wide `GH_TOKEN`, each only if it is set; the names to keep out
-    /// of the environment (the knobs, every candidate gale did not resolve,
-    /// and every `<NAME>_CMD`, since gale never uses spindrift's `_CMD`);
-    /// and the names resolved.
+    /// Resolves the Secrets a Run of `consumer` needs, without launching
+    /// anything (R-SEC-3): `Err(RunsError::SecretsUnavailable)` when one
+    /// fails. Values that resolve stay cached for the launch.
+    /// `driver` is the Prepared revision's Driver, or `""` when there is
+    /// none yet (then only `GH_TOKEN` is needed).
+    pub async fn check_secrets(&self, consumer: &str, driver: &str) -> Result<(), RunsError> {
+        for wanted in spindrift::needed_secrets(driver) {
+            let name = Name::parse(wanted).expect("a valid name");
+            match self.inner.secrets.resolve_for(consumer, &name).await {
+                Ok(Resolved {
+                    scope,
+                    value: Err(failure),
+                }) => return Err(unavailable(&scope, wanted, &failure)),
+                Ok(_) | Err(SecretsError::NotFound) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The Run's Secret env (R-SEC-2): the Driver's credential and
+    /// `GH_TOKEN` (the Forge credential, R-SEC-6), each from the Consumer's
+    /// own entry or else the gale-wide one, and only if one is set; the
+    /// names to keep out of the environment (the knobs, every candidate
+    /// gale did not resolve, and every `<NAME>_CMD`, since gale never uses
+    /// spindrift's `_CMD`); and the entries resolved.
+    #[allow(clippy::type_complexity)]
     async fn resolve(
         &self,
+        consumer: &str,
         prepared: &PreparedRevision,
-    ) -> Result<(Vec<(String, Secret)>, Vec<String>, Vec<Name>), RunsError> {
+    ) -> Result<(Vec<(String, Secret)>, Vec<String>, Vec<(Scope, Name)>), RunsError> {
         let mut env = Vec::new();
         let mut unset: Vec<String> = prepared.knobs.clone();
         let mut names = Vec::new();
-        let wanted = std::iter::once(FORGE_SECRET).chain(
-            spindrift::driver_credentials(&prepared.driver)
-                .iter()
-                .copied(),
-        );
-        for wanted in wanted {
+        for wanted in spindrift::needed_secrets(&prepared.driver) {
             let name = Name::parse(wanted).expect("a valid name");
             unset.push(format!("{wanted}_CMD"));
-            match self.inner.secrets.resolve(&Scope::Gale, &name).await {
-                Ok(Ok(value)) => {
+            match self.inner.secrets.resolve_for(consumer, &name).await {
+                Ok(Resolved {
+                    scope,
+                    value: Ok(value),
+                }) => {
                     env.push((wanted.to_owned(), value));
-                    names.push(name);
+                    names.push((scope, name));
                 }
-                Ok(Err(failure)) => {
-                    return Err(RunsError::SecretsUnavailable(format!(
-                        "The Secret {wanted} did not resolve: {failure}."
-                    )));
-                }
+                Ok(Resolved {
+                    scope,
+                    value: Err(failure),
+                }) => return Err(unavailable(&scope, wanted, &failure)),
                 Err(SecretsError::NotFound) => unset.push(wanted.to_owned()),
                 Err(err) => return Err(err.into()),
             }
@@ -1036,9 +1056,9 @@ impl Runs {
                 .any(|l| looks_like_auth_failure(l))
         {
             let names = self.inner.resolved.lock().unwrap().get(id).cloned();
-            for name in names.unwrap_or_default() {
+            for (scope, name) in names.unwrap_or_default() {
                 tracing::info!(run = %id, secret = %name, "dropping a cached Secret after an auth failure");
-                self.inner.secrets.forget(&Scope::Gale, &name);
+                self.inner.secrets.forget(&scope, &name);
             }
         }
         self.end(id, state, reason, Some(code)).await;
@@ -1206,6 +1226,15 @@ fn apply(run: &mut Run, record: Record) {
         }
         _ => {}
     }
+}
+
+/// Secrets unavailable (R-SEC-3), saying whose entry failed and how.
+fn unavailable(scope: &Scope, wanted: &str, failure: &crate::secrets::Failure) -> RunsError {
+    let whose = match scope {
+        Scope::Gale => "the gale-wide Secret".to_owned(),
+        Scope::Consumer(c) => format!("{c}'s own Secret"),
+    };
+    RunsError::SecretsUnavailable(format!("{whose} {wanted} did not resolve ({failure})"))
 }
 
 /// Whether a Run's last output line looks like a credential was refused,
