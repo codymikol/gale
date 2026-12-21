@@ -155,6 +155,11 @@ test('a live Run offers the controls its snapshot lists', () => {
   assert.equal(CONTROL_LABELS.force_kill, 'Force kill');
 });
 
+test("an ended Run's row offers its controls even before its Run is loaded", () => {
+  const item = { status: 'failed', number: 7, run: '01A', controls: ['retry', 'recover'] };
+  assert.deepEqual(controlsFor(item, null, null), ['retry', 'recover']);
+});
+
 test('Retry is offered only on the latest Run', () => {
   const failed = run('01A', { live: false, status: 'failed', controls: ['retry'] });
   assert.deepEqual(controlsFor(undefined, failed, failed), ['retry']);

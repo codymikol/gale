@@ -178,6 +178,9 @@ export function controlsFor(item, run, latest) {
   if (item && !item.run && ['eligible', 'recover', 'touch_gated'].includes(item.status)) {
     return ['run_next'];
   }
+  // A row of an ended Run carries its controls (R-WEB-3); that Run is
+  // the issue's latest.
+  if (!run && item?.run && item.controls) return [...item.controls];
   if (!run) return [];
   return (run.controls ?? []).filter((c) => !ONLY_LATEST.includes(c) || run.id === latest?.id);
 }

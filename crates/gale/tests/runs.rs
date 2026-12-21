@@ -385,6 +385,82 @@ exit 0
     assert_eq!(ten["reason"], "CI stayed red");
 }
 
+/// Rows are issues (R-WEB-3): an issue whose latest Run ended and that no
+/// Queue list holds any more shows that Run's status, so failed and lost
+/// issues are under Needs attention (with their controls) and complete
+/// ones under Done, also after a restart. An issue the poll lists again
+/// shows as polled: labels win.
+#[tokio::test]
+async fn an_issue_whose_run_ended_is_a_row_with_the_runs_status() {
+    let gale = launching().await;
+    ready(&gale, "api").await;
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"initial"}'
+if [ "$FAKE_ISSUE" = 7 ]; then
+  report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"failed","note":"CI stayed red"}'
+else
+  report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
+fi
+exit 0
+"#,
+    );
+    eligible(&gale, "api", 7);
+    eligible(&gale, "api", 8);
+    poll(&gale).await;
+    let failed = until_run(&gale, 7, "settled", |r| r["live"] == false).await;
+    until_run(&gale, 8, "settled", |r| r["live"] == false).await;
+    // spindrift moved them off the dispatch label.
+    gale.github.issue(
+        "acme/api",
+        FakeIssue::new(7, "Issue 7").label("agent-failed"),
+    );
+    gale.github
+        .issue("acme/api", FakeIssue::new(8, "Issue 8").closed());
+    poll(&gale).await;
+
+    let rows = |q: &Value| -> Vec<(u64, String)> {
+        q["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["number"].as_u64().unwrap(),
+                    i["status"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(
+        rows(&q),
+        [(7, "failed".to_owned()), (8, "complete".to_owned())],
+        "{q:#}"
+    );
+    let seven = &q["items"][0];
+    assert_eq!(seven["run"], failed["id"]);
+    assert_eq!(seven["reason"], "CI stayed red");
+    assert_eq!(seven["controls"], json!(["retry"]));
+
+    let gale = gale.restart().await;
+    poll(&gale).await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(
+        rows(&q),
+        [(7, "failed".to_owned()), (8, "complete".to_owned())],
+        "{q:#}"
+    );
+
+    // Back on the dispatch label: the poll's status wins.
+    eligible(&gale, "api", 7);
+    poll(&gale).await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(q["items"][0]["status"], "eligible", "{q:#}");
+    assert!(q["items"][0]["run"].is_null(), "{q:#}");
+}
+
 #[tokio::test]
 async fn a_run_that_fails_before_its_box_is_a_startup_failure() {
     let gale = launching().await;

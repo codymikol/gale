@@ -50,7 +50,8 @@ use crate::github::{
     QueryError, Resolved, TouchAsk, Touched,
 };
 use crate::host::{Host, Traces};
-use crate::runs::{self, Filter, Overlay, Run, RunState, Runs};
+use crate::report::SettledState;
+use crate::runs::{self, Control, Filter, Overlay, Run, RunState, Runs};
 use crate::secrets::Secret;
 use crate::spindrift::{self, Labels, Tier};
 use crate::touches;
@@ -111,6 +112,15 @@ pub enum ItemStatus {
     Gating,
     Stopping,
     Cancelling,
+    // The issue's latest Run ended and no Queue list holds it now: its
+    // Run's status (R-WEB-3). `Failed` above doubles as a failed Run's.
+    StartupFailed,
+    Ambiguous,
+    Recoverable,
+    Lost,
+    Complete,
+    Declined,
+    Cancelled,
 }
 
 /// One issue in a Consumer's Queue.
@@ -146,6 +156,9 @@ pub struct Item {
     /// for: it counts towards the automatic recover cap (R-REC-1).
     #[serde(skip)]
     pub failed_recover: bool,
+    /// The controls its ended Run allows (R-RUN-6): Retry, Recover.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<Control>,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -173,8 +186,36 @@ impl Queue {
 
     /// The Queue with each live Run shown on its issue, adding the issue
     /// when the poll no longer lists it (spindrift swapped its label on
-    /// claiming it).
-    fn with_runs(mut self, live: &[Run]) -> Queue {
+    /// claiming it); then a row for each issue whose latest Run ended and
+    /// that no list holds now, with that Run's status (R-WEB-3: rows are
+    /// issues). A listed issue shows as polled: labels win.
+    fn with_runs(mut self, live: &[Run], ended: &[Run]) -> Queue {
+        for run in ended.iter().filter(|r| r.consumer == self.consumer) {
+            if self.items.iter().any(|i| i.number == run.issue)
+                || live.iter().any(|l| l.issue == run.issue)
+            {
+                continue;
+            }
+            let Some(status) = ended_status(run) else {
+                continue;
+            };
+            self.items.push(Item {
+                number: run.issue,
+                title: run.title.clone(),
+                kind: run.kind,
+                status,
+                reason: run.reason.clone().unwrap_or_default(),
+                blockers: Vec::new(),
+                updated_at: run.ended_at.clone().unwrap_or(run.created_at.clone()),
+                run: Some(run.id.clone()),
+                tier: Tier::Normal,
+                position: None,
+                verdict: None,
+                touches: Vec::new(),
+                failed_recover: false,
+                controls: run.controls.clone(),
+            });
+        }
         for run in live.iter().filter(|r| r.consumer == self.consumer) {
             let status = match (run.overlay, run.state) {
                 (Some(Overlay::Stopping), _) => ItemStatus::Stopping,
@@ -200,6 +241,7 @@ impl Queue {
                         verdict: None,
                         touches: Vec::new(),
                         failed_recover: false,
+                        controls: Vec::new(),
                     });
                     self.items.last_mut().expect("just pushed")
                 }
@@ -208,6 +250,7 @@ impl Queue {
             item.reason = run.describe();
             item.blockers.clear();
             item.run = Some(run.id.clone());
+            item.controls.clear();
         }
         self.items.sort_by_key(|i| i.number);
         self
@@ -378,7 +421,10 @@ impl Poller {
             (polled, m.walk.clone())
         };
         polled
-            .with_runs(&self.inner.runs.live_for(consumer))
+            .with_runs(
+                &self.inner.runs.live_for(consumer),
+                &self.inner.runs.ended_for(consumer),
+            )
             .with_walk(&walk)
     }
 
@@ -984,7 +1030,8 @@ impl Poller {
         }
         let live = self.inner.runs.live_for(&queue.consumer);
         let walk = self.inner.memory.lock().unwrap().walk.clone();
-        let shown = queue.with_runs(&live).with_walk(&walk);
+        let ended = self.inner.runs.ended_for(&queue.consumer);
+        let shown = queue.with_runs(&live, &ended).with_walk(&walk);
         self.inner
             .events
             .publish(Kind::Queue, &shown.consumer, &shown);
@@ -1000,6 +1047,21 @@ impl Poller {
             }
         })
     }
+}
+
+/// The row status of an issue whose latest Run ended (R-WEB-3).
+fn ended_status(run: &Run) -> Option<ItemStatus> {
+    Some(match (run.state, run.outcome) {
+        (RunState::Settled, Some(SettledState::Complete)) => ItemStatus::Complete,
+        (RunState::Settled, Some(SettledState::Failed)) => ItemStatus::Failed,
+        (RunState::Settled, Some(SettledState::Recoverable)) => ItemStatus::Recoverable,
+        (RunState::Settled, _) => ItemStatus::Ambiguous,
+        (RunState::Declined, _) => ItemStatus::Declined,
+        (RunState::StartupFailed, _) => ItemStatus::StartupFailed,
+        (RunState::Cancelled, _) => ItemStatus::Cancelled,
+        (RunState::Lost, _) => ItemStatus::Lost,
+        (RunState::Starting | RunState::Running | RunState::Gating, _) => return None,
+    })
 }
 
 /// A failed or in-progress issue gale acts on.
@@ -1265,6 +1327,7 @@ impl Planned {
             verdict: matches!(self.found, Some(Found::Stopped(_))).then_some(Code::RecoverStopped),
             touches: touches::parse(&self.polled.body),
             failed_recover: matches!(self.found, Some(Found::Recover(_))),
+            controls: Vec::new(),
         }
     }
 }

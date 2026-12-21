@@ -267,7 +267,8 @@ async fn a_second_startup_failure_makes_the_consumer_unhealthy_until_resume() {
         vec![DISPATCH.to_owned()]
     );
 
-    // Nothing launches for it, and the Queue says why.
+    // Nothing launches for it, and the Queue says why (#4, labelled, is the
+    // row of its ended Run, not a candidate).
     set_dispatch(&gale.bin, "exit 0\n");
     eligible(&gale, "api", 6);
     poll_and_pass(&gale).await;
@@ -278,7 +279,7 @@ async fn a_second_startup_failure_makes_the_consumer_unhealthy_until_resume() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["verdict"].as_str().unwrap())
+        .filter_map(|i| i["verdict"].as_str())
         .collect();
     assert!(!verdicts.is_empty());
     assert!(verdicts.iter().all(|v| *v == "unhealthy"), "{q:#}");

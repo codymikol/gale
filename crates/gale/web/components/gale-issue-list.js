@@ -15,7 +15,7 @@ const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 
  * the Footprint, the first condition as a sentence, and Pause / Resume. Under each, the issues the state and text filters keep: the
  * number and title, then the status and its reason in words, with the
  * Kind, age and only the controls the status allows on the right
- * (R-RUN-6: Run next, Stop, Cancel, Force kill). A Consumer with no matching issues stays
+ * (R-RUN-6: Run next, Stop, Cancel, Force kill, Retry, Recover). A Consumer with no matching issues stays
  * visible. A header opens `#consumer=<name>`, a row `#issue=<name>/<n>`.
  */
 class GaleIssueList extends GaleElement {
@@ -134,7 +134,6 @@ class GaleIssueList extends GaleElement {
     const href = `#issue=${encodeURIComponent(consumer.name)}/${item.number}`;
     const run = item.run ? store.get('run', item.run) : null;
     const buttons = controlsFor(item, run, run)
-      .filter((c) => c !== 'retry')
       .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}" data-kind="${esc(item.kind)}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
       .join('');
     return `<li><a href="${href}">

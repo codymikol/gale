@@ -521,6 +521,10 @@ pub struct Change {
 /// recovering it on its own (R-REC-1, ADR 0002).
 pub const AUTO_RECOVERS: u32 = 3;
 
+/// How many issues whose latest Run ended each Consumer's Queue shows
+/// (R-WEB-3), the most recent.
+pub const ENDED_ROWS: usize = 100;
+
 /// Declines in a row of one issue that make a Startup failure (R-RUN-4).
 pub const DECLINES: u32 = 3;
 
@@ -568,6 +572,10 @@ struct Inner {
     launching: tokio::sync::Mutex<()>,
     prepares: Prepares,
     changes: broadcast::Sender<Change>,
+    /// Each issue's latest Run once it ended, by (Consumer, issue): the
+    /// rows of issues no Queue list holds any more (R-WEB-3). At most
+    /// [`ENDED_ROWS`] per Consumer, the most recent.
+    ended: Mutex<HashMap<(String, u64), Run>>,
     /// Set once this gale stops: its supervisors let go of their Runs, which
     /// live on for the next gale to adopt.
     stopped: tokio::sync::watch::Sender<bool>,
@@ -615,6 +623,7 @@ impl Runs {
                 launching: tokio::sync::Mutex::new(()),
                 prepares,
                 changes: broadcast::channel(1024).0,
+                ended: Mutex::default(),
                 stopped: tokio::sync::watch::Sender::new(false),
                 credential: None,
             }),
@@ -673,6 +682,22 @@ impl Runs {
     /// Supervises every live Run again (adoption, ADR 0006). A Run that
     /// never got as far as a process is Lost.
     pub async fn start(&self) -> Result<(), StoreError> {
+        let ended: Vec<Run> = self
+            .inner
+            .store
+            .call(|conn| {
+                conn.prepare(&format!(
+                    "SELECT {COLUMNS} FROM runs r WHERE state NOT IN ('starting', 'running', \
+                     'gating') AND id = (SELECT MAX(id) FROM runs r2 \
+                     WHERE r2.consumer = r.consumer AND r2.issue = r.issue) ORDER BY id"
+                ))?
+                .query_map([], from_row)?
+                .collect()
+            })
+            .await?;
+        for run in ended {
+            self.keep_ended(run);
+        }
         let live: Vec<Run> = self
             .inner
             .store
@@ -759,6 +784,42 @@ impl Runs {
             .into_iter()
             .filter(|r| r.consumer == consumer)
             .collect()
+    }
+
+    /// The Consumer's issues whose latest Run ended, with that Run, oldest
+    /// first (R-WEB-3).
+    pub fn ended_for(&self, consumer: &str) -> Vec<Run> {
+        let mut out: Vec<Run> = self
+            .inner
+            .ended
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.consumer == consumer)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Keeps `run` as its issue's latest ended Run, dropping the
+    /// Consumer's oldest past [`ENDED_ROWS`].
+    fn keep_ended(&self, run: Run) {
+        let mut ended = self.inner.ended.lock().unwrap();
+        let consumer = run.consumer.clone();
+        ended.insert((consumer.clone(), run.issue), run);
+        let mut mine: Vec<(String, (String, u64))> = ended
+            .iter()
+            .filter(|((c, _), _)| *c == consumer)
+            .map(|(k, r)| (r.id.clone(), k.clone()))
+            .collect();
+        if mine.len() > ENDED_ROWS {
+            mine.sort();
+            let over = mine.len() - ENDED_ROWS;
+            for (_, key) in mine.into_iter().take(over) {
+                ended.remove(&key);
+            }
+        }
     }
 
     /// The live Runs' Footprints, added up.
@@ -1590,6 +1651,7 @@ impl Runs {
             tracing::error!(run = %id, %err, "could not record a Run's end");
         }
         self.inner.live.lock().unwrap().remove(id);
+        self.keep_ended(run.clone());
         self.inner.resolved.lock().unwrap().remove(id);
         tracing::info!(run = %id, state = run.status, "a Run ended");
         self.publish(&run);

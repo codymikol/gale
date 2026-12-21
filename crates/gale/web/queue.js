@@ -34,6 +34,8 @@ const STATUS_WORDS = {
   touch_gated: 'Touch-gated',
   'touch-gated': 'Touch-gated',
   stranded: 'Stranded',
+  startup_failed: 'Startup failed',
+  'startup-failed': 'Startup failed',
 };
 
 export const statusWord = (status) =>
