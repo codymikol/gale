@@ -20,6 +20,7 @@ pub mod github;
 pub mod glob;
 pub mod host;
 pub mod linux_builder;
+pub mod notices;
 pub mod poll;
 pub mod prepare;
 pub mod report;

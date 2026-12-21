@@ -30,6 +30,7 @@ pub fn router() -> Router<AppState> {
         .route("/status", get(status))
         .route("/events", get(events))
         .route("/activity", get(activity))
+        .route("/notices", get(notices))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/pause", axum::routing::post(pause))
         .route("/resume", axum::routing::post(resume))
@@ -160,4 +161,29 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse().ok());
     state.events.sse(last_seen).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct NoticesQuery {
+    limit: Option<u32>,
+}
+
+/// `GET /api/notices[?limit=]` (R-NOT-1): the most recent Notices, newest
+/// first; 50 unless asked, at most 500.
+async fn notices(
+    State(state): State<AppState>,
+    query: Result<Query<NoticesQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<crate::notices::Snapshot>, ApiError> {
+    let Query(q) =
+        query.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "bad_query", e.body_text()))?;
+    let limit = q
+        .limit
+        .unwrap_or(crate::notices::RECENT)
+        .clamp(1, crate::notices::MAX_PAGE);
+    let notices = state
+        .notices
+        .recent(limit)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(crate::notices::Snapshot { notices }))
 }

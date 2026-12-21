@@ -1,6 +1,8 @@
 import { GaleElement, sheet } from './base.js';
 import { applyTheme } from '../theme.js';
 import { filters } from '../queue.js';
+import { store } from '../store.js';
+import { Notifier, attentionCount, faviconHref, titleText } from '../notices.js';
 
 /**
  * The app root (R-WEB-1, R-WEB-8): the header (with the text filter), the
@@ -34,6 +36,30 @@ class GaleApp extends GaleElement {
   disconnectedCallback() {
     window.removeEventListener('gale-theme', this.onTheme);
     super.disconnectedCallback();
+  }
+
+  subscribe() {
+    // Tab signals (R-NOT-2) and browser notifications (R-NOT-3).
+    const signal = () => this.#signal();
+    this.listen('queue', signal);
+    this.listen('consumer', signal);
+    this.listen('reset', signal);
+    const notifier = new Notifier();
+    this.listen('notices', (snapshot) => notifier.onSnapshot(snapshot));
+  }
+
+  #signal() {
+    const queues = new Map(store.all('queue').map((q) => [q.consumer, q]));
+    const n = attentionCount(store.all('consumer'), queues);
+    document.title = titleText(n);
+    let icon = document.querySelector('link[rel="icon"]');
+    if (!icon) {
+      icon = document.createElement('link');
+      icon.rel = 'icon';
+      document.head.append(icon);
+    }
+    const href = faviconHref(n);
+    if (icon.getAttribute('href') !== href) icon.setAttribute('href', href);
   }
 
   render() {

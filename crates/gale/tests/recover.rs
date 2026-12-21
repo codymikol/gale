@@ -634,3 +634,63 @@ exit 0
     assert_eq!(auto_recover_once(&gale, 43).await, 5);
     assert_eq!(runs(&gale).await[0]["kind"], "recover");
 }
+
+/// The Notices about #`n`, oldest first: `(level, text)`.
+async fn notices_of(gale: &TestGale, n: u64) -> Vec<(String, String)> {
+    let all = get(gale, "/api/notices").await;
+    let prefix = format!("issue=api/{n}");
+    let mut out: Vec<(String, String)> = all["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["subject"].as_str().unwrap().starts_with(&prefix))
+        .map(|x| {
+            (
+                x["level"].as_str().unwrap().to_owned(),
+                x["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+#[tokio::test]
+async fn hitting_the_automatic_recover_cap_raises_one_problem_notice() {
+    let gale = capped(44).await;
+    poll_and_pass(&gale).await;
+    assert_stopped(&gale, 44).await;
+
+    let notices = until(&gale, "/api/notices", "the cap's problem", |v| {
+        v["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["level"] == "problem")
+    })
+    .await;
+    let mine = notices_of(&gale, 44).await;
+    // gale's own recovers failing are news; stopping is the problem.
+    let levels: Vec<&str> = mine.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(
+        levels,
+        ["ending", "ending", "ending", "problem"],
+        "{notices:#}"
+    );
+    assert!(
+        mine[3]
+            .1
+            .contains("Automatic recover stopped after 3 attempts"),
+        "{mine:?}"
+    );
+
+    // Still stopped after another poll and a restart: no repeat.
+    poll_and_pass(&gale).await;
+    let gale = gale.restart().await;
+    fake_podman(&gale.bin);
+    set_dispatch(&gale.bin, RECOVER_FAILS);
+    poll_and_pass(&gale).await;
+    assert_stopped(&gale, 44).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(notices_of(&gale, 44).await.len(), 4);
+}

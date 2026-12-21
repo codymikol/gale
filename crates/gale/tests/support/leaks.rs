@@ -33,6 +33,7 @@ pub const SWEEP: &[&str] = &[
     "/api/consumers",
     "/api/activity?consumer=",
     "/api/runs",
+    "/api/notices",
 ];
 
 /// Directories under the data dir that may hold Secret values on purpose.

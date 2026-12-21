@@ -16,6 +16,7 @@ export const TAB_ELEMENTS = {
   secrets: 'gale-secrets-settings',
   capacity: 'gale-settings-capacity',
   history: 'gale-settings-history',
+  browser: 'gale-browser-settings',
 };
 
 const formStyles = sheet(`
