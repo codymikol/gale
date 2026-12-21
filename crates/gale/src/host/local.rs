@@ -18,11 +18,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
 use super::{
-    Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, Inspected, LOCAL,
-    LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
+    BoxSpec, Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, ImageSpec,
+    Inspected, LOCAL, LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
 };
 use crate::spindrift;
 
+mod image;
 mod run;
 
 pub use run::process_start;
@@ -477,8 +478,24 @@ impl Host for LocalHost {
         Box::pin(self.launch_now(spec))
     }
 
+    fn probe_image(&self, spec: ImageSpec) -> HostFuture<'_, Result<(), HostFailure>> {
+        Box::pin(async move { self.probe_image_now(&spec).await })
+    }
+
+    fn probe_runtime<'a>(&'a self, runtime: &'a str) -> HostFuture<'a, Result<(), HostFailure>> {
+        Box::pin(self.probe_runtime_now(runtime))
+    }
+
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, io::Result<Observed>> {
         Box::pin(async move { self.observe_now(&run, offset) })
+    }
+
+    fn remove_box(&self, spec: BoxSpec) -> HostFuture<'_, Result<(), HostFailure>> {
+        Box::pin(self.remove_box_now(spec))
+    }
+
+    fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, io::Result<()>> {
+        Box::pin(async move { self.remove_run_dir_now(run) })
     }
 
     fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput> {

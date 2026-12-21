@@ -50,7 +50,11 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 7,
-        sql: include_str!("migrations/0007_pause.sql"),
+        sql: include_str!("migrations/0007_logs_pruned.sql"),
+    },
+    Migration {
+        version: 8,
+        sql: include_str!("migrations/0008_pause.sql"),
     },
 ];
 

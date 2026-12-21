@@ -12,7 +12,9 @@
 //!   image tag, bwrap closure paths);
 //! - the `==> image '<tag>' …` lines `spindrift build` prints on OCI;
 //! - the `==> no host Linux builder; building the image inside a … container`
-//!   line, which means the image would come from the working tree.
+//!   line, which means the image would come from the working tree;
+//! - the Box container name and the container CLI each runtime drives, for
+//!   removing a Lost Run's Box (R-REC-3).
 
 use std::fmt;
 use std::path::Path;
@@ -205,6 +207,41 @@ pub fn is_container_fallback(line: &str) -> bool {
         .starts_with("==> no host Linux builder; building the image inside a ")
 }
 
+/// Whether `line`, a `--no-build` Run's last stderr line, is spindrift
+/// finding its Box image missing before it claimed anything (R-SUP-5).
+/// spindrift has no exit code for it, so the text is the contract:
+/// OCI's ``image absent; run `spindrift build` `` and bwrap's
+/// `nix store snapshot not found at <path>; run "launcher build" first`
+/// (or `... at <path> is a directory, not a file; ...`).
+pub fn is_missing_image(line: &str) -> bool {
+    let line = line.trim();
+    line.contains("image absent; run `spindrift build`")
+        || (line.contains("nix store snapshot ")
+            && line.ends_with("; run \"launcher build\" first"))
+}
+
+/// The nix-in-box snapshot spindrift's bwrap runner checks before a
+/// `--no-build` Run (R-SUP-6): `<Clone>/.spindrift/nix-var-snapshot/
+/// <generation>/db.sqlite`.
+pub fn snapshot_db(clone: &Path, generation: &str) -> std::path::PathBuf {
+    clone
+        .join(".spindrift")
+        .join("nix-var-snapshot")
+        .join(generation)
+        .join("db.sqlite")
+}
+
+/// The CLI that answers for an OCI runtime, for probing it; `None` for
+/// bwrap and runtimes gale does not know.
+pub fn runtime_cli(runtime: &str) -> Option<&'static str> {
+    match runtime {
+        "podman" => Some("podman"),
+        "docker" | "rancher" => Some("docker"),
+        "nerdctl" => Some("nerdctl"),
+        _ => None,
+    }
+}
+
 /// A docker-style size (`5g`, `512m`, `1073741824`) in bytes. Empty means
 /// unset.
 pub fn memory_limit(text: &str) -> Result<Option<u64>, String> {
@@ -341,6 +378,29 @@ fn size_flag(bytes: u64) -> String {
         format!("{}m", bytes / MIB)
     } else {
         bytes.to_string()
+    }
+}
+
+/// The name of the Box container a launcher started in `cwd` (already
+/// symlink-resolved) runs issue `issue` in:
+/// `agent-<first 12 hex of sha256(cwd)>-issue-<N>` (spindrift `v0.36.0`+,
+/// `cmd/launcher/internal/dispatch/terminate.go`; pinned in
+/// `tests/adoption.rs`).
+pub fn box_name(cwd: &Path, issue: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(cwd.as_os_str().as_encoded_bytes()));
+    format!("agent-{}-issue-{issue}", &hash[..12])
+}
+
+/// The container CLI spindrift drives for a run input's `RUNTIME`
+/// (`lib/mkHarness.nix`: `rancher` is Rancher Desktop's `nerdctl`); `None`
+/// for bwrap, which has no container, or anything unknown.
+pub fn container_cli(runtime: &str) -> Option<&'static str> {
+    match runtime {
+        "podman" => Some("podman"),
+        "docker" => Some("docker"),
+        "rancher" => Some("nerdctl"),
+        _ => None,
     }
 }
 

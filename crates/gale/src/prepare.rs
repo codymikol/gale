@@ -108,41 +108,12 @@ pub fn load(
     tip: Option<&str>,
 ) -> rusqlite::Result<Revisions> {
     let prepared = conn
-        .prepare_cached(
-            "SELECT sha, release, spindrift_rev, memory_limit_bytes, driver, runtime, \
-             nix_in_box, labels, image_tag, generation, closure_paths, prepared_at, knobs \
+        .prepare_cached(&format!(
+            "SELECT {PREPARED_COLUMNS} \
              FROM revisions WHERE consumer = ?1 AND host = ?2 AND state = 'prepared' \
-             ORDER BY prepared_at DESC LIMIT 1",
-        )?
-        .query_row(params![consumer, host], |row| {
-            let release: String = row.get(1)?;
-            let release = Release::parse(&release);
-            let labels: String = row.get(7)?;
-            let paths: Option<String> = row.get(10)?;
-            let knobs: Option<String> = row.get(12)?;
-            Ok(PreparedRevision {
-                sha: row.get(0)?,
-                release: release.map(|r| r.to_string()).unwrap_or_default(),
-                untested: release.is_some_and(|r| r.support() == Support::Untested),
-                spindrift_rev: row.get(2)?,
-                memory_limit_bytes: row.get::<_, Option<i64>>(3)?.map(|b| b as u64),
-                driver: row.get(4)?,
-                runtime: row.get(5)?,
-                nix_in_box: row.get(6)?,
-                labels: serde_json::from_str(&labels).map_err(json_err)?,
-                image_tag: row.get(8)?,
-                generation: row.get(9)?,
-                closure_paths: match paths {
-                    Some(p) => serde_json::from_str(&p).map_err(json_err)?,
-                    None => Vec::new(),
-                },
-                prepared_at: row.get(11)?,
-                knobs: match knobs {
-                    Some(k) => serde_json::from_str(&k).map_err(json_err)?,
-                    None => Vec::new(),
-                },
-            })
-        })
+             ORDER BY prepared_at DESC LIMIT 1"
+        ))?
+        .query_row(params![consumer, host], prepared_from_row)
         .optional()?;
     let tip = match tip {
         Some(tip) => conn
@@ -169,6 +140,55 @@ pub fn load(
         None => None,
     };
     Ok(Revisions { prepared, tip })
+}
+
+const PREPARED_COLUMNS: &str = "sha, release, spindrift_rev, memory_limit_bytes, driver, \
+     runtime, nix_in_box, labels, image_tag, generation, closure_paths, prepared_at, knobs";
+
+fn prepared_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PreparedRevision> {
+    let release: String = row.get(1)?;
+    let release = Release::parse(&release);
+    let labels: String = row.get(7)?;
+    let paths: Option<String> = row.get(10)?;
+    let knobs: Option<String> = row.get(12)?;
+    Ok(PreparedRevision {
+        sha: row.get(0)?,
+        release: release.map(|r| r.to_string()).unwrap_or_default(),
+        untested: release.is_some_and(|r| r.support() == Support::Untested),
+        spindrift_rev: row.get(2)?,
+        memory_limit_bytes: row.get::<_, Option<i64>>(3)?.map(|b| b as u64),
+        driver: row.get(4)?,
+        runtime: row.get(5)?,
+        nix_in_box: row.get(6)?,
+        labels: serde_json::from_str(&labels).map_err(json_err)?,
+        image_tag: row.get(8)?,
+        generation: row.get(9)?,
+        closure_paths: match paths {
+            Some(p) => serde_json::from_str(&p).map_err(json_err)?,
+            None => Vec::new(),
+        },
+        prepared_at: row.get(11)?,
+        knobs: match knobs {
+            Some(k) => serde_json::from_str(&k).map_err(json_err)?,
+            None => Vec::new(),
+        },
+    })
+}
+
+/// `consumer`'s revision `sha` on `host`, if it is Prepared, inside a
+/// store call.
+pub fn load_prepared(
+    conn: &Connection,
+    consumer: &str,
+    host: &str,
+    sha: &str,
+) -> rusqlite::Result<Option<PreparedRevision>> {
+    conn.prepare_cached(&format!(
+        "SELECT {PREPARED_COLUMNS} FROM revisions \
+         WHERE consumer = ?1 AND host = ?2 AND sha = ?3 AND state = 'prepared'"
+    ))?
+    .query_row(params![consumer, host, sha], prepared_from_row)
+    .optional()
 }
 
 fn json_err(e: serde_json::Error) -> rusqlite::Error {
@@ -198,6 +218,16 @@ struct Queue {
     current: Option<Current>,
     /// Consumers waiting out a backoff, and the revision they retry.
     retrying: HashMap<String, String>,
+    /// Prepared revisions to build again (a Box image went missing), ahead
+    /// of every tip.
+    again: VecDeque<Again>,
+}
+
+/// A Prepared revision to build again, and who waits for the result.
+struct Again {
+    consumer: String,
+    sha: String,
+    waiting: Vec<oneshot::Sender<Result<(), String>>>,
 }
 
 enum Outcome {
@@ -333,10 +363,39 @@ impl Prepares {
         Ok(true)
     }
 
+    /// Prepares `consumer`'s Prepared revision `sha` again, because its Box
+    /// image went missing (R-SUP-5, R-SUP-6): runs only `spindrift build`,
+    /// in the Host's one Prepare slot and ahead of any tip, holding the
+    /// Prepare reservation. Requests for the same revision share one build.
+    /// The revision stays Prepared whatever happens; the error is why the
+    /// build failed, as a sentence part.
+    pub async fn prepare_again(&self, consumer: &str, sha: &str) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut q = self.queue.lock().unwrap();
+            match q
+                .again
+                .iter_mut()
+                .find(|a| a.consumer == consumer && a.sha == sha)
+            {
+                Some(again) => again.waiting.push(tx),
+                None => q.again.push_back(Again {
+                    consumer: consumer.to_owned(),
+                    sha: sha.to_owned(),
+                    waiting: vec![tx],
+                }),
+            }
+        }
+        self.wake.notify_one();
+        rx.await
+            .unwrap_or_else(|_| Err("its Consumer was removed".to_owned()))
+    }
+
     /// Drops everything queued for a removed Consumer and cancels its
     /// Prepare if it is still evaluating.
     pub fn forget(&self, consumer: &str) {
         let mut q = self.queue.lock().unwrap();
+        q.again.retain(|a| a.consumer != consumer);
         q.wanted.remove(consumer);
         q.order.retain(|c| c != consumer);
         q.retrying.remove(consumer);
@@ -408,6 +467,16 @@ impl Prepares {
                 }
                 continue;
             }
+            if let Some(again) = self.next_again() {
+                self.emit(&again.consumer);
+                let result = self.build_again(&again.consumer, &again.sha).await;
+                self.queue.lock().unwrap().current = None;
+                for tx in again.waiting {
+                    let _ = tx.send(result.clone());
+                }
+                self.emit(&again.consumer);
+                continue;
+            }
             let Some((consumer, sha, cancel)) = self.next() else {
                 notified.await;
                 continue;
@@ -431,7 +500,67 @@ impl Prepares {
     /// Whether a Consumer is waiting for the slot.
     fn queued(&self) -> bool {
         let q = self.queue.lock().unwrap();
-        q.order.iter().any(|c| q.wanted.contains_key(c))
+        !q.again.is_empty() || q.order.iter().any(|c| q.wanted.contains_key(c))
+    }
+
+    /// Takes the next revision to build again into the slot.
+    fn next_again(&self) -> Option<Again> {
+        let mut q = self.queue.lock().unwrap();
+        let again = q.again.pop_front()?;
+        q.current = Some(Current {
+            consumer: again.consumer.clone(),
+            sha: again.sha.clone(),
+            phase: Phase::Building,
+            cancel: None,
+        });
+        Some(again)
+    }
+
+    /// `spindrift build` for a Prepared revision whose image went missing.
+    /// A new OCI image tag replaces the recorded one.
+    async fn build_again(&self, consumer: &str, sha: &str) -> Result<(), String> {
+        let host = self.host.name();
+        let (c, s) = (consumer.to_owned(), sha.to_owned());
+        let prepared = self
+            .store
+            .call(move |conn| load_prepared(conn, &c, host, &s))
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "could not read a Prepared revision");
+                "gale could not read the revision".to_owned()
+            })?
+            .ok_or_else(|| "the revision is no longer Prepared".to_owned())?;
+        tracing::info!(%consumer, %sha, "Preparing a revision again: its Box image is missing");
+        let spec = PrepareSpec {
+            consumer: consumer.to_owned(),
+            sha: sha.to_owned(),
+        };
+        let built = self
+            .host
+            .build(spec, prepared.knobs.clone())
+            .await
+            .map_err(|f| f.reason)?;
+        if prepared.runtime != "bwrap"
+            && let Some(tag) = built.image_tag
+            && Some(&tag) != prepared.image_tag.as_ref()
+        {
+            let (c, s) = (consumer.to_owned(), sha.to_owned());
+            let saved = self
+                .store
+                .call(move |conn| {
+                    conn.execute(
+                        "UPDATE revisions SET image_tag = ?1, \
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE consumer = ?2 AND host = ?3 AND sha = ?4",
+                        params![tag, c, host, s],
+                    )
+                })
+                .await;
+            if let Err(err) = saved {
+                tracing::error!(%err, "could not record a rebuilt image tag");
+            }
+        }
+        Ok(())
     }
 
     /// Takes the next queued Consumer into the slot.
