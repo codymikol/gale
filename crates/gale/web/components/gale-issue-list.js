@@ -109,6 +109,7 @@ class GaleIssueList extends GaleElement {
             consumer: b.dataset.consumer,
             issue: Number(b.dataset.issue),
             run: b.dataset.run,
+            kind: b.dataset.kind,
           });
         } catch (err) {
           b.disabled = false;
@@ -134,7 +135,7 @@ class GaleIssueList extends GaleElement {
     const run = item.run ? store.get('run', item.run) : null;
     const buttons = controlsFor(item, run, run)
       .filter((c) => c !== 'retry')
-      .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
+      .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}" data-kind="${esc(item.kind)}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
       .join('');
     return `<li><a href="${href}">
       <span class="mark ${MARK[groupOf(item.status)]}"></span>

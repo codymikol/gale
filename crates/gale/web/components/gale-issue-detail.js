@@ -166,7 +166,8 @@ class GaleIssueDetail extends GaleElement {
   async #control(button, run) {
     button.disabled = true;
     try {
-      await control(button.dataset.control, { consumer: this.consumer, issue: this.issue, run: run?.id });
+      const item = store.get('queue', this.consumer)?.items?.find((i) => i.number === this.issue);
+      await control(button.dataset.control, { consumer: this.consumer, issue: this.issue, run: run?.id, kind: item?.kind });
       this.#error = '';
       this.#actions = await issueActivity(this.consumer, this.issue);
     } catch (err) {

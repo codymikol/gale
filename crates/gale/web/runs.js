@@ -175,7 +175,7 @@ const ONLY_LATEST = ['retry', 'recover'];
  * (if any), `run` the shown Run, `latest` the issue's newest Run.
  */
 export function controlsFor(item, run, latest) {
-  if (item && !item.run && (item.status === 'eligible' || item.status === 'recover')) {
+  if (item && !item.run && ['eligible', 'recover', 'touch_gated'].includes(item.status)) {
     return ['run_next'];
   }
   if (!run) return [];
@@ -186,9 +186,9 @@ export function controlsFor(item, run, latest) {
  * Uses control `which` on `{consumer, issue, run}`. Resolves to gale's
  * snapshot; rejects with gale's message.
  */
-export async function control(which, { consumer, issue, run }) {
+export async function control(which, { consumer, issue, run, kind }) {
   const [path, body] = which === 'run_next'
-    ? [`/api/consumers/${encodeURIComponent(consumer)}/run-next`, { issue }]
+    ? [`/api/consumers/${encodeURIComponent(consumer)}/run-next`, kind ? { issue, kind } : { issue }]
     : [`/api/runs/${encodeURIComponent(run)}/${which.replace('_', '-')}`, undefined];
   const res = await fetch(path, {
     method: 'POST',

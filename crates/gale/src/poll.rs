@@ -70,6 +70,26 @@ pub enum QueueKind {
     Recover,
 }
 
+impl QueueKind {
+    /// The Kind as spindrift's verb and gale's wire word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueKind::Dispatch => "dispatch",
+            QueueKind::Research => "research",
+            QueueKind::Recover => "recover",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<QueueKind> {
+        Some(match text {
+            "dispatch" => QueueKind::Dispatch,
+            "research" => QueueKind::Research,
+            "recover" => QueueKind::Recover,
+            _ => return None,
+        })
+    }
+}
+
 /// A Queue item's status (R-RUN-1), or its live Run's state (R-WEB-3:
 /// rows are issues, and an issue being worked shows its Run). Touch-gated
 /// comes from the admission walk's verdict.

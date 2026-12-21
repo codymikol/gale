@@ -200,22 +200,6 @@ impl RunState {
     }
 }
 
-pub fn kind_str(kind: QueueKind) -> &'static str {
-    match kind {
-        QueueKind::Dispatch => "dispatch",
-        QueueKind::Research => "research",
-        QueueKind::Recover => "recover",
-    }
-}
-
-fn parse_kind(text: &str) -> QueueKind {
-    match text {
-        "research" => QueueKind::Research,
-        "recover" => QueueKind::Recover,
-        _ => QueueKind::Dispatch,
-    }
-}
-
 /// The `run` snapshot (R-API-1) and `GET /api/runs/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Run {
@@ -363,7 +347,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         id: row.get(0)?,
         consumer: row.get(1)?,
         host: row.get(2)?,
-        kind: parse_kind(&row.get::<_, String>(3)?),
+        kind: QueueKind::parse(&row.get::<_, String>(3)?).unwrap_or(QueueKind::Dispatch),
         issue: row.get::<_, i64>(4)? as u64,
         title: row.get(5)?,
         sha: row.get(6)?,
@@ -890,7 +874,7 @@ impl Runs {
                             id,
                             l.consumer,
                             host,
-                            kind_str(l.kind),
+                            l.kind.as_str(),
                             l.issue as i64,
                             l.title,
                             l.prepared.sha,
@@ -925,7 +909,7 @@ impl Runs {
                 what: "launch".into(),
                 detail: format!(
                     "Launched {} of #{} at {}.",
-                    kind_str(launch.kind),
+                    launch.kind.as_str(),
                     launch.issue,
                     short(&launch.prepared.sha)
                 ),
@@ -963,7 +947,7 @@ impl Runs {
     ) -> Result<(), StoreError> {
         let id = run.id.clone();
         let mut args =
-            spindrift::launch_args(kind_str(run.kind), run.issue, prepared.memory_limit_bytes);
+            spindrift::launch_args(run.kind.as_str(), run.issue, prepared.memory_limit_bytes);
         if let Some(file) = refresh_file {
             args.extend(spindrift::refresh_file_args(&file));
         }
