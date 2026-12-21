@@ -212,6 +212,11 @@ async fn add(
             "A repo is GitHub's owner/name, such as acme/api.",
         )
     })?;
+    // An App re-lists its installations first, so a fresh one serves the
+    // clone (R-SEC-5).
+    if let Err(err) = state.credential.relist().await {
+        tracing::error!(%err, "could not re-list the App's installations");
+    }
     let snapshot = state.consumers.add(repo, actor).await?;
     Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
 }

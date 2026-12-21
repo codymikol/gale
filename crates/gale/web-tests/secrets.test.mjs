@@ -144,6 +144,16 @@ test('the Forge credential is the Consumer’s own GH_TOKEN, else the gale-wide 
   assert.equal(secrets.forgeCredential([], []).from, 'none');
 });
 
+test('the App\'s installation goes between the Consumer\'s own GH_TOKEN and the gale-wide one', () => {
+  const ownToken = { name: 'GH_TOKEN', kind: 'value', status: 'ok' };
+  const app = { owner: 'acme', bot: 'gale-bot[bot]' };
+  assert.equal(secrets.forgeCredential([ownToken], [cmd], app).from, 'own');
+  const viaApp = secrets.forgeCredential([own], [cmd], app);
+  assert.equal(viaApp.from, 'app');
+  assert.equal(viaApp.text, 'The GitHub App’s installation for acme: its Runs push as gale-bot[bot].');
+  assert.equal(secrets.forgeCredential([own], [cmd], null).from, 'gale');
+});
+
 test('Settings lists the Consumers that have their own entries', () => {
   const snapshots = [
     { scope: 'gale', entries: [cmd] },

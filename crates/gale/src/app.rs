@@ -13,8 +13,7 @@ use crate::auth::{Guard, LOGIN_PATH, Token};
 use crate::capacity::{self, LocalProbe, MemoryProbe, Meter};
 use crate::config::Config;
 use crate::consumers::{self, Consumers, ConsumersError};
-use crate::credential::Credential;
-use crate::credential::FIRST_START_COMMAND;
+use crate::credential::{self, Credential, FIRST_START_COMMAND};
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
 use crate::github::{self, GitHub};
@@ -103,6 +102,13 @@ pub struct Options {
     /// How the Run controls are timed: the Cancel timeout before Force
     /// kill, and the gap between Cancel's two SIGTERMs.
     pub controls: runs::ControlTiming,
+    /// How old a GitHub App installation token gets before gale mints
+    /// another, and how long a failed mint waits (R-SEC-5).
+    pub remint_after: Duration,
+    pub mint_retry: Duration,
+    /// Whether gale re-mints due installation tokens on its own; `false`
+    /// re-mints only when asked ([`Credential::maintain`]).
+    pub remint: bool,
 }
 
 impl Default for Options {
@@ -119,6 +125,9 @@ impl Default for Options {
             admit: true,
             prune_every: Some(retention::PRUNE_EVERY),
             controls: runs::ControlTiming::default(),
+            remint_after: credential::REMINT_AFTER,
+            mint_retry: credential::MINT_RETRY,
+            remint: true,
         }
     }
 }
@@ -174,6 +183,9 @@ impl App {
             admit,
             prune_every,
             controls,
+            remint_after,
+            mint_retry,
+            remint,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -188,7 +200,8 @@ impl App {
             data_dir.secrets_dir(),
             github.clone(),
             path.clone(),
-        );
+        )
+        .with_timing(remint_after, mint_retry);
         let host: Arc<dyn Host> = Arc::new(LocalHost::new(
             data_dir.repos_dir(),
             data_dir.runs_dir(),
@@ -209,7 +222,8 @@ impl App {
             host.clone(),
             prepares.clone(),
             git_url,
-        );
+        )
+        .with_credential(credential.clone());
         let retention_host = host.clone();
         let runs = Runs::new(
             store.clone(),
@@ -219,7 +233,8 @@ impl App {
             prepares.clone(),
             observe_every,
             controls,
-        );
+        )
+        .with_credential(credential.clone());
         let logs = Logs::new(host, runs.clone(), observe_every);
         let labeller = github.clone();
         let relabeller = github.clone();
@@ -282,6 +297,9 @@ impl App {
         }
         tokio::spawn(remeasure(state.clone()));
         tokio::spawn(follow_credential(state.clone()));
+        if remint {
+            state.credential.start();
+        }
         tokio::spawn(follow_poll(state.clone()));
         if let Some(every) = poll_every {
             state.poller.start(every);

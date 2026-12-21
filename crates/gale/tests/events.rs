@@ -121,7 +121,16 @@ async fn connecting_yields_a_status_snapshot() {
 
     let mut stream = connect(&gale, None).await;
 
-    let first = stream.next_event().await;
+    // Snapshots replay in id order, and `status` may have been republished
+    // after the Secrets (when the Linux builder check finishes), so it need
+    // not come first.
+    let mut first = stream.next_event().await;
+    for _ in 0..20 {
+        if first.event.as_deref() == Some("status") {
+            break;
+        }
+        first = stream.next_event().await;
+    }
     assert_eq!(first.event.as_deref(), Some("status"));
     assert!(first.id.is_some());
     let status = first.json();

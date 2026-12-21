@@ -245,18 +245,27 @@ impl Admission {
                     cap: c.cap,
                     live: inner.runs.live_for(&c.name).len() as u32,
                     secrets_unavailable: !secrets,
+                    touching: inner
+                        .runs
+                        .live_for(&c.name)
+                        .iter()
+                        .filter(|r| walk::gated(r.kind))
+                        .map(|r| (r.issue, inner.poller.touches(&c.name, r.issue)))
+                        .collect(),
                     unhealthy: c.unhealthy,
                 },
             );
             let queue = inner.poller.queue(&c.name);
             let launched = inner.launched.lock().unwrap();
             for item in queue.items {
+                // Touch-gated is the last walk's verdict, not the poll's.
                 let candidate = matches!(
                     (item.kind, item.status),
                     (
                         QueueKind::Dispatch | QueueKind::Research,
                         ItemStatus::Eligible
                     ) | (QueueKind::Recover, ItemStatus::Recover)
+                        | (_, ItemStatus::TouchGated)
                 );
                 if !candidate || item.run.is_some() {
                     continue;
@@ -273,6 +282,7 @@ impl Admission {
                     tier: item.tier,
                     footprint_bytes: footprint,
                     run_next: run_next.contains(&key),
+                    touches: item.touches,
                 });
             }
             revisions.insert(c.name.clone(), (prepared, queue.poll));

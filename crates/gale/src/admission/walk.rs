@@ -12,6 +12,7 @@ use crate::capacity::RESERVE;
 use crate::poll::QueueKind;
 use crate::settings::gib;
 use crate::spindrift::Tier;
+use crate::touches;
 
 /// A candidate's identity: (Consumer, issue).
 pub type Key = (String, u64);
@@ -27,6 +28,10 @@ pub struct Candidate {
     pub footprint_bytes: u64,
     /// The Operator asked for it to go next (R-RUN-6).
     pub run_next: bool,
+    /// Its touch-set: declared `## Touches` and open-PR changed files
+    /// (R-RUN-2).
+    #[serde(skip)]
+    pub touches: Vec<String>,
 }
 
 impl Candidate {
@@ -47,6 +52,9 @@ pub struct ConsumerState {
     pub live: u32,
     /// A Secret its Runs need does not resolve (R-SEC-3).
     pub secrets_unavailable: bool,
+    /// The touch-sets of the issues it is working: live Runs (and
+    /// Stranded issues), by issue number (R-RUN-2).
+    pub touching: Vec<(u64, Vec<String>)>,
     /// Two Startup failures in a row stopped its launches until Resume
     /// (R-RUN-5).
     pub unhealthy: bool,
@@ -88,6 +96,9 @@ pub enum Code {
     Capacity,
     /// Its Consumer's Secrets did not resolve this pass.
     SecretsUnavailable,
+    /// Its touch-set overlaps a live Run's, or a pick's earlier in the
+    /// walk (R-RUN-2).
+    TouchGated,
     /// Its Consumer is Unhealthy (R-RUN-5); Run next does not override it.
     Unhealthy,
     /// A Run exited 5: launches are paused host-wide (R-RUN-5).
@@ -210,6 +221,8 @@ pub fn walk(
         .map_or(0, |c| c.saturating_sub(host.used_bytes));
     let mut held: Option<Held> = None;
     let mut front_seen = false;
+    // The touch-sets of this walk's picks so far.
+    let mut picked: HashMap<String, Vec<(u64, Vec<String>)>> = HashMap::new();
     let mut out = Vec::with_capacity(candidates.len());
     for (i, c) in candidates.into_iter().enumerate() {
         let state = consumers.get(&c.consumer).cloned().unwrap_or_default();
@@ -229,6 +242,8 @@ pub fn walk(
             Verdict::new(Code::ConsumerCap, format!("Consumer cap {running}/{cap}."))
         } else if let Some(block) = &host_block {
             block.clone()
+        } else if let Some(gate) = touch_gate(&c, &state, picked.get(&c.consumer)) {
+            gate
         } else if let Some(h) = &held {
             Verdict::new(
                 Code::BehindHold,
@@ -258,6 +273,12 @@ pub fn walk(
         } else {
             free -= c.footprint_bytes;
             *live.entry(c.consumer.clone()).or_default() += 1;
+            if gated(c.kind) && !c.touches.is_empty() {
+                picked
+                    .entry(c.consumer.clone())
+                    .or_default()
+                    .push((c.issue, c.touches.clone()));
+            }
             Verdict::new(Code::Launch, "Launches now.")
         };
         out.push(Placed {
@@ -279,6 +300,39 @@ pub fn secrets_unavailable() -> Verdict {
         "Secrets unavailable: a Secret its Runs need did not resolve, so its Consumer launches \
          nothing until it does.",
     )
+}
+
+/// Whether a Kind is touch-gated and its touch-set gates others. Research
+/// lands no code, so it is neither (as spindrift skips its own gate for
+/// it).
+pub fn gated(kind: QueueKind) -> bool {
+    kind != QueueKind::Research
+}
+
+/// The touch gate (R-RUN-2): a candidate whose touch-set overlaps that of
+/// an issue its Consumer is working, or of a pick earlier in the walk,
+/// waits. One with no touch-set never collides.
+fn touch_gate(
+    c: &Candidate,
+    state: &ConsumerState,
+    picked: Option<&Vec<(u64, Vec<String>)>>,
+) -> Option<Verdict> {
+    if !gated(c.kind) || c.touches.is_empty() {
+        return None;
+    }
+    state
+        .touching
+        .iter()
+        .chain(picked.into_iter().flatten())
+        .filter(|(issue, _)| *issue != c.issue)
+        .find_map(|(issue, theirs)| {
+            touches::first_overlap(&c.touches, theirs).map(|glob| {
+                Verdict::new(
+                    Code::TouchGated,
+                    format!("Touch-gated: touches {glob} overlap #{issue}."),
+                )
+            })
+        })
 }
 
 /// What stops every launch on the Host, if anything.
@@ -338,6 +392,7 @@ mod tests {
             tier: Tier::Normal,
             footprint_bytes: gib_ * GIB,
             run_next: false,
+            touches: Vec::new(),
         }
     }
 
@@ -575,6 +630,125 @@ mod tests {
             verdicts(&w),
             [("a#1".into(), Code::Held), ("b#2".into(), Code::BehindHold)]
         );
+    }
+
+    fn touching(c: Candidate, globs: &[&str]) -> Candidate {
+        Candidate {
+            touches: globs.iter().map(|g| g.to_string()).collect(),
+            ..c
+        }
+    }
+
+    #[test]
+    fn a_pick_overlapping_a_live_run_is_touch_gated() {
+        let mut consumers = HashMap::new();
+        consumers.insert(
+            "a".to_owned(),
+            ConsumerState {
+                touching: vec![(403, vec!["src/api/handlers.rs".into()])],
+                ..Default::default()
+            },
+        );
+        // Another Consumer's Run never gates: it is another repo.
+        consumers.insert(
+            "b".to_owned(),
+            ConsumerState {
+                touching: vec![(9, vec!["**".into()])],
+                ..Default::default()
+            },
+        );
+        let w = walk(
+            vec![
+                touching(
+                    cand("a", 1, QueueKind::Dispatch, 1),
+                    &["docs/**", "src/api/**"],
+                ),
+                touching(cand("a", 2, QueueKind::Dispatch, 1), &["docs/**"]),
+                cand("a", 3, QueueKind::Dispatch, 1),
+            ],
+            &consumers,
+            &host(10),
+            &Waits::default(),
+        );
+        assert_eq!(
+            verdicts(&w),
+            [
+                ("a#1".into(), Code::TouchGated),
+                ("a#2".into(), Code::Launch),
+                ("a#3".into(), Code::Launch),
+            ]
+        );
+        assert_eq!(
+            w.candidates[0].verdict.sentence,
+            "Touch-gated: touches src/api/** overlap #403."
+        );
+    }
+
+    #[test]
+    fn two_overlapping_picks_never_launch_together() {
+        let mut first = touching(cand("a", 1, QueueKind::Dispatch, 1), &["lib/*.nix"]);
+        first.tier = Tier::High;
+        let w = walk(
+            vec![
+                touching(cand("a", 2, QueueKind::Dispatch, 1), &["lib/env.nix"]),
+                first,
+                // Waits for Capacity, so it is not a pick: it gates nothing.
+                touching(cand("a", 3, QueueKind::Dispatch, 20), &["src/**"]),
+                touching(cand("a", 4, QueueKind::Dispatch, 1), &["src/main.rs"]),
+            ],
+            &HashMap::new(),
+            &host(10),
+            &Waits {
+                hold_wait: Duration::from_secs(600),
+                ..Waits::default()
+            },
+        );
+        assert_eq!(
+            verdicts(&w),
+            [
+                ("a#1".into(), Code::Launch),
+                ("a#2".into(), Code::TouchGated),
+                ("a#3".into(), Code::Capacity),
+                ("a#4".into(), Code::Launch),
+            ]
+        );
+        assert_eq!(
+            w.candidates[1].verdict.sentence,
+            "Touch-gated: touches lib/env.nix overlap #1."
+        );
+    }
+
+    #[test]
+    fn run_next_does_not_override_the_touch_gate_and_research_is_not_gated() {
+        let mut consumers = HashMap::new();
+        consumers.insert(
+            "a".to_owned(),
+            ConsumerState {
+                touching: vec![(7, vec!["src/**".into()])],
+                ..Default::default()
+            },
+        );
+        let mut next = touching(cand("a", 1, QueueKind::Dispatch, 9), &["src/x.rs"]);
+        next.run_next = true;
+        let w = walk(
+            vec![
+                next,
+                touching(cand("a", 2, QueueKind::Research, 1), &["src/x.rs"]),
+                touching(cand("a", 3, QueueKind::Recover, 1), &["src/y.rs"]),
+            ],
+            &consumers,
+            &host(10),
+            &Waits::default(),
+        );
+        assert_eq!(
+            verdicts(&w),
+            [
+                ("a#1".into(), Code::TouchGated),
+                ("a#3".into(), Code::TouchGated),
+                ("a#2".into(), Code::Launch),
+            ]
+        );
+        assert_eq!(w.held, None);
     }
 
     #[test]

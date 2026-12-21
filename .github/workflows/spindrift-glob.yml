@@ -1,0 +1,27 @@
+# Fails when spindrift's internal/glob changes upstream (R-RUN-2, ADR 0011):
+# gale's touch gate ports glob.Overlap and must keep its semantics.
+name: spindrift glob drift
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  pull_request:
+    paths:
+      - crates/gale/src/glob.rs
+      - crates/gale/tests/fixtures/spindrift/glob-*.json
+      - nix/spindrift-glob-drift.sh
+      - .github/workflows/spindrift-glob.yml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare spindrift HEAD's internal/glob with the recorded rev
+        run: nix/spindrift-glob-drift.sh
