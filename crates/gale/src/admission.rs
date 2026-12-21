@@ -293,6 +293,7 @@ impl Admission {
                     footprint_bytes: footprint,
                     run_next: run_next.contains(&key),
                     touches: item.touches,
+                    failed_recover: item.failed_recover,
                 });
             }
             revisions.insert(c.name.clone(), (prepared, queue.poll));
@@ -345,6 +346,7 @@ impl Admission {
                 } else {
                     Actor::Gale
                 },
+                failed_recover: c.failed_recover && !c.run_next,
             };
             match inner.runs.launch(launch).await {
                 Ok(_) => {

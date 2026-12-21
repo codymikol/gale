@@ -169,6 +169,7 @@ pub async fn recover(state: &AppState, id: &str, actor: Actor) -> Result<Run, Co
             footprint_bytes: runs::footprint(&prepared, overhead),
             prepared,
             actor,
+            failed_recover: false,
         })
         .await
         .map_err(|err| match err {

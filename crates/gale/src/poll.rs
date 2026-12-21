@@ -122,6 +122,10 @@ pub struct Item {
     /// open PR's changed files (R-RUN-2).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub touches: Vec<String>,
+    /// A recover of an `agent-failed` issue, not one the trigger label asked
+    /// for: it counts towards the automatic recover cap (R-REC-1).
+    #[serde(skip)]
+    pub failed_recover: bool,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -175,6 +179,7 @@ impl Queue {
                         position: None,
                         verdict: None,
                         touches: Vec::new(),
+                        failed_recover: false,
                     });
                     self.items.last_mut().expect("just pushed")
                 }
@@ -1239,6 +1244,7 @@ impl Planned {
             position: None,
             verdict: matches!(self.found, Some(Found::Stopped(_))).then_some(Code::RecoverStopped),
             touches: touches::parse(&self.polled.body),
+            failed_recover: matches!(self.found, Some(Found::Recover(_))),
         }
     }
 }

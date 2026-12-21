@@ -414,6 +414,9 @@ pub struct Launch {
     pub prepared: PreparedRevision,
     pub footprint_bytes: u64,
     pub actor: Actor,
+    /// gale recovers an `agent-failed` issue on its own: counts towards
+    /// the automatic recover cap (R-REC-1).
+    pub failed_recover: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -861,8 +864,8 @@ impl Runs {
                     conn.query_row(
                         &format!(
                             "INSERT INTO runs (id, consumer, host, kind, issue, title, sha, actor, \
-                             footprint_bytes, state) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting') \
+                             footprint_bytes, state, failed_recover) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10) \
                              RETURNING {COLUMNS}"
                         ),
                         params![
@@ -874,7 +877,8 @@ impl Runs {
                             l.title,
                             l.prepared.sha,
                             l.actor.as_str(),
-                            l.footprint_bytes as i64
+                            l.footprint_bytes as i64,
+                            l.failed_recover
                         ],
                         from_row,
                     )
@@ -1695,7 +1699,8 @@ impl Runs {
         });
     }
 
-    /// The automatic recovers (Actor gale) of the issue since the count last
+    /// The automatic recovers (Actor gale) of the issue as an `agent-failed`
+    /// one (not for the trigger label) since the count last
     /// reset (R-REC-1): since the Operator last acted on it (a Run of
     /// theirs, Retry, Recover or Run next) or a dispatch Run of it settled.
     /// Derived from `runs` and `actions`, so it survives restarts.
@@ -1706,7 +1711,8 @@ impl Runs {
             .call(move |conn| {
                 conn.query_row(
                     "SELECT COUNT(*) FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                     AND kind = 'recover' AND actor = 'gale' AND created_at > COALESCE(( \
+                     AND kind = 'recover' AND actor = 'gale' AND failed_recover = 1 \
+                     AND created_at > COALESCE(( \
                        SELECT MAX(at) FROM ( \
                          SELECT created_at AS at FROM runs WHERE consumer = ?1 AND issue = ?2 \
                            AND (actor = 'operator' OR (kind = 'dispatch' AND state = 'settled')) \
