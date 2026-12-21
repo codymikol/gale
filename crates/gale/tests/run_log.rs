@@ -433,3 +433,30 @@ async fn an_unknown_run_or_a_bad_cursor_is_refused() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(res).await["error"]["code"], "bad_cursor");
 }
+
+#[tokio::test]
+async fn the_issue_panel_and_its_log_are_served() {
+    let gale = TestGale::start().await;
+    let text = |path: &'static str| {
+        let gale = &gale;
+        async move {
+            let res = gale.send_authed(request("GET", path)).await;
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            support::body_text(res).await
+        }
+    };
+    let main = text("/main.js").await;
+    for c in ["gale-issue-detail", "gale-log"] {
+        assert!(
+            main.contains(&format!("./components/{c}.js")),
+            "main.js lacks {c}"
+        );
+    }
+    let panel = text("/components/gale-panel.js").await;
+    assert!(panel.contains("gale-issue-detail"));
+    let detail = text("/components/gale-issue-detail.js").await;
+    assert!(detail.contains("createElement('gale-log')"));
+    let log = text("/components/gale-log.js").await;
+    assert!(log.contains("logStreams.open"), "the one shared log stream");
+    text("/runs.js").await;
+}

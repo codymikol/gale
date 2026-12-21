@@ -14,6 +14,13 @@ export const PANELS = {
     return el;
   },
   add: () => document.createElement('gale-add-consumer'),
+  issue: (route) => {
+    const el = document.createElement('gale-issue-detail');
+    el.setAttribute('consumer', route.consumer);
+    el.setAttribute('issue', String(route.issue));
+    if (route.run) el.setAttribute('run', route.run);
+    return el;
+  },
   consumer: (route) => {
     const el = document.createElement('gale-consumer-detail');
     el.setAttribute('name', route.consumer);

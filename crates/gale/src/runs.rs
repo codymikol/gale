@@ -285,6 +285,8 @@ pub enum RunsError {
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     pub consumer: Option<String>,
+    /// One issue's Runs (of any Consumer, unless `consumer` is given too).
+    pub issue: Option<u64>,
     /// A state or a status word (`settled`, `complete`, `running`…).
     pub state: Option<String>,
     pub kind: Option<String>,
@@ -455,6 +457,10 @@ impl Runs {
                 if let Some(c) = filter.consumer {
                     args.push(c);
                     sql.push_str(&format!(" AND consumer = ?{}", args.len()));
+                }
+                if let Some(n) = filter.issue {
+                    args.push(n.to_string());
+                    sql.push_str(&format!(" AND issue = CAST(?{} AS INTEGER)", args.len()));
                 }
                 if let Some(s) = filter.state {
                     args.push(s);

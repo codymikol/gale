@@ -1,7 +1,7 @@
 //! Runs (R-API-3):
 //!
 //! ```text
-//! GET /api/runs?consumer=&state=&kind=&before=&limit=   {"runs": [run…], "next": cursor|null}, newest first
+//! GET /api/runs?consumer=&issue=&state=&kind=&before=&limit=   {"runs": [run…], "next": cursor|null}, newest first
 //! GET /api/runs/{id}                                    run
 //! GET /api/runs/{id}/log?from=<cursor>                  SSE (R-API-2, see crate::run_log)
 //! ```
@@ -66,10 +66,18 @@ async fn list(
             .ok_or_else(|| bad("limit must be a positive number."))?,
     };
     let pick = |k: &str| query.get(k).filter(|v| !v.is_empty()).cloned();
+    let issue = match pick("issue") {
+        None => None,
+        Some(n) => Some(
+            n.parse::<u64>()
+                .map_err(|_| bad("issue must be an issue number."))?,
+        ),
+    };
     let runs = state
         .runs
         .list(Filter {
             consumer: pick("consumer"),
+            issue,
             state: pick("state"),
             kind: pick("kind"),
             before: pick("before"),
