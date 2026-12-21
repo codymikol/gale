@@ -505,3 +505,132 @@ report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
 
     assert_eq!(row(&gale, 30).await["status"], "running");
 }
+
+/// A recover that fails again, leaving its PR open.
+const RECOVER_FAILS: &str = r#"
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"recover"}'
+report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"failed","note":"relay-failed: again","pr_url":"https://github.com/acme/api/pull/9"}'
+exit 0
+"#;
+
+/// Polls, passes and waits for the `nth` Run of #`n` to end; the number of
+/// Runs of #`n` after that.
+async fn auto_recover_once(gale: &TestGale, n: u64) -> usize {
+    poll_and_pass(gale).await;
+    until(gale, "/api/runs", "every Run ended", |p| {
+        p["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["live"] == false)
+    })
+    .await;
+    runs(gale).await.iter().filter(|r| r["issue"] == n).count()
+}
+
+/// A gale whose #`n` failed with relay-failed and got three automatic
+/// recovers, each failing again.
+async fn capped(n: u64) -> TestGale {
+    let gale = ready().await;
+    set_dispatch(&gale.bin, RECOVER_FAILS);
+    failed_record(&gale, n, "relay-failed", "");
+    issue(&gale, n, &[FAILED], "");
+    for attempt in 1..=3 {
+        assert_eq!(auto_recover_once(&gale, n).await, attempt);
+    }
+    gale
+}
+
+async fn assert_stopped(gale: &TestGale, n: u64) {
+    let item = row(gale, n).await;
+    assert_eq!(item["status"], "failed", "{item:#}");
+    assert_eq!(item["verdict"], "recover_stopped");
+    assert!(
+        item["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Automatic recover stopped after 3 attempts"),
+        "{item:#}"
+    );
+}
+
+#[tokio::test]
+async fn automatic_recover_stops_after_three_attempts_even_across_a_restart() {
+    let gale = capped(40).await;
+
+    assert_eq!(auto_recover_once(&gale, 40).await, 3, "no fourth attempt");
+    assert_stopped(&gale, 40).await;
+    assert!(
+        runs(&gale)
+            .await
+            .iter()
+            .all(|r| r["kind"] == "recover" && r["actor"] == "gale")
+    );
+
+    let gale = gale.restart().await;
+    fake_podman(&gale.bin);
+    set_dispatch(&gale.bin, RECOVER_FAILS);
+    assert_eq!(auto_recover_once(&gale, 40).await, 3);
+    assert_stopped(&gale, 40).await;
+}
+
+#[tokio::test]
+async fn the_operators_recover_still_works_after_the_cap_and_resets_it() {
+    let gale = capped(41).await;
+    poll_and_pass(&gale).await;
+    assert_stopped(&gale, 41).await;
+    let last = runs(&gale).await[0].clone();
+    assert_eq!(last["controls"], json!(["retry", "recover"]));
+
+    let (status, body) = post(
+        &gale,
+        &format!("/api/runs/{}/recover", last["id"].as_str().unwrap()),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+    assert_eq!(body["actor"], "operator");
+    until_run(&gale, 41, "the Operator's recover ended", |r| {
+        r["actor"] == "operator" && r["live"] == false
+    })
+    .await;
+    // The count starts again: gale recovers it on its own once more.
+    assert_eq!(auto_recover_once(&gale, 41).await, 5);
+    assert_eq!(runs(&gale).await[0]["actor"], "gale");
+}
+
+#[tokio::test]
+async fn retry_resets_the_count() {
+    let gale = capped(42).await;
+    let last = runs(&gale).await[0]["id"].as_str().unwrap().to_owned();
+
+    let (status, body) = post(&gale, &format!("/api/runs/{last}/retry")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+    // spindrift fails it again with an unexpected reason.
+    issue(&gale, 42, &[FAILED], "");
+
+    assert_eq!(auto_recover_once(&gale, 42).await, 4);
+}
+
+#[tokio::test]
+async fn a_settled_dispatch_run_resets_the_count() {
+    let gale = capped(43).await;
+    // The Operator re-labels it for dispatch by hand; spindrift works it
+    // and fails it again.
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"initial"}'
+report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"failed","note":"relay-failed: no"}'
+exit 0
+"#,
+    );
+    issue(&gale, 43, &[DISPATCH], "");
+    assert_eq!(auto_recover_once(&gale, 43).await, 4);
+    assert_eq!(runs(&gale).await[0]["kind"], "dispatch");
+    set_dispatch(&gale.bin, RECOVER_FAILS);
+    issue(&gale, 43, &[FAILED], "");
+
+    assert_eq!(auto_recover_once(&gale, 43).await, 5);
+    assert_eq!(runs(&gale).await[0]["kind"], "recover");
+}

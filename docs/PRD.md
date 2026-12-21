@@ -196,7 +196,7 @@ One **Operator**: a developer running spindrift for several repos (their own, th
   - the recover trigger label;
   - `agent-failed` with an *unexpected* reason: `relay-failed`, `fix-relay-failed`, `landing-failed`, `mergeable-unknown`, `rebase-push-retries-exhausted`, the `*-check-error` reasons, and `box-failed` only when an outbox bundle exists.
 
-  Explicit failures are terminal. gale stops once `recover.json` says `gave_up`, and adds no breaker of its own.
+  Explicit failures are terminal. gale stops once `recover.json` says `gave_up`. Because `recover <N>` never writes `recover.json`, gale also stops after three automatic recovers of an `agent-failed` issue in a row, and shows it under Needs attention with the verdict "Automatic recover stopped after 3 attempts". The count is derived from gale's Runs and Actions, so it survives restarts. It resets when the Operator acts on the issue (Recover, Retry, Run next) or a dispatch Run of it settles. The Operator's Recover control works whatever the count ([ADR 0002](adr/0002-gale-owned-terminal-label.md)).
 - **R-REC-2:** For an automatic recover, the Actor is gale.
 - **R-REC-3:** For a Lost Run that gale started, gale removes the leftover Box container and leaves the labels alone.
 - **R-REC-4: Stranded.** An issue spindrift shows as being worked, with no gale Run and a free claim lock, is **Stranded**. gale treats it as locked (it holds its touch-set and blocks its dependents) and shows it under Needs attention.
