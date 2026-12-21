@@ -502,6 +502,10 @@ pub struct Change {
     pub ended: bool,
 }
 
+/// Automatic recovers of one issue in a row after which gale stops
+/// recovering it on its own (R-REC-1, ADR 0002).
+pub const AUTO_RECOVERS: u32 = 3;
+
 /// Declines in a row of one issue that make a Startup failure (R-RUN-4).
 pub const DECLINES: u32 = 3;
 
@@ -1658,6 +1662,32 @@ impl Runs {
             issue: run.issue,
             remove,
         });
+    }
+
+    /// The automatic recovers (Actor gale) of the issue since the count last
+    /// reset (R-REC-1): since the Operator last acted on it (a Run of
+    /// theirs, Retry, Recover or Run next) or a dispatch Run of it settled.
+    /// Derived from `runs` and `actions`, so it survives restarts.
+    pub async fn auto_recovers(&self, consumer: &str, issue: u64) -> Result<u32, StoreError> {
+        let (consumer, issue) = (consumer.to_owned(), issue as i64);
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE consumer = ?1 AND issue = ?2 \
+                     AND kind = 'recover' AND actor = 'gale' AND created_at > COALESCE(( \
+                       SELECT MAX(at) FROM ( \
+                         SELECT created_at AS at FROM runs WHERE consumer = ?1 AND issue = ?2 \
+                           AND (actor = 'operator' OR (kind = 'dispatch' AND state = 'settled')) \
+                         UNION ALL \
+                         SELECT at FROM actions WHERE consumer = ?1 AND issue = ?2 \
+                           AND actor = 'operator' AND what IN ('retry', 'recover', 'run_next') \
+                       )), '')",
+                    params![consumer, issue],
+                    |r| r.get::<_, u32>(0),
+                )
+            })
+            .await
     }
 
     /// Every label swap a Startup failure asks for, as it happens.

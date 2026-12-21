@@ -103,6 +103,9 @@ pub enum Code {
     Unhealthy,
     /// A Run exited 5: launches are paused host-wide (R-RUN-5).
     HostTainted,
+    /// gale stopped recovering the issue on its own after
+    /// [`crate::runs::AUTO_RECOVERS`] attempts (R-REC-1). Not a candidate.
+    RecoverStopped,
 }
 
 /// A candidate's verdict, as a code and a sentence.

@@ -50,7 +50,7 @@ use crate::github::{
     QueryError, Resolved, TouchAsk, Touched,
 };
 use crate::host::{Host, Traces};
-use crate::runs::{Filter, Overlay, Run, RunState, Runs};
+use crate::runs::{self, Filter, Overlay, Run, RunState, Runs};
 use crate::secrets::Secret;
 use crate::spindrift::{self, Labels, Tier};
 use crate::touches;
@@ -83,6 +83,9 @@ pub enum ItemStatus {
     /// spindrift shows it in progress, but nothing holds its claim and gale
     /// did not start it (R-REC-4): treated as locked, left to the Operator.
     Stranded,
+    /// spindrift failed it with an unexpected reason, but gale stopped
+    /// recovering it on its own (R-REC-1): left to the Operator.
+    Failed,
     Starting,
     Running,
     Gating,
@@ -900,8 +903,19 @@ impl Poller {
         let mut out = HashMap::new();
         for (n, t) in asked.into_iter().zip(traces) {
             if failed.contains(&n) {
-                if let Some(why) = recover_reason(&t) {
-                    out.insert(n, Found::Recover(why));
+                let Some(why) = recover_reason(&t) else {
+                    continue;
+                };
+                match self.inner.runs.auto_recovers(consumer, n).await {
+                    Ok(tries) if tries >= runs::AUTO_RECOVERS => {
+                        out.insert(n, Found::Stopped(why));
+                    }
+                    Ok(_) => {
+                        out.insert(n, Found::Recover(why));
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, %consumer, issue = n, "could not count an issue's recovers")
+                    }
                 }
             } else if !t.claimed {
                 out.insert(n, Found::Stranded);
@@ -968,6 +982,9 @@ impl Poller {
 enum Found {
     /// Recovered on its own: the reason, as a sentence.
     Recover(String),
+    /// Would be recovered, but gale stopped after
+    /// [`runs::AUTO_RECOVERS`] attempts: the reason, as a sentence.
+    Stopped(String),
     Stranded,
 }
 
@@ -1078,7 +1095,7 @@ fn plan(
         out.push(Planned {
             issue: (repo.to_owned(), issue.number),
             kind: match f {
-                Found::Recover(_) => QueueKind::Recover,
+                Found::Recover(_) | Found::Stopped(_) => QueueKind::Recover,
                 Found::Stranded => QueueKind::Dispatch,
             },
             polled: issue.clone(),
@@ -1194,6 +1211,13 @@ impl Planned {
             (QueueKind::Recover, _, Some(Found::Recover(why))) => {
                 (ItemStatus::Recover, why.clone())
             }
+            (_, _, Some(Found::Stopped(why))) => (
+                ItemStatus::Failed,
+                format!(
+                    "Automatic recover stopped after {} attempts: {why} Use Recover to try again.",
+                    runs::AUTO_RECOVERS
+                ),
+            ),
             (QueueKind::Recover, _, _) => (
                 ItemStatus::Recover,
                 "The recover trigger label asks gale to adopt its open PR.".to_owned(),
@@ -1213,7 +1237,7 @@ impl Planned {
             updated_at: self.polled.updated_at,
             run: None,
             position: None,
-            verdict: None,
+            verdict: matches!(self.found, Some(Found::Stopped(_))).then_some(Code::RecoverStopped),
             touches: touches::parse(&self.polled.body),
         }
     }
