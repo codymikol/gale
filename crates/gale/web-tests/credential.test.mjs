@@ -3,7 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { sourceText, statusText, changeFor, firstRunStep, RATE_LIMIT_WARNING } =
+const {
+  sourceText, statusText, changeFor, firstRunStep, RATE_LIMIT_WARNING,
+  installationRows, uncoveredOwners, appForge, kindText,
+} =
   await import('../web/credential.js');
 
 const now = Date.parse('2026-12-20T12:00:00Z');
@@ -39,6 +42,57 @@ test('Save changes needs a new Command or a Value', () => {
   assert.deepEqual(changeFor(fromGh, { from: 'command', command: ' op read x ' }), { kind: 'token', command: 'op read x' });
   assert.equal(changeFor(fromGh, { from: 'value', value: '' }), null);
   assert.deepEqual(changeFor(fromGh, { from: 'value', value: 'ghp_x' }), { kind: 'token', value: 'ghp_x' });
+});
+
+const app = {
+  kind: 'app', app_id: 42, from: 'value', value_set_at: '2026-12-20T10:00:00.000Z', status: 'ok',
+  bot: 'gale-bot[bot]',
+  installations: [{ id: 1001, owner: 'acme', token: 'ok', requests_left: 4990 }],
+};
+const consumers = [
+  { name: 'api', repo: 'acme/api' },
+  { name: 'web', repo: 'other/web' },
+  { name: 'site', repo: 'Acme/site' },
+  { name: 'gone', repo: 'acme/gone', removed: true },
+];
+
+test('an App needs its ID, and a key unless it already has one', () => {
+  const draft = (d) => ({ kind: 'app', from: 'value', app_id: '42', value: '', command: '', ...d });
+  // From a Token, the key is required.
+  assert.equal(changeFor(fromGh, draft({})), null);
+  assert.deepEqual(changeFor(fromGh, draft({ value: ' KEY ' })), { kind: 'app', app_id: 42, value: 'KEY' });
+  assert.deepEqual(
+    changeFor(fromGh, draft({ from: 'command', command: 'op read key' })),
+    { kind: 'app', app_id: 42, command: 'op read key' },
+  );
+  assert.equal(changeFor(fromGh, draft({ app_id: 'x', value: 'KEY' })), null);
+  // An App keeps its key when only the ID changes.
+  assert.equal(changeFor(app, draft({})), null);
+  assert.deepEqual(changeFor(app, draft({ app_id: '7' })), { kind: 'app', app_id: 7 });
+  assert.deepEqual(changeFor(app, draft({ value: 'NEW' })), { kind: 'app', app_id: 42, value: 'NEW' });
+  // Back to a Token.
+  assert.deepEqual(changeFor(app, { kind: 'token', from: 'command', command: 'gh auth token' }),
+    { kind: 'token', command: 'gh auth token' });
+});
+
+test('the installations table counts the Consumers each covers', () => {
+  assert.deepEqual(installationRows(app, consumers), [
+    { id: 1001, owner: 'acme', consumers: ['api', 'site'], requestsLeft: 4990, token: 'ok', reason: undefined },
+  ]);
+  assert.deepEqual(uncoveredOwners(app, consumers), [{ owner: 'other', consumers: ['web'] }]);
+  assert.deepEqual(installationRows(fromGh, consumers), []);
+  assert.deepEqual(uncoveredOwners(fromGh, consumers), []);
+  // Not listed yet: nothing is called uncovered.
+  assert.deepEqual(uncoveredOwners({ ...app, installations: undefined }, consumers), []);
+});
+
+test('an App-backed Consumer pushes as the App\'s bot', () => {
+  assert.deepEqual(appForge(app, 'acme/api'), { owner: 'acme', bot: 'gale-bot[bot]' });
+  assert.equal(appForge(app, 'other/web'), null);
+  assert.equal(appForge(fromGh, 'acme/api'), null);
+  assert.equal(kindText(app), 'GitHub App 42');
+  assert.equal(kindText(fromGh), 'Token');
+  assert.equal(kindText(null), 'None');
 });
 
 test('the rate-limit warning says a Token is one shared budget', () => {

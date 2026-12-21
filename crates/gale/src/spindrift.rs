@@ -385,6 +385,17 @@ pub fn launch_args(kind: &str, issue: u64, memory_limit: Option<u64>) -> Vec<Str
     .to_vec()
 }
 
+/// `--gh-token-refresh-file <file>` for an App-backed Run (R-SUP-1,
+/// R-SEC-6): spindrift's launcher re-reads the file before every Connector
+/// request and git operation. A flag, never an env var: spindrift exits 6
+/// on the exported knob.
+pub fn refresh_file_args(file: &std::path::Path) -> [String; 2] {
+    [
+        "--gh-token-refresh-file".to_owned(),
+        file.to_string_lossy().into_owned(),
+    ]
+}
+
 /// A byte count as a docker-style size: `6g`, `1536m`, or plain bytes.
 fn size_flag(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;

@@ -21,6 +21,8 @@ use super::github::TOKEN;
 struct Inner {
     root: PathBuf,
     accepted: HashSet<String>,
+    /// Whether the fake GitHub's installation tokens (`ghs_fake-…`) work.
+    installation_tokens: bool,
     /// Every password sent, in order.
     seen: Vec<String>,
 }
@@ -39,6 +41,7 @@ impl FakeForge {
         let inner = Arc::new(Mutex::new(Inner {
             root: dir.path().to_owned(),
             accepted: HashSet::from([TOKEN.to_owned()]),
+            installation_tokens: false,
             seen: Vec::new(),
         }));
         let app = Router::new()
@@ -148,6 +151,11 @@ impl FakeForge {
         self.inner.lock().unwrap().accepted.insert(token.to_owned());
     }
 
+    /// Accepts every installation token the fake GitHub mints.
+    pub fn accept_installation_tokens(&self) {
+        self.inner.lock().unwrap().installation_tokens = true;
+    }
+
     pub fn reject(&self, token: &str) {
         self.inner.lock().unwrap().accepted.remove(token);
     }
@@ -197,6 +205,7 @@ async fn serve(
             Some(p) => {
                 inner.seen.push(p.clone());
                 inner.accepted.contains(p)
+                    || (inner.installation_tokens && p.starts_with("ghs_fake-"))
             }
             None => false,
         };

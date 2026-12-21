@@ -36,7 +36,9 @@ pub const SWEEP: &[&str] = &[
 ];
 
 /// Directories under the data dir that may hold Secret values on purpose.
-pub const ALLOWED_DIRS: &[&str] = &["secrets"];
+/// `tokens` holds the App's installation tokens for `--gh-token-refresh-file`
+/// (R-SEC-6), the one credential gale writes on purpose.
+pub const ALLOWED_DIRS: &[&str] = &["secrets", "tokens"];
 
 /// Response bodies a `TestGale` has sent.
 #[derive(Default)]

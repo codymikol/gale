@@ -86,6 +86,169 @@ impl GitHub {
     }
 }
 
+/// A GitHub App installation, as `GET /app/installations` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    pub id: u64,
+    /// The account it is installed on: the owner of the repos it serves.
+    pub owner: String,
+}
+
+/// A minted installation token and when it expires (Unix seconds).
+#[derive(Debug, Clone)]
+pub struct Minted {
+    pub token: Secret,
+    pub expires_at: Option<i64>,
+}
+
+/// How many installations one `GET /app/installations` page lists.
+const INSTALLATIONS_PAGE: usize = 100;
+
+impl GitHub {
+    fn app_rest(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        bearer: &str,
+    ) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.api))
+            .bearer_auth(bearer)
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+    }
+
+    /// Sends a REST request; its JSON answer, in words gale wrote on failure.
+    async fn rest_json(&self, req: reqwest::RequestBuilder) -> Result<Value, QueryError> {
+        let res = match req.send().await {
+            Ok(res) => res,
+            Err(e) if e.is_timeout() => {
+                return Err(QueryError::Failed("GitHub did not answer".into()));
+            }
+            Err(_) => return Err(QueryError::Failed("could not reach GitHub".into())),
+        };
+        match res.status() {
+            StatusCode::UNAUTHORIZED => Err(QueryError::Rejected),
+            s if !s.is_success() => Err(QueryError::Failed(format!(
+                "GitHub answered {}",
+                s.as_u16()
+            ))),
+            _ => res
+                .json()
+                .await
+                .map_err(|_| QueryError::Failed("GitHub's answer was not JSON".into())),
+        }
+    }
+
+    /// The App's slug (`GET /app`), so the app can say Runs push as
+    /// `<slug>[bot]`.
+    pub async fn app_slug(&self, jwt: &str) -> Result<String, QueryError> {
+        let doc = self
+            .rest_json(self.app_rest(reqwest::Method::GET, "/app", jwt))
+            .await?;
+        doc["slug"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| QueryError::Failed("GitHub did not name the App".into()))
+    }
+
+    /// The App's installations (`GET /app/installations`, every page).
+    pub async fn installations(&self, jwt: &str) -> Result<Vec<Installation>, QueryError> {
+        let mut out = Vec::new();
+        for page in 1..=50 {
+            let path = format!("/app/installations?per_page={INSTALLATIONS_PAGE}&page={page}");
+            let doc = self
+                .rest_json(self.app_rest(reqwest::Method::GET, &path, jwt))
+                .await?;
+            let list = doc.as_array().cloned().unwrap_or_default();
+            let n = list.len();
+            out.extend(list.iter().filter_map(|i| {
+                Some(Installation {
+                    id: i["id"].as_u64()?,
+                    owner: i["account"]["login"].as_str()?.to_owned(),
+                })
+            }));
+            if n < INSTALLATIONS_PAGE {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Mints a 1-hour token for the installation `id`
+    /// (`POST /app/installations/{id}/access_tokens`).
+    pub async fn mint(&self, jwt: &str, id: u64) -> Result<Minted, QueryError> {
+        let path = format!("/app/installations/{id}/access_tokens");
+        let doc = self
+            .rest_json(self.app_rest(reqwest::Method::POST, &path, jwt))
+            .await?;
+        let token = doc["token"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| QueryError::Failed("GitHub sent no token".into()))?;
+        Ok(Minted {
+            token: Secret::new(token),
+            expires_at: doc["expires_at"].as_str().and_then(parse_rfc3339),
+        })
+    }
+
+    /// The REST requests `token` has left this hour (`GET /rate_limit`,
+    /// which costs none), or `None` when GitHub did not say.
+    pub async fn requests_left(&self, token: &Secret) -> Option<u64> {
+        let doc = self
+            .rest_json(self.app_rest(reqwest::Method::GET, "/rate_limit", token.expose()))
+            .await
+            .ok()?;
+        doc["resources"]["core"]["remaining"]
+            .as_u64()
+            .or_else(|| doc["rate"]["remaining"].as_u64())
+    }
+}
+
+/// A JWT that authenticates as the App `app_id` (RS256, valid ten minutes
+/// from a minute ago, as GitHub asks), signed with its private key `pem`
+/// (PKCS#1 `RSA PRIVATE KEY`, as GitHub hands it out, or PKCS#8). `now` is
+/// Unix seconds. The error is in words gale wrote: never the key.
+pub fn app_jwt(app_id: u64, pem: &str, now: i64) -> Result<String, String> {
+    use base64::Engine;
+    use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    let not_a_key = || "the private key is not an RSA key in PEM form".to_owned();
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|_| not_a_key())?;
+    let pair = RsaKeyPair::from_der(&der)
+        .or_else(|_| RsaKeyPair::from_pkcs8(&der))
+        .map_err(|_| not_a_key())?;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = b64.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = b64.encode(
+        json!({ "iat": now - 60, "exp": now + 9 * 60, "iss": app_id.to_string() }).to_string(),
+    );
+    let signed = format!("{header}.{claims}");
+    let mut sig = vec![0; pair.public().modulus_len()];
+    pair.sign(
+        &RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        signed.as_bytes(),
+        &mut sig,
+    )
+    .map_err(|_| "gale could not sign with the private key".to_owned())?;
+    Ok(format!("{signed}.{}", b64.encode(sig)))
+}
+
+/// Parses RFC 3339 UTC (`2026-12-27T10:23:47Z`) into Unix seconds.
+pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    let text = text.trim().strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let time = time.split('.').next()?;
+    parse_expiration(&format!("{date} {time} UTC"))
+}
+
 /// The most Consumers one `Poll` query asks about (R-POL-1).
 pub const POLL_BATCH: usize = 50;
 

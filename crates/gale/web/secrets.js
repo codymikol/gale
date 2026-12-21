@@ -79,12 +79,16 @@ export function consumerRows(names, ownEntries, galeEntries) {
 
 /**
  * A Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN` Secret, else
- * the gale-wide one, else none. (An App installation goes between the two
- * once the App lands.)
+ * the GitHub App's installation for its owner (`app`, from
+ * `credential.appForge`), else the gale-wide one, else none.
  */
-export function forgeCredential(ownEntries, galeEntries) {
+export function forgeCredential(ownEntries, galeEntries, app = null) {
   const has = (list) => list.some((e) => e.name === 'GH_TOKEN');
   if (has(ownEntries)) return { from: 'own', text: 'Its own GH_TOKEN Secret.' };
+  if (app) {
+    const bot = app.bot ? `: its Runs push as ${app.bot}` : '';
+    return { from: 'app', text: `The GitHub App’s installation for ${app.owner}${bot}.` };
+  }
   if (has(galeEntries)) return { from: 'gale', text: 'The gale-wide GH_TOKEN Secret.' };
   return { from: 'none', text: 'None: gale fetches its Clone anonymously and its Runs get no GH_TOKEN.' };
 }

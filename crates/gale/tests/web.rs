@@ -170,6 +170,12 @@ async fn the_github_tab_and_the_first_run_screen_are_served() {
         "Test",
         "RATE_LIMIT_WARNING",
         "type=\"password\"",
+        // The App (R-WEB-5, AC 14).
+        "value=\"app\"",
+        "Refresh installations",
+        "Requests left this hour",
+        "Owners with no installation",
+        "Runs push as",
     ] {
         assert!(tab.contains(part), "the GitHub tab lacks {part}");
     }
