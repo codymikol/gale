@@ -34,14 +34,26 @@
 //! the saved offset through a [`Tail`], applies the records, and saves the
 //! offset. On startup, [`Runs::start`] supervises every live Run again from
 //! its saved offset, so exit detection is the same before and after a
-//! restart.
+//! restart; [`Runs::stop`] (on the App's drop) makes a stopping gale let
+//! go without ending anything. A Lost Run's leftover Box container is
+//! removed through [`Host::remove_box`] and its labels are left alone
+//! (R-REC-3). A Run whose wrapper pid now belongs to another process (its
+//! start time differs, or the host rebooted) is gone, hence Lost.
+//!
+//! A missing Box image is not the Consumer's fault (R-SUP-5, R-SUP-6): a
+//! Run that exits 1 with an empty report and spindrift's missing-image
+//! text, or whose image a probe before launch (bwrap, recover) does not
+//! find, stays `starting` with no process while gale probes the runtime,
+//! Prepares its pinned revision again ([`Prepares::prepare_again`]) and
+//! launches it again in the same Run directory. A second miss right after
+//! that is a Startup failure.
 //!
 //! Every change is published as a `run` snapshot and announced on
 //! [`Runs::changes`] with the Consumer's name, which app.rs turns into a
 //! Queue republish, a `status` refresh and (when a Run ended) an admission
 //! pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,14 +63,16 @@ use tokio::sync::broadcast;
 
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
-use crate::consumers::{ASSUMED_MEMORY_LIMIT, FORGE_SECRET};
+use crate::consumers::ASSUMED_MEMORY_LIMIT;
 use crate::events::{Events, Kind};
-use crate::host::{Host, HostFailure, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess};
+use crate::host::{
+    BoxSpec, Host, HostFailure, ImageSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess,
+};
 use crate::poll::QueueKind;
-use crate::prepare::PreparedRevision;
+use crate::prepare::{self, PreparedRevision, Prepares};
 use crate::report::{Record, SettledState, Tail};
 use crate::run_log;
-use crate::secrets::{Name, Scope, Secret, Secrets, SecretsError};
+use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::spindrift;
 use crate::store::{Store, StoreError};
 
@@ -172,6 +186,9 @@ pub struct Run {
     pub exit_code: Option<i32>,
     pub created_at: String,
     pub ended_at: Option<String>,
+    /// Whether retention removed the Run's directory (R-PKG-4): its row
+    /// stays, its logs are gone.
+    pub logs_pruned: bool,
     /// Whether a `box` record was seen: spindrift claimed the issue.
     #[serde(skip)]
     pub boxed: bool,
@@ -198,7 +215,10 @@ impl Run {
             .map(|p| format!(" ({p})"))
             .unwrap_or_default();
         match self.state {
-            RunState::Starting => "Starting: spindrift is being launched.".into(),
+            RunState::Starting => self
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Starting: spindrift is being launched.".into()),
             RunState::Running => format!("Running{phase}: spindrift's Box is working on it."),
             RunState::Gating => match &self.pr_url {
                 Some(pr) => format!("Gating: waiting on CI for {pr}."),
@@ -211,7 +231,7 @@ impl Run {
 
 const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
      state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
-     wrapper_start, report_offset, exit_code, created_at, ended_at";
+     wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(9)?;
@@ -251,6 +271,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         exit_code: row.get(21)?,
         created_at: row.get(22)?,
         ended_at: row.get(23)?,
+        logs_pruned: row.get(24)?,
     };
     run.refresh_status();
     Ok(run)
@@ -314,11 +335,19 @@ struct Inner {
     live: Mutex<HashMap<String, Run>>,
     /// The Secret names each live Run was given, dropped from the cache on
     /// an ending that looks like an auth failure (R-SEC-2).
-    resolved: Mutex<HashMap<String, Vec<Name>>>,
+    resolved: Mutex<HashMap<String, Vec<(Scope, Name)>>>,
     /// Held while launching, and while a Consumer is removed, so no Run
     /// starts for a Consumer on its way out.
     launching: tokio::sync::Mutex<()>,
+    prepares: Prepares,
+    /// Live Runs whose revision gale Prepared again for a missing image: a
+    /// second miss is a Startup failure (R-SUP-5). In memory only, so a
+    /// restart in between allows one more re-Prepare.
+    again: Mutex<HashSet<String>>,
     changes: broadcast::Sender<Change>,
+    /// Set once this gale stops: its supervisors let go of their Runs, which
+    /// live on for the next gale to adopt.
+    stopped: tokio::sync::watch::Sender<bool>,
 }
 
 /// Every Run on the `local` Host. Cheap to clone.
@@ -333,6 +362,7 @@ impl Runs {
         events: Events,
         host: Arc<dyn Host>,
         secrets: Secrets,
+        prepares: Prepares,
         observe_every: Duration,
     ) -> Runs {
         Runs {
@@ -345,7 +375,10 @@ impl Runs {
                 live: Mutex::default(),
                 resolved: Mutex::default(),
                 launching: tokio::sync::Mutex::new(()),
+                prepares,
+                again: Mutex::default(),
                 changes: broadcast::channel(1024).0,
+                stopped: tokio::sync::watch::Sender::new(false),
             }),
         }
     }
@@ -389,6 +422,26 @@ impl Runs {
             }
         }
         Ok(())
+    }
+
+    /// Stops supervising, leaving every Run as it is recorded (gale is
+    /// going away; the next start adopts them). Nothing ends a Run after
+    /// this.
+    pub fn stop(&self) {
+        self.inner.stopped.send_replace(true);
+    }
+
+    fn stopped(&self) -> bool {
+        *self.inner.stopped.borrow()
+    }
+
+    /// Sleeps one observation interval; false once stopped.
+    async fn pause(&self) -> bool {
+        let mut stopped = self.inner.stopped.subscribe();
+        tokio::select! {
+            _ = tokio::time::sleep(self.inner.observe_every) => !self.stopped(),
+            _ = stopped.wait_for(|s| *s) => false,
+        }
     }
 
     /// Every change, as it happens.
@@ -491,12 +544,30 @@ impl Runs {
             .collect())
     }
 
+    /// Marks an ended Run's logs pruned (R-PKG-4) and publishes it.
+    pub async fn mark_logs_pruned(&self, id: &str) -> Result<(), RunsError> {
+        let rid = id.to_owned();
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE runs SET logs_pruned = 1, \
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+                    [rid],
+                )
+            })
+            .await?;
+        let run = self.get(id).await?;
+        self.publish(&run);
+        Ok(())
+    }
+
     /// Launches `launch` (R-SUP-1). The caller holds
     /// [`Runs::hold_launches`]. Fails only when a Secret it needs does not
     /// resolve, or on a store error; a Host that cannot launch it ends the
     /// Run `startup_failed`.
     pub async fn launch(&self, launch: Launch) -> Result<Run, RunsError> {
-        let (env, unset, names) = self.resolve(&launch.prepared).await?;
+        let (env, unset, names) = self.resolve(&launch.consumer, &launch.prepared).await?;
         let id = ulid();
         let host = self.inner.host.name();
         let row = {
@@ -558,14 +629,42 @@ impl Runs {
         )
         .await?;
 
+        // Probe before launch (R-SUP-6): spindrift checks nothing before
+        // claiming on bwrap without in-Box Nix, and `recover` builds a
+        // missing image itself.
+        if probes_first(&row, &launch.prepared)
+            && let Err(HostFailure(missing)) = self
+                .inner
+                .host
+                .probe_image(image_spec(&launch.consumer, &launch.prepared))
+                .await
+        {
+            self.relaunch_later(row, missing);
+            return self.get(&id).await;
+        }
+        self.spawn_process(&row, &launch.prepared, env, unset)
+            .await?;
+        self.get(&id).await
+    }
+
+    /// Starts a recorded `starting` Run's spindrift and supervises it; a
+    /// Host that cannot launch it ends the Run `startup_failed`.
+    async fn spawn_process(
+        &self,
+        run: &Run,
+        prepared: &PreparedRevision,
+        env: Vec<(String, Secret)>,
+        unset: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let id = run.id.clone();
         let spec = LaunchSpec {
             run: id.clone(),
-            consumer: launch.consumer.clone(),
-            sha: launch.prepared.sha.clone(),
+            consumer: run.consumer.clone(),
+            sha: prepared.sha.clone(),
             args: spindrift::launch_args(
-                kind_str(launch.kind),
-                launch.issue,
-                launch.prepared.memory_limit_bytes,
+                kind_str(run.kind),
+                run.issue,
+                prepared.memory_limit_bytes,
             ),
             env,
             unset,
@@ -588,8 +687,8 @@ impl Runs {
                 if let Some(run) = self.inner.live.lock().unwrap().get_mut(&id) {
                     run.process = Some(process.clone());
                 }
-                tracing::info!(run = %id, consumer = %launch.consumer, issue = launch.issue, "launched a Run");
-                self.supervise(id.clone(), process, 0);
+                tracing::info!(run = %id, consumer = %run.consumer, issue = run.issue, "launched a Run");
+                self.supervise(id, process, 0);
             }
             Err(HostFailure(why)) => {
                 tracing::warn!(run = %id, reason = %why, "could not launch a Run");
@@ -602,39 +701,207 @@ impl Runs {
                 .await;
             }
         }
-        self.get(&id).await
+        Ok(())
     }
 
-    /// The Run's Secret env (R-SEC-2): the Driver's credential and the
-    /// gale-wide `GH_TOKEN`, each only if it is set; the names to keep out
-    /// of the environment (the knobs, every candidate gale did not resolve,
-    /// and every `<NAME>_CMD`, since gale never uses spindrift's `_CMD`);
-    /// and the names resolved.
+    /// Prepares a `starting` Run's revision again and then launches it, in
+    /// the background: its Box image is missing (R-SUP-5, R-SUP-6).
+    fn relaunch_later(&self, run: Run, missing: String) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(why) = this.prepare_again_and_launch(&run, &missing).await {
+                this.end(&run.id, RunState::StartupFailed, Some(why), None)
+                    .await;
+            }
+        });
+    }
+
+    /// Probes the runtime, re-Prepares the pinned revision, probes again
+    /// where gale probes before a launch, and launches. The error is the
+    /// reason the Run ends `startup_failed`.
+    async fn prepare_again_and_launch(&self, run: &Run, missing: &str) -> Result<(), String> {
+        let sha = short(&run.sha).to_owned();
+        tracing::info!(run = %run.id, %missing, "a Run's Box image is missing: Preparing again");
+        if let Err(err) = actions::record(
+            &self.inner.store,
+            NewAction {
+                actor: Actor::Gale,
+                consumer: Some(run.consumer.clone()),
+                issue: Some(run.issue),
+                run: Some(run.id.clone()),
+                what: "reprepare".into(),
+                detail: format!(
+                    "The Box image of {sha} is missing ({missing}): Preparing it again before \
+                     launching #{}.",
+                    run.issue
+                ),
+            },
+        )
+        .await
+        {
+            tracing::error!(%err, run = %run.id, "could not record an Action");
+        }
+        let prepared = self.prepared(run).await?;
+        if let Err(HostFailure(why)) = self.inner.host.probe_runtime(&prepared.runtime).await {
+            return Err(format!(
+                "Its Box image looked missing, but {} is not answering ({why}), so gale did not \
+                 Prepare {sha} again.",
+                prepared.runtime
+            ));
+        }
+        self.inner
+            .prepares
+            .prepare_again(&run.consumer, &run.sha)
+            .await
+            .map_err(|why| format!("gale could not Prepare {sha} again: {why}"))?;
+        self.inner.again.lock().unwrap().insert(run.id.clone());
+        // The build may have recorded a new image tag.
+        let prepared = self.prepared(run).await?;
+        if probes_first(run, &prepared)
+            && let Err(HostFailure(missing)) = self
+                .inner
+                .host
+                .probe_image(image_spec(&run.consumer, &prepared))
+                .await
+        {
+            return Err(format!(
+                "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
+            ));
+        }
+        let (env, unset, names) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
+            RunsError::SecretsUnavailable(why) => why,
+            other => {
+                tracing::error!(err = %other, run = %run.id, "could not resolve a Run's Secrets");
+                "gale could not resolve the Run's Secrets.".to_owned()
+            }
+        })?;
+        if !self.inner.live.lock().unwrap().contains_key(&run.id) {
+            return Ok(());
+        }
+        self.inner
+            .resolved
+            .lock()
+            .unwrap()
+            .insert(run.id.clone(), names);
+        let current = self.get(&run.id).await.map_err(|err| {
+            tracing::error!(%err, run = %run.id, "could not read a Run");
+            "gale could not read the Run.".to_owned()
+        })?;
+        self.spawn_process(&current, &prepared, env, unset)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, run = %run.id, "could not record a Run");
+                "gale could not record the Run's launch.".to_owned()
+            })
+    }
+
+    /// The Prepared revision a Run is pinned to.
+    async fn prepared(&self, run: &Run) -> Result<PreparedRevision, String> {
+        let (c, s) = (run.consumer.clone(), run.sha.clone());
+        let host = self.inner.host.name();
+        self.inner
+            .store
+            .call(move |conn| prepare::load_prepared(conn, &c, host, &s))
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "could not read a Prepared revision");
+                "gale could not read the Run's revision.".to_owned()
+            })?
+            .ok_or_else(|| format!("Its revision {} is no longer Prepared.", short(&run.sha)))
+    }
+
+    /// Puts a Run whose spindrift found no Box image back to `starting`,
+    /// with no process, and Prepares it again (R-SUP-5).
+    async fn missed_image(&self, id: &str, line: &str) {
+        let updated = {
+            let mut live = self.inner.live.lock().unwrap();
+            let Some(run) = live.get_mut(id) else {
+                return;
+            };
+            run.state = RunState::Starting;
+            run.process = None;
+            run.exit_code = None;
+            run.report_offset = 0;
+            run.reason = Some(format!(
+                "Its Box image is missing: gale is Preparing {} again.",
+                short(&run.sha)
+            ));
+            run.refresh_status();
+            run.clone()
+        };
+        let rid = id.to_owned();
+        let cleared = self
+            .inner
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE runs SET pid = NULL, pid_start = NULL, wrapper_pid = NULL, \
+                     wrapper_start = NULL WHERE id = ?1",
+                    [rid],
+                )
+            })
+            .await;
+        if let Err(err) = cleared {
+            tracing::error!(run = %id, %err, "could not record a Run");
+        }
+        if let Err(err) = self.save(&updated).await {
+            tracing::error!(run = %id, %err, "could not record a Run");
+        }
+        self.publish(&updated);
+        self.announce(&updated, false);
+        self.relaunch_later(updated, line.to_owned());
+    }
+
+    /// Resolves the Secrets a Run of `consumer` needs, without launching
+    /// anything (R-SEC-3): `Err(RunsError::SecretsUnavailable)` when one
+    /// fails. Values that resolve stay cached for the launch.
+    /// `driver` is the Prepared revision's Driver, or `""` when there is
+    /// none yet (then only `GH_TOKEN` is needed).
+    pub async fn check_secrets(&self, consumer: &str, driver: &str) -> Result<(), RunsError> {
+        for wanted in spindrift::needed_secrets(driver) {
+            let name = Name::parse(wanted).expect("a valid name");
+            match self.inner.secrets.resolve_for(consumer, &name).await {
+                Ok(Resolved {
+                    scope,
+                    value: Err(failure),
+                }) => return Err(unavailable(&scope, wanted, &failure)),
+                Ok(_) | Err(SecretsError::NotFound) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The Run's Secret env (R-SEC-2): the Driver's credential and
+    /// `GH_TOKEN` (the Forge credential, R-SEC-6), each from the Consumer's
+    /// own entry or else the gale-wide one, and only if one is set; the
+    /// names to keep out of the environment (the knobs, every candidate
+    /// gale did not resolve, and every `<NAME>_CMD`, since gale never uses
+    /// spindrift's `_CMD`); and the entries resolved.
+    #[allow(clippy::type_complexity)]
     async fn resolve(
         &self,
+        consumer: &str,
         prepared: &PreparedRevision,
-    ) -> Result<(Vec<(String, Secret)>, Vec<String>, Vec<Name>), RunsError> {
+    ) -> Result<(Vec<(String, Secret)>, Vec<String>, Vec<(Scope, Name)>), RunsError> {
         let mut env = Vec::new();
         let mut unset: Vec<String> = prepared.knobs.clone();
         let mut names = Vec::new();
-        let wanted = std::iter::once(FORGE_SECRET).chain(
-            spindrift::driver_credentials(&prepared.driver)
-                .iter()
-                .copied(),
-        );
-        for wanted in wanted {
+        for wanted in spindrift::needed_secrets(&prepared.driver) {
             let name = Name::parse(wanted).expect("a valid name");
             unset.push(format!("{wanted}_CMD"));
-            match self.inner.secrets.resolve(&Scope::Gale, &name).await {
-                Ok(Ok(value)) => {
+            match self.inner.secrets.resolve_for(consumer, &name).await {
+                Ok(Resolved {
+                    scope,
+                    value: Ok(value),
+                }) => {
                     env.push((wanted.to_owned(), value));
-                    names.push(name);
+                    names.push((scope, name));
                 }
-                Ok(Err(failure)) => {
-                    return Err(RunsError::SecretsUnavailable(format!(
-                        "The Secret {wanted} did not resolve: {failure}."
-                    )));
-                }
+                Ok(Resolved {
+                    scope,
+                    value: Err(failure),
+                }) => return Err(unavailable(&scope, wanted, &failure)),
                 Err(SecretsError::NotFound) => unset.push(wanted.to_owned()),
                 Err(err) => return Err(err.into()),
             }
@@ -648,7 +915,7 @@ impl Runs {
             let mut tail = Tail::new(offset);
             // Pass logs named by `box` records, not linked yet (R-SUP-7).
             let mut passes: Vec<String> = Vec::new();
-            loop {
+            while !this.stopped() {
                 let observed = match this
                     .inner
                     .host
@@ -658,10 +925,15 @@ impl Runs {
                     Ok(o) => o,
                     Err(err) => {
                         tracing::warn!(run = %id, %err, "could not look at a Run");
-                        tokio::time::sleep(this.inner.observe_every).await;
+                        if !this.pause().await {
+                            return;
+                        }
                         continue;
                     }
                 };
+                if this.stopped() {
+                    return;
+                }
                 let more = observed.report.len() >= OBSERVE_LIMIT;
                 match this.take(&id, &mut tail, &observed).await {
                     Ok(named) => passes.extend(named),
@@ -689,7 +961,9 @@ impl Runs {
                     .await;
                     return;
                 }
-                tokio::time::sleep(this.inner.observe_every).await;
+                if !this.pause().await {
+                    return;
+                }
             }
         });
     }
@@ -774,7 +1048,31 @@ impl Runs {
             .or(output.stdout.clone())
             .map(|l| format!(": {l}"))
             .unwrap_or_else(|| ".".into());
+        // A missing Box image (R-SUP-5): exit 1, an empty report and
+        // spindrift's text, so nothing was claimed. Once per Run; a second
+        // miss right after Preparing again is a Startup failure.
+        let missed = code == 1
+            && !run.boxed
+            && run.outcome.is_none()
+            && run.report_offset == 0
+            && output
+                .stderr
+                .as_deref()
+                .is_some_and(spindrift::is_missing_image);
+        let again = self.inner.again.lock().unwrap().contains(id);
+        if missed && !again {
+            self.missed_image(id, output.stderr.as_deref().unwrap_or_default())
+                .await;
+            return;
+        }
         let (state, reason) = match run.outcome {
+            None if missed => (
+                RunState::StartupFailed,
+                Some(format!(
+                    "spindrift still found no Box image right after gale Prepared {} again{said}",
+                    short(&run.sha)
+                )),
+            ),
             Some(SettledState::Complete) => (RunState::Settled, None),
             Some(_) => {
                 let recorded = match &run.record_id {
@@ -815,9 +1113,9 @@ impl Runs {
                 .any(|l| looks_like_auth_failure(l))
         {
             let names = self.inner.resolved.lock().unwrap().get(id).cloned();
-            for name in names.unwrap_or_default() {
+            for (scope, name) in names.unwrap_or_default() {
                 tracing::info!(run = %id, secret = %name, "dropping a cached Secret after an auth failure");
-                self.inner.secrets.forget(&Scope::Gale, &name);
+                self.inner.secrets.forget(&scope, &name);
             }
         }
         self.end(id, state, reason, Some(code)).await;
@@ -825,6 +1123,9 @@ impl Runs {
 
     /// Ends a live Run.
     async fn end(&self, id: &str, state: RunState, reason: Option<String>, code: Option<i32>) {
+        if self.stopped() {
+            return;
+        }
         let Some(mut run) = self.inner.live.lock().unwrap().get(id).cloned() else {
             return;
         };
@@ -854,9 +1155,47 @@ impl Runs {
         }
         self.inner.live.lock().unwrap().remove(id);
         self.inner.resolved.lock().unwrap().remove(id);
+        self.inner.again.lock().unwrap().remove(id);
         tracing::info!(run = %id, state = run.status, "a Run ended");
         self.publish(&run);
         self.announce(&run, true);
+        if state == RunState::Lost {
+            self.remove_box(&run).await;
+        }
+    }
+
+    /// Removes the Box container a Lost Run may have left (R-REC-3): its
+    /// name would block the issue's next Box. Labels are left alone.
+    async fn remove_box(&self, run: &Run) {
+        let (consumer, host, sha) = (run.consumer.clone(), run.host.clone(), run.sha.clone());
+        let runtime = self
+            .inner
+            .store
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT runtime FROM revisions WHERE consumer = ?1 AND host = ?2 AND sha = ?3",
+                    [consumer, host, sha],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+            })
+            .await;
+        let runtime = match runtime {
+            Ok(Some(Some(runtime))) => runtime,
+            Ok(_) => return,
+            Err(err) => {
+                tracing::error!(run = %run.id, %err, "could not read a Lost Run's runtime");
+                return;
+            }
+        };
+        let spec = BoxSpec {
+            consumer: run.consumer.clone(),
+            issue: run.issue,
+            runtime,
+        };
+        if let Err(err) = self.inner.host.remove_box(spec).await {
+            tracing::warn!(run = %run.id, %err, "could not remove a Lost Run's Box");
+        }
     }
 
     async fn save(&self, run: &Run) -> Result<(), StoreError> {
@@ -946,6 +1285,15 @@ fn apply(run: &mut Run, record: Record) {
     }
 }
 
+/// Secrets unavailable (R-SEC-3), saying whose entry failed and how.
+fn unavailable(scope: &Scope, wanted: &str, failure: &crate::secrets::Failure) -> RunsError {
+    let whose = match scope {
+        Scope::Gale => "the gale-wide Secret".to_owned(),
+        Scope::Consumer(c) => format!("{c}'s own Secret"),
+    };
+    RunsError::SecretsUnavailable(format!("{whose} {wanted} did not resolve ({failure})"))
+}
+
 /// Whether a Run's last output line looks like a credential was refused,
 /// so the Secrets it was given are resolved afresh next time (R-SEC-2).
 pub fn looks_like_auth_failure(line: &str) -> bool {
@@ -963,6 +1311,23 @@ pub fn looks_like_auth_failure(line: &str) -> bool {
     ]
     .iter()
     .any(|p| l.contains(p))
+}
+
+/// Whether gale checks the Box image before launching `run` (R-SUP-6): on
+/// bwrap, and for every recover Run.
+fn probes_first(run: &Run, prepared: &PreparedRevision) -> bool {
+    prepared.runtime == "bwrap" || run.kind == QueueKind::Recover
+}
+
+fn image_spec(consumer: &str, prepared: &PreparedRevision) -> ImageSpec {
+    ImageSpec {
+        consumer: consumer.to_owned(),
+        runtime: prepared.runtime.clone(),
+        image_tag: prepared.image_tag.clone(),
+        generation: prepared.generation.clone(),
+        nix_in_box: prepared.nix_in_box,
+        closure_paths: prepared.closure_paths.clone(),
+    }
 }
 
 /// The footprint a Prepared revision's Runs take (R-ADM-1).

@@ -136,6 +136,22 @@ pub struct LaunchSpec {
     pub unset: Vec<String>,
 }
 
+/// The Box image or generation a Prepared revision recorded, for
+/// [`Host::probe_image`] (R-SUP-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSpec {
+    pub consumer: String,
+    /// `podman`, `docker`, `nerdctl`, `bwrap`…
+    pub runtime: String,
+    /// The OCI tag.
+    pub image_tag: Option<String>,
+    /// The bwrap generation.
+    pub generation: Option<String>,
+    pub nix_in_box: bool,
+    /// On bwrap without in-Box Nix, the store paths a Box mounts.
+    pub closure_paths: Vec<String>,
+}
+
 /// The processes of a launched Run (ADR 0006): spindrift's, which signals
 /// go to, and its shell wrapper's, which writes `exit_code`. A start time is
 /// `None` when the process was gone before the Host could read it.
@@ -146,6 +162,16 @@ pub struct RunProcess {
     pub pid_start: Option<String>,
     pub wrapper_pid: u32,
     pub wrapper_start: Option<String>,
+}
+
+/// The Box of one issue of a Consumer, for [`Host::remove_box`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxSpec {
+    pub consumer: String,
+    pub issue: u64,
+    /// The Prepared revision's `RUNTIME` (`podman`, `docker`, `rancher`,
+    /// `bwrap`).
+    pub runtime: String,
 }
 
 /// What [`Host::observe`] found in a Run's directory.
@@ -225,9 +251,29 @@ pub trait Host: Send + Sync + 'static {
     /// is known; the Run then lives on without gale.
     fn launch(&self, spec: LaunchSpec) -> HostFuture<'_, Result<RunProcess, HostFailure>>;
 
+    /// Checks that a Prepared revision's Box image is still there (R-SUP-6):
+    /// on bwrap with in-Box Nix its generation's snapshot in the Clone, on
+    /// bwrap without it every closure path, on OCI `image inspect <tag>`.
+    /// What it cannot check (nothing recorded) counts as there. The error
+    /// says what is missing.
+    fn probe_image(&self, spec: ImageSpec) -> HostFuture<'_, Result<(), HostFailure>>;
+
+    /// Checks that an OCI runtime answers (`<cli> info`), so a stopped
+    /// daemon is not taken for a missing image (R-SUP-5). Always fine for
+    /// bwrap.
+    fn probe_runtime<'a>(&'a self, runtime: &'a str) -> HostFuture<'a, Result<(), HostFailure>>;
+
     /// Looks at a Run's directory: its exit status if it exited, the report
     /// from `offset` on, and whether it is gone without one.
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, std::io::Result<Observed>>;
+
+    /// Force-removes the Box container a Run of `spec.issue` started from
+    /// the Consumer's Clone would have left (R-REC-3), if its runtime has
+    /// containers. A missing container is not a failure.
+    fn remove_box(&self, spec: BoxSpec) -> HostFuture<'_, Result<(), HostFailure>>;
+
+    /// Deletes an ended Run's directory, if there is one (R-PKG-4).
+    fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, std::io::Result<()>>;
 
     /// The last lines of a Run's stdout and stderr.
     fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput>;

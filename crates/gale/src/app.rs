@@ -23,6 +23,7 @@ use crate::host::local::LocalHost;
 use crate::linux_builder::{self, LinuxBuilder};
 use crate::poll::{self, Poller};
 use crate::prepare::{self, Prepares};
+use crate::retention::{self, Retention};
 use crate::run_log::Logs;
 use crate::runs::{self, Runs};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
@@ -56,6 +57,8 @@ pub struct AppState {
     pub admission: Admission,
     /// Runs' log streams and their tailers (R-API-2).
     pub logs: Logs,
+    /// Prunes old Run directories (R-PKG-4).
+    pub retention: Retention,
 }
 
 impl AppState {
@@ -92,6 +95,9 @@ pub struct Options {
     /// Whether admission passes run on their own (after polls and Run
     /// endings); `false` runs them only when asked ([`Admission::pass`]).
     pub admit: bool,
+    /// How often gale prunes old Run directories; `None` prunes only when
+    /// asked ([`Retention::prune`]).
+    pub prune_every: Option<Duration>,
 }
 
 impl Default for Options {
@@ -106,6 +112,7 @@ impl Default for Options {
             builder_recheck: linux_builder::RECHECK_EVERY,
             observe_every: runs::OBSERVE_EVERY,
             admit: true,
+            prune_every: Some(retention::PRUNE_EVERY),
         }
     }
 }
@@ -117,6 +124,14 @@ pub struct App {
     guard: Guard,
     state: AppState,
     first_start: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// A stopping gale lets go of its Runs, which outlive it (NF-3): nothing it
+/// still has running may end one the next start will adopt.
+impl Drop for App {
+    fn drop(&mut self) {
+        self.state.runs.stop();
+    }
 }
 
 impl App {
@@ -151,6 +166,7 @@ impl App {
             builder_recheck,
             observe_every,
             admit,
+            prune_every,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -187,11 +203,13 @@ impl App {
             prepares.clone(),
             git_url,
         );
+        let retention_host = host.clone();
         let runs = Runs::new(
             store.clone(),
             events.clone(),
             host.clone(),
             secrets.clone(),
+            prepares.clone(),
             observe_every,
         );
         let logs = Logs::new(host, runs.clone(), observe_every);
@@ -212,8 +230,10 @@ impl App {
             runs.clone(),
             linux_builder.clone(),
         );
+        let retention = Retention::new(store.clone(), runs.clone(), retention_host);
         let state = AppState {
             logs,
+            retention,
             runs,
             admission,
             poller,
@@ -236,9 +256,13 @@ impl App {
         state.consumers.start().await?;
         tokio::spawn(follow_runs(state.clone(), state.runs.changes()));
         tokio::spawn(follow_polls(state.clone()));
+        tokio::spawn(follow_admission(state.clone()));
         state.runs.start().await?;
         if admit {
             state.admission.start();
+        }
+        if let Some(every) = prune_every {
+            state.retention.start(every);
         }
         tokio::spawn(remeasure(state.clone()));
         tokio::spawn(follow_credential(state.clone()));
@@ -424,6 +448,25 @@ async fn follow_polls(state: AppState) {
     let mut polls = state.poller.polls();
     while polls.changed().await.is_ok() {
         state.admission.kick();
+    }
+}
+
+/// After every admission pass, publishes every Queue (R-ADM-6: positions
+/// and verdicts) and `status` (the split and the candidates).
+async fn follow_admission(state: AppState) {
+    let mut passes = state.admission.changes();
+    while passes.changed().await.is_ok() {
+        match state.consumers.list().await {
+            Ok(all) => {
+                for c in all {
+                    state.poller.republish(&c.name).await;
+                }
+            }
+            Err(err) => tracing::error!(%err, "could not list Consumers"),
+        }
+        if let Err(err) = state.refresh_status().await {
+            tracing::error!(%err, "could not publish status");
+        }
     }
 }
 

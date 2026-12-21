@@ -1,0 +1,1 @@
+nix store snapshot not found at /home/op/.gale/repos/api/.spindrift/nix-var-snapshot/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-agent-closure/db.sqlite; run "launcher build" first

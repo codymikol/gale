@@ -1,7 +1,7 @@
 //! **Secrets** (R-SEC-1 to R-SEC-4, ADR 0005).
 //!
 //! A Secret is a spindrift secret name (`GH_TOKEN`, `ANTHROPIC_API_KEY`…)
-//! set for a [`Scope`]: gale-wide, or (later) for one Consumer. Each entry is
+//! set for a [`Scope`]: gale-wide, or for one Consumer, whose entry wins. Each entry is
 //! a **Command**, stored in SQLite with the rest of the config, or a
 //! **Value**, kept only in a `0600` file under `<data-dir>/secrets/`.
 //!
@@ -197,6 +197,14 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
 }
 
+/// What [`Secrets::resolve_for`] found: the scope whose entry applied, and
+/// how it resolved.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub scope: Scope,
+    pub value: Result<Secret, Failure>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
     #[error("no such Secret")]
@@ -255,10 +263,39 @@ impl Secrets {
         }
     }
 
-    /// Publishes the snapshot of every scope that has one (the gale-wide
-    /// one always, even when empty).
+    /// Publishes the snapshot of every scope that has one: the gale-wide
+    /// one always, even when empty, and each Consumer's with entries.
     pub async fn publish_all(&self) -> Result<(), SecretsError> {
-        self.publish(&Scope::Gale).await
+        self.publish(&Scope::Gale).await?;
+        let keys: Vec<String> = self
+            .store
+            .call(|conn| {
+                conn.prepare("SELECT DISTINCT scope FROM secrets ORDER BY scope")?
+                    .query_map([], |r| r.get(0))?
+                    .collect()
+            })
+            .await?;
+        for key in keys {
+            if let Some(name) = key.strip_prefix("consumer:") {
+                self.publish(&Scope::Consumer(name.to_owned())).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The Consumer's value of `name` (R-SEC-1): its own entry when it has
+    /// one, which wins even when it fails, else the gale-wide entry.
+    /// `Err(SecretsError::NotFound)` when neither exists.
+    pub async fn resolve_for(&self, consumer: &str, name: &Name) -> Result<Resolved, SecretsError> {
+        let own = Scope::Consumer(consumer.to_owned());
+        for scope in [own, Scope::Gale] {
+            match self.resolve(&scope, name).await {
+                Ok(value) => return Ok(Resolved { scope, value }),
+                Err(SecretsError::NotFound) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(SecretsError::NotFound)
     }
 
     /// The same Secrets with another Command timeout (for tests).

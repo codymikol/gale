@@ -10,6 +10,7 @@ import './components/gale-add-consumer.js';
 import './components/gale-consumer-detail.js';
 import './components/gale-log.js';
 import './components/gale-issue-detail.js';
+import './components/gale-capacity-detail.js';
 import './components/gale-settings.js';
 import './components/gale-panel.js';
 import './components/gale-app.js';

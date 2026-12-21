@@ -21,8 +21,8 @@
 //!
 //! Poll results live in memory only (R-POL-4): each Consumer's [`Queue`]
 //! is published whole on the state stream and served by
-//! `GET /api/consumers/{name}/queue`. Admission (position and verdict) adds
-//! to it later.
+//! `GET /api/consumers/{name}/queue`, with each candidate's position and
+//! verdict from the last admission walk.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::admission::walk::{Code, Key, Verdict, Walk};
 use crate::blockers::{self, Ref};
 use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
 use crate::credential::Credential;
@@ -43,7 +44,7 @@ use crate::github::{
 };
 use crate::runs::{Run, RunState, Runs};
 use crate::secrets::Secret;
-use crate::spindrift::Labels;
+use crate::spindrift::{Labels, Tier};
 
 /// How often gale polls (R-POL-1).
 pub const EVERY: Duration = Duration::from_secs(60);
@@ -89,6 +90,16 @@ pub struct Item {
     /// The live Run working it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// spindrift's Dispatch priority tier, from its priority labels.
+    pub tier: Tier,
+    /// Its place in the last admission walk, while it is a candidate
+    /// (R-ADM-4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+    /// Why it did or did not launch in that walk; its sentence is the
+    /// item's `reason`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Code>,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -136,6 +147,9 @@ impl Queue {
                         blockers: Vec::new(),
                         updated_at: run.created_at.clone(),
                         run: None,
+                        tier: Tier::Normal,
+                        position: None,
+                        verdict: None,
                     });
                     self.items.last_mut().expect("just pushed")
                 }
@@ -146,6 +160,22 @@ impl Queue {
             item.run = Some(run.id.clone());
         }
         self.items.sort_by_key(|i| i.number);
+        self
+    }
+
+    /// The Queue with each candidate's position and verdict from the last
+    /// admission walk; a waiting item's reason is its verdict.
+    fn with_walk(mut self, walk: &HashMap<Key, (u32, Verdict)>) -> Queue {
+        for item in self.items.iter_mut().filter(|i| i.run.is_none()) {
+            let key = (self.consumer.clone(), item.number);
+            if let Some((position, verdict)) = walk.get(&key) {
+                item.position = Some(*position);
+                item.verdict = Some(verdict.code);
+                if verdict.code != Code::Launch {
+                    item.reason = verdict.sentence.clone();
+                }
+            }
+        }
         self
     }
 }
@@ -182,6 +212,8 @@ struct Memory {
     next_recheck: Option<Instant>,
     /// Queues published so far, numbering each one's poll.
     polls: u64,
+    /// Each candidate's position and verdict in the last admission walk.
+    walk: HashMap<Key, (u32, Verdict)>,
 }
 
 struct Inner {
@@ -240,6 +272,7 @@ impl Poller {
                     closed: HashSet::new(),
                     next_recheck: None,
                     polls: 0,
+                    walk: HashMap::new(),
                 }),
                 changed: watch::channel(0).0,
                 polled: watch::channel(0).0,
@@ -272,18 +305,31 @@ impl Poller {
         self.inner.memory.lock().unwrap().next_recheck = None;
     }
 
-    /// The Consumer's Queue as last polled, with its live Runs shown.
+    /// The Consumer's Queue as last polled, with its live Runs and the
+    /// last admission walk shown.
     pub fn queue(&self, consumer: &str) -> Queue {
-        let polled = self
-            .inner
-            .memory
-            .lock()
-            .unwrap()
-            .queues
-            .get(consumer)
-            .cloned()
-            .unwrap_or_else(|| Queue::empty(consumer));
-        polled.with_runs(&self.inner.runs.live_for(consumer))
+        let (polled, walk) = {
+            let m = self.inner.memory.lock().unwrap();
+            let polled = m
+                .queues
+                .get(consumer)
+                .cloned()
+                .unwrap_or_else(|| Queue::empty(consumer));
+            (polled, m.walk.clone())
+        };
+        polled
+            .with_runs(&self.inner.runs.live_for(consumer))
+            .with_walk(&walk)
+    }
+
+    /// Keeps the admission walk's positions and verdicts for the Queues
+    /// (R-ADM-4); the caller republishes them.
+    pub fn set_walk(&self, walk: &Walk) {
+        self.inner.memory.lock().unwrap().walk = walk
+            .candidates
+            .iter()
+            .map(|p| (p.candidate.key(), (p.position, p.verdict.clone())))
+            .collect();
     }
 
     /// Publishes the Consumer's Queue again, as its live Runs changed.
@@ -639,7 +685,8 @@ impl Poller {
             m.queues.insert(queue.consumer.clone(), queue.clone());
         }
         let live = self.inner.runs.live_for(&queue.consumer);
-        let shown = queue.with_runs(&live);
+        let walk = self.inner.memory.lock().unwrap().walk.clone();
+        let shown = queue.with_runs(&live).with_walk(&walk);
         self.inner
             .events
             .publish(Kind::Queue, &shown.consumer, &shown);
@@ -827,8 +874,11 @@ impl Planned {
             status,
             reason,
             blockers,
+            tier: Tier::of(&self.polled.labels),
             updated_at: self.polled.updated_at,
             run: None,
+            position: None,
+            verdict: None,
         }
     }
 }

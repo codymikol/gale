@@ -102,6 +102,13 @@ impl TestGale {
     /// Stops this gale and boots another on the same data dir. Responses
     /// recorded so far are kept for the NF-4 check.
     pub async fn restart(self) -> TestGale {
+        self.restart_after(async |_| {}).await
+    }
+
+    /// [`TestGale::restart`], calling `while_down` with gale's data dir
+    /// (`<tempdir>/.gale`) once this gale has stopped and before the next
+    /// one boots.
+    pub async fn restart_after(self, while_down: impl AsyncFnOnce(&std::path::Path)) -> TestGale {
         let TestGale {
             app,
             data_dir,
@@ -110,7 +117,9 @@ impl TestGale {
             forge,
             ..
         } = self;
+        let root = app.data_dir().root().to_owned();
         drop(app);
+        while_down(&root).await;
         TestGale::start_on(data_dir, responses, github, forge, podman_32_gib()).await
     }
 
@@ -146,6 +155,8 @@ impl TestGale {
             // Tests that launch Runs turn it on (`start_tuned`), so a poll
             // elsewhere never starts one.
             admit: false,
+            // Tests prune when they ask (`state.retention.prune()`).
+            prune_every: None,
             ..Options::default()
         };
         tune(&bin, &mut options);

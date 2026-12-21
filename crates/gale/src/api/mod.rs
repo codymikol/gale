@@ -31,6 +31,8 @@ pub fn router() -> Router<AppState> {
         .route("/events", get(events))
         .route("/activity", get(activity))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/pause", axum::routing::post(pause))
+        .route("/resume", axum::routing::post(resume))
         .merge(consumers::router())
         .merge(secrets::router())
         .merge(credential::router())
@@ -71,6 +73,7 @@ async fn put_settings(
         .map_err(ApiError::internal)?;
     if changed {
         state.refresh_status().await.map_err(ApiError::internal)?;
+        state.admission.kick();
         // A Consumer's Footprint includes the per-Run overhead.
         for consumer in state.consumers.list().await? {
             state
@@ -79,6 +82,36 @@ async fn put_settings(
         }
     }
     Ok(Json(saved))
+}
+
+/// `POST /api/pause` (G-2): nothing new launches until Resume.
+async fn pause(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Response, ApiError> {
+    set_paused(state, actor, true).await
+}
+
+/// `POST /api/resume` (G-2).
+async fn resume(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Response, ApiError> {
+    set_paused(state, actor, false).await
+}
+
+/// Pauses or Resumes all of gale: an Action, then `status` and a pass.
+/// Answers `202` with the `status` snapshot.
+async fn set_paused(state: AppState, actor: Actor, paused: bool) -> Result<Response, ApiError> {
+    let changed = settings::set_paused(&state.store, paused, actor)
+        .await
+        .map_err(ApiError::internal)?;
+    if changed {
+        state.refresh_status().await.map_err(ApiError::internal)?;
+        state.admission.kick();
+    }
+    let status = Status::current(&state).await.map_err(ApiError::internal)?;
+    Ok((StatusCode::ACCEPTED, Json(status)).into_response())
 }
 
 #[derive(Debug, Serialize)]

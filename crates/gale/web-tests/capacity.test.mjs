@@ -151,3 +151,62 @@ test('Save changes is only worth pressing when something changed', () => {
   assert.equal(isChanged(defaults, { retention: 'x' }), true);
   assert.ok(FIELDS.capacity.label);
 });
+
+const { splitRows, candidateFacts } = await import('../web/capacity.js');
+
+test('the #capacity split names each live Run, the Prepare, the hold and what is free', () => {
+  const h = host({
+    capacity_bytes: 31 * GIB,
+    used_bytes: 24 * GIB,
+    runs: [{ run: '01J', consumer: 'api', issue: 12, footprint_bytes: 7 * GIB }],
+    prepare: { consumer: 'web', sha: 'abc', reservation_bytes: 2 * GIB },
+    held: { consumer: 'big', issue: 5, bytes: 15 * GIB },
+  });
+  assert.deepEqual(splitRows(h), [
+    { label: 'api#12 (Run 01J)', bytes: 7 * GIB },
+    { label: 'Prepare reservation (web)', bytes: 2 * GIB },
+    { label: 'Held for big#5', bytes: 15 * GIB },
+    { label: 'Free', bytes: 7 * GIB },
+  ]);
+  assert.deepEqual(splitRows(host({ capacity_bytes: 10 * GIB, used_bytes: 14 * GIB })), [
+    { label: 'Over-committed', bytes: 4 * GIB },
+  ]);
+});
+
+test('a candidate shows its Kind, tier and Footprint', () => {
+  assert.equal(
+    candidateFacts({ kind: 'research', tier: 'low', footprint_bytes: 7 * GIB }),
+    'research · low · 7 GiB',
+  );
+  assert.equal(
+    candidateFacts({ kind: 'dispatch', tier: 'normal', footprint_bytes: 9.5 * GIB, run_next: true }),
+    'dispatch · normal · 9.5 GiB · Run next',
+  );
+});
+
+test('gale-capacity-detail lists the split, the candidates in walk order and Pause all', async () => {
+  await import('../web/components/gale-capacity-detail.js');
+  const { GaleCapacityDetail } = await import('../web/components/gale-capacity-detail.js');
+  const el = new GaleCapacityDetail();
+  el.connectedCallback();
+  const es = FakeEventSource.all.at(-1);
+  const candidates = [
+    {
+      position: 1, consumer: 'api', issue: 4, title: 'Fix it', kind: 'dispatch', tier: 'high',
+      footprint_bytes: 7 * GIB, run_next: false,
+      verdict: { code: 'capacity', sentence: 'Waits for Capacity: needs 7 GiB, 3 GiB free.' },
+    },
+  ];
+  es.emit('status', { version: '0', schema: 7, paused: false, hosts: [host({ used_bytes: 28 * GIB, candidates })] }, '10');
+  const html = el.shadowRoot.innerHTML;
+  assert.match(html, /Free/);
+  assert.match(html, /api#4/);
+  assert.match(html, /Waits for Capacity: needs 7 GiB, 3 GiB free\./);
+  assert.match(html, /dispatch · high · 7 GiB/);
+  assert.match(html, /Pause all/);
+
+  es.emit('status', { version: '0', schema: 7, paused: true, hosts: [host({ candidates: [] })] }, '11');
+  assert.match(el.shadowRoot.innerHTML, /Resume all/);
+  assert.match(el.shadowRoot.innerHTML, /No candidates/);
+  el.disconnectedCallback();
+});

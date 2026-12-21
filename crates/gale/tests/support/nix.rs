@@ -18,6 +18,12 @@
 //!
 //! The Linux builder check fails while `<bin>/no-linux-builder` exists.
 //!
+//! `spindrift build` leaves `<bin>/image-<sha>` behind, standing in for the
+//! Box image it loads; a launched Run's script sees the sha as `$FAKE_REV`.
+//! When the revision has `.fake/snapshot` (a bwrap generation), it also
+//! writes the nix-in-box snapshot spindrift v0.39.1 keeps in the Clone,
+//! `.spindrift/nix-var-snapshot/<generation>/db.sqlite`.
+//!
 //! A step can be held: `.fake/hold-<what>` names a file in `<bin>`, and the
 //! fake waits while that file exists.
 
@@ -40,14 +46,14 @@ case "$*" in
     exit 0 ;;
 esac
 case "$*" in
-  *" run "*"-- dispatch "*)
-    issue=$(printf '%s\n' "$*" | sed -n 's/.*-- dispatch \([0-9]*\).*/\1/p')
+  *" run "*"-- dispatch "*|*" run "*"-- research "*|*" run "*"-- recover "*)
+    issue=$(printf '%s\n' "$*" | sed -n 's/.*-- [a-z]* \([0-9]*\).*/\1/p')
     printf 'launch %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$bin/nix.log"
     fd3=not-pipe; [ -p /dev/fd/3 ] && fd3=pipe
     printf 'launch-env %s cwd=%s fd3=%s report_fd=%s gh_token=%s max_parallel=%s gh_token_cmd=%s\n' \
       "$issue" "$PWD" "$fd3" "${SPINDRIFT_REPORT_FD:-}" "${GH_TOKEN:+set}" "${MAX_PARALLEL:-unset}" \
       "${GH_TOKEN_CMD:-unset}" >> "$bin/nix.log"
-    export FAKE_BIN="$bin" FAKE_ISSUE="$issue"
+    export FAKE_BIN="$bin" FAKE_ISSUE="$issue" FAKE_REV="$rev"
     if [ -f "$bin/dispatch" ]; then exec /bin/sh "$bin/dispatch" "$@"; fi
     printf '{"event":"box","issue":"%s","phase":"initial","record_id":"r-%s"}\n' "$issue" "$issue" >&3
     printf '{"event":"settled","issue":"%s","state":"complete","record_id":"r-%s"}\n' "$issue" "$issue" >&3
@@ -74,7 +80,15 @@ case $what in
   build)
     show build.out
     if [ -n "$(show hang)" ]; then while :; do sleep 0.02; done; fi
-    code=$(show build.exit); code=${code:-0} ;;
+    code=$(show build.exit); code=${code:-0}
+    if [ "$code" = 0 ]; then
+      : > "$bin/image-$rev"
+      snap=$(show snapshot)
+      if [ -n "$snap" ]; then
+        mkdir -p ".spindrift/nix-var-snapshot/$snap"
+        : > ".spindrift/nix-var-snapshot/$snap/db.sqlite"
+      fi
+    fi ;;
 esac
 printf '%s-end %s\n' "$what" "$rev" >> "$bin/nix.log"
 exit "$code"
@@ -90,8 +104,9 @@ pub fn fake_nix(bin: &Path) {
 
 /// Makes every launched Run run `script` (with `/bin/sh`) in place of the
 /// default, which reports a Box and a `complete` settle and exits 0. The
-/// script has fd 3 (the report pipe), `$FAKE_BIN` (the bin dir) and
-/// `$FAKE_ISSUE`, and `gate NAME` waits while `$FAKE_BIN/gate-$FAKE_ISSUE-NAME`
+/// script has fd 3 (the report pipe), `$FAKE_BIN` (the bin dir),
+/// `$FAKE_ISSUE` and `$FAKE_REV` (the pinned revision), and `gate NAME`
+/// waits while `$FAKE_BIN/gate-$FAKE_ISSUE-NAME`
 /// exists.
 pub fn set_dispatch(bin: &Path, script: &str) {
     let prelude = "gate() { while [ -e \"$FAKE_BIN/gate-$FAKE_ISSUE-$1\" ]; do sleep 0.02; done; }\n\

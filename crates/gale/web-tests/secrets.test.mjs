@@ -91,3 +91,68 @@ test('an API error surfaces gale’s message', async () => {
   });
   await assert.rejects(secrets.save({ name: 'X', body: { command: 'y' } }), /A Secret name is…/);
 });
+
+// Per-Consumer Secrets (R-SEC-1, R-SEC-6, R-WEB-4, R-WEB-5).
+
+test('a Consumer’s calls go to its own Secrets', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url]);
+    if (init.method === 'DELETE') return { ok: true, status: 204, json: async () => null };
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  await secrets.save({ name: 'GH_TOKEN', body: { command: 'x' } }, 'my api');
+  await secrets.test('GH_TOKEN', 'api');
+  await secrets.refresh('GH_TOKEN', 'api');
+  await secrets.remove('GH_TOKEN', 'api');
+  assert.deepEqual(calls, [
+    ['PUT', '/api/consumers/my%20api/secrets/GH_TOKEN'],
+    ['POST', '/api/consumers/api/secrets/GH_TOKEN/test'],
+    ['POST', '/api/consumers/api/secrets/GH_TOKEN/refresh'],
+    ['DELETE', '/api/consumers/api/secrets/GH_TOKEN'],
+  ]);
+  assert.equal(secrets.scopeKey(null), 'gale');
+  assert.equal(secrets.scopeKey('api'), 'consumer:api');
+});
+
+const own = { name: 'ANTHROPIC_API_KEY', kind: 'command', command: 'op read k', status: 'failed', reason: 'exit 1' };
+const extra = { name: 'EXTRA', kind: 'value', value_set_at: '2026-12-17T11:00:00.000Z', status: 'ok' };
+
+test('a Consumer lists each name it uses, its own and inherited ones, then its extra own entries', () => {
+  const rows = secrets.consumerRows(
+    ['GH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'],
+    [own, extra],
+    [cmd],
+  );
+  assert.deepEqual(rows.map((r) => [r.name, r.from]), [
+    ['GH_TOKEN', 'gale'],
+    ['CLAUDE_CODE_OAUTH_TOKEN', 'unset'],
+    ['ANTHROPIC_API_KEY', 'own'],
+    ['EXTRA', 'own'],
+  ]);
+  assert.equal(rows[0].entry, cmd);
+  assert.equal(rows[1].entry, null);
+  assert.equal(rows[2].entry, own);
+});
+
+test('the Forge credential is the Consumer’s own GH_TOKEN, else the gale-wide one, else none', () => {
+  const ownToken = { name: 'GH_TOKEN', kind: 'value', status: 'ok' };
+  assert.equal(secrets.forgeCredential([ownToken], [cmd]).from, 'own');
+  assert.match(secrets.forgeCredential([ownToken], [cmd]).text, /its own GH_TOKEN Secret/i);
+  assert.equal(secrets.forgeCredential([own], [cmd]).from, 'gale');
+  assert.match(secrets.forgeCredential([own], [cmd]).text, /gale-wide GH_TOKEN Secret/);
+  assert.equal(secrets.forgeCredential([], []).from, 'none');
+});
+
+test('Settings lists the Consumers that have their own entries', () => {
+  const snapshots = [
+    { scope: 'gale', entries: [cmd] },
+    { scope: 'consumer:web', entries: [own] },
+    { scope: 'consumer:api', entries: [own, extra] },
+    { scope: 'consumer:empty', entries: [] },
+  ];
+  assert.deepEqual(secrets.consumersWithOwn(snapshots), [
+    { consumer: 'api', names: ['ANTHROPIC_API_KEY', 'EXTRA'] },
+    { consumer: 'web', names: ['ANTHROPIC_API_KEY'] },
+  ]);
+});
