@@ -71,6 +71,7 @@ use crate::host::{
 use crate::poll::QueueKind;
 use crate::prepare::{self, PreparedRevision, Prepares};
 use crate::report::{Record, SettledState, Tail};
+use crate::run_log;
 use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::spindrift;
 use crate::store::{Store, StoreError};
@@ -305,6 +306,8 @@ pub enum RunsError {
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     pub consumer: Option<String>,
+    /// One issue's Runs (of any Consumer, unless `consumer` is given too).
+    pub issue: Option<u64>,
     /// A state or a status word (`settled`, `complete`, `running`…).
     pub state: Option<String>,
     pub kind: Option<String>,
@@ -458,6 +461,11 @@ impl Runs {
         out
     }
 
+    /// Whether Run `id` is live.
+    pub fn is_live(&self, id: &str) -> bool {
+        self.inner.live.lock().unwrap().contains_key(id)
+    }
+
     /// The Consumer's live Runs, oldest first.
     pub fn live_for(&self, consumer: &str) -> Vec<Run> {
         self.live()
@@ -502,6 +510,10 @@ impl Runs {
                 if let Some(c) = filter.consumer {
                     args.push(c);
                     sql.push_str(&format!(" AND consumer = ?{}", args.len()));
+                }
+                if let Some(n) = filter.issue {
+                    args.push(n.to_string());
+                    sql.push_str(&format!(" AND issue = CAST(?{} AS INTEGER)", args.len()));
                 }
                 if let Some(s) = filter.state {
                     args.push(s);
@@ -901,6 +913,8 @@ impl Runs {
         let this = self.clone();
         tokio::spawn(async move {
             let mut tail = Tail::new(offset);
+            // Pass logs named by `box` records, not linked yet (R-SUP-7).
+            let mut passes: Vec<String> = Vec::new();
             while !this.stopped() {
                 let observed = match this
                     .inner
@@ -921,12 +935,14 @@ impl Runs {
                     return;
                 }
                 let more = observed.report.len() >= OBSERVE_LIMIT;
-                if let Err(err) = this.take(&id, &mut tail, &observed).await {
-                    tracing::error!(run = %id, %err, "could not record a Run");
+                match this.take(&id, &mut tail, &observed).await {
+                    Ok(named) => passes.extend(named),
+                    Err(err) => tracing::error!(run = %id, %err, "could not record a Run"),
                 }
                 if more {
                     continue;
                 }
+                this.link_passes(&id, &mut passes).await;
                 if let Some(code) = observed.exit_code {
                     this.exited(&id, code).await;
                     return;
@@ -952,19 +968,60 @@ impl Runs {
         });
     }
 
-    /// Applies newly read report records and saves the offset.
-    async fn take(&self, id: &str, tail: &mut Tail, observed: &Observed) -> Result<(), StoreError> {
+    /// Hardlinks each of `passes` that exists by now into the Run's
+    /// directory, keeping the rest for the next look.
+    async fn link_passes(&self, id: &str, passes: &mut Vec<String>) {
+        let Some(consumer) = self
+            .inner
+            .live
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|r| r.consumer.clone())
+        else {
+            return;
+        };
+        let mut waiting = Vec::new();
+        for file in passes.drain(..) {
+            match self.inner.host.link_pass_log(id, &consumer, &file).await {
+                Ok(true) => {}
+                Ok(false) => waiting.push(file),
+                Err(err) => tracing::warn!(run = %id, file, %err, "could not link a Pass log"),
+            }
+        }
+        *passes = waiting;
+    }
+
+    /// Applies newly read report records and saves the offset. Returns the
+    /// Pass logs the records named.
+    async fn take(
+        &self,
+        id: &str,
+        tail: &mut Tail,
+        observed: &Observed,
+    ) -> Result<Vec<String>, StoreError> {
         let before = tail.offset();
         let records = tail.feed(&observed.report);
         if tail.offset() == before {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut passes = Vec::new();
         let updated = {
             let mut live = self.inner.live.lock().unwrap();
             let Some(run) = live.get_mut(id) else {
-                return Ok(());
+                return Ok(passes);
             };
             for record in records {
+                if let Record::Box {
+                    issue,
+                    pass_log: Some(pass_log),
+                    ..
+                } = &record
+                    && *issue == run.issue
+                    && let Some(file) = run_log::pass_log_file(pass_log)
+                {
+                    passes.push(file.to_owned());
+                }
                 apply(run, record);
             }
             run.report_offset = tail.offset();
@@ -975,7 +1032,7 @@ impl Runs {
         if self.publish(&updated) {
             self.announce(&updated, false);
         }
-        Ok(())
+        Ok(passes)
     }
 
     /// Settles a Run whose `exit_code` appeared (R-SUP-3): the outcome from
