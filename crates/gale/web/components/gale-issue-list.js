@@ -1,6 +1,6 @@
 import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
-import { firstCondition } from '../consumers.js';
+import { firstCondition, runsLine, setPaused } from '../consumers.js';
 import { age, filters, groupOf, rowLine, visible } from '../queue.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -10,8 +10,8 @@ const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 
 
 /**
  * The issue list (R-WEB-1, R-WEB-2, R-WEB-3), grouped under Consumer
- * headers: the name in display type, the repo and the first condition as
- * a sentence. Under each, the issues the state and text filters keep: the
+ * headers: the name in display type, the repo, live Runs against the cap,
+ * the Footprint, the first condition as a sentence, and Pause / Resume. Under each, the issues the state and text filters keep: the
  * number and title, then the status and its reason in words, with the
  * Kind and age on the right. A Consumer with no matching issues stays
  * visible. A header opens `#consumer=<name>`, a row `#issue=<name>/<n>`.
@@ -20,7 +20,8 @@ class GaleIssueList extends GaleElement {
   static styles = sheet(`
     :host { display: block; padding: 8px 40px 40px; }
     :host([hidden]) { display: none; }
-    section { border-bottom: 1px solid var(--line); }
+    section { border-bottom: 1px solid var(--line); position: relative; }
+    .tools { position: absolute; top: 16px; right: 0; display: flex; gap: 12px; align-items: baseline; color: var(--muted); }
     .head {
       display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; align-items: baseline;
       width: 100%; text-align: left; border: none; border-radius: 0; background: none; padding: 18px 0 14px;
@@ -72,7 +73,13 @@ class GaleIssueList extends GaleElement {
         const list = rows.length
           ? `<ul>${rows.map((i) => this.row(c, i)).join('')}</ul>`
           : `<p class="empty">${filtering ? 'No issues match.' : 'Nothing in its Queue.'}</p>`;
+        const queue = store.get('queue', c.name);
+        const footprint = c.prepared ? ` · ${Math.round((c.prepared.footprint_bytes / 1024 ** 3) * 10) / 10} GiB each` : '';
         return `<section>
+          <div class="tools">
+            <span>${esc(runsLine(c, queue))}${esc(footprint)}</span>
+            <button type="button" data-pause="${esc(c.name)}" data-paused="${c.paused || c.unhealthy ? '1' : ''}">${c.paused || c.unhealthy ? 'Resume' : 'Pause'}</button>
+          </div>
           <button type="button" class="head" data-name="${esc(c.name)}">
             <span class="name">${esc(c.name)}</span>
             <span class="repo">${esc(c.repo)}</span>
@@ -84,6 +91,17 @@ class GaleIssueList extends GaleElement {
       .join('');
     for (const b of this.shadowRoot.querySelectorAll('[data-name]')) {
       b.addEventListener('click', () => { location.hash = `consumer=${encodeURIComponent(b.dataset.name)}`; });
+    }
+    for (const b of this.shadowRoot.querySelectorAll('[data-pause]')) {
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        try {
+          await setPaused(b.dataset.pause, !b.dataset.paused);
+        } catch (err) {
+          b.disabled = false;
+          b.title = err.message;
+        }
+      });
     }
   }
 

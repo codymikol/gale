@@ -161,6 +161,116 @@ fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Settings> {
     Ok(s)
 }
 
+/// Where gale-wide Pause (G-2) is kept. It is not one of the [`Settings`]:
+/// it is a control, not a form field.
+const PAUSED: &str = "paused";
+
+/// Whether gale as a whole is Paused (G-2).
+pub async fn paused(store: &Store) -> Result<bool, StoreError> {
+    store
+        .call(|conn| {
+            let text: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![PAUSED],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(text.as_deref() == Some("true"))
+        })
+        .await
+}
+
+/// Pauses or Resumes gale as a whole, recorded as an Action by `actor`.
+/// Returns whether anything changed.
+pub async fn set_paused(store: &Store, paused: bool, actor: Actor) -> Result<bool, StoreError> {
+    let changed = store
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![PAUSED],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let was = old.as_deref() == Some("true");
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![PAUSED, paused.to_string()],
+            )?;
+            // Resume also lifts the host-tainted pause (R-RUN-5).
+            let untainted =
+                !paused && tx.execute("DELETE FROM settings WHERE key = ?1", params![TAINTED])? > 0;
+            tx.commit()?;
+            Ok((was != paused, untainted))
+        })
+        .await?;
+    let (changed, untainted) = changed;
+    if changed || untainted {
+        actions::record(
+            store,
+            NewAction {
+                actor,
+                consumer: None,
+                issue: None,
+                run: None,
+                what: if paused { "pause" } else { "resume" }.into(),
+                detail: if paused {
+                    "Paused all of gale: nothing new launches until Resume.".into()
+                } else if untainted {
+                    "Resumed all of gale, lifting the host-tainted pause.".into()
+                } else {
+                    "Resumed all of gale.".into()
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(changed || untainted)
+}
+
+/// Where the host-tainted pause (R-RUN-5) is kept: the sentence saying why,
+/// as JSON, absent when the Host is not tainted. gale-wide Resume clears it.
+const TAINTED: &str = "host_tainted";
+
+/// Why launches are paused host-wide after a Run exited 5 (host-tainted),
+/// if they are.
+pub async fn tainted(store: &Store) -> Result<Option<String>, StoreError> {
+    store
+        .call(|conn| {
+            let text: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![TAINTED],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+        })
+        .await
+}
+
+/// Pauses launches host-wide (`Some(why)`) or lifts that pause (`None`).
+/// Returns whether anything changed.
+pub async fn set_tainted(store: &Store, why: Option<String>) -> Result<bool, StoreError> {
+    store
+        .call(move |conn| match why {
+            Some(why) => {
+                let value = serde_json::to_string(&why).expect("a string serialises");
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![TAINTED, value],
+                )?;
+                Ok(true)
+            }
+            None => Ok(conn.execute("DELETE FROM settings WHERE key = ?1", params![TAINTED])? > 0),
+        })
+        .await
+}
+
 /// Replaces every setting with `new`, recording one Action by `actor` per
 /// changed field. Returns the settings now in force and whether anything
 /// changed. The caller checks [`Settings::invalid`] first.

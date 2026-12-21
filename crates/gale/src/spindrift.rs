@@ -443,6 +443,10 @@ pub const RESEARCH_LABEL: &str = "agent-research";
 /// `TriggerLabel`).
 pub const RECOVER_TRIGGER_LABEL: &str = "agent-recover-trigger";
 
+/// The one label gale writes, on a Startup failure (ADR 0002). It is
+/// gale's, not spindrift's, so it is not a setting.
+pub const STARTUP_FAILED_LABEL: &str = "agent-startup-failed";
+
 fn research_label() -> String {
     RESEARCH_LABEL.into()
 }
@@ -562,4 +566,52 @@ impl RunInput {
 pub fn generation_of(tag: &str) -> Option<String> {
     let base = Path::new(tag).file_name()?.to_str()?;
     (!base.is_empty() && base != "." && base != "..").then(|| base.to_owned())
+}
+
+/// spindrift's Dispatch priority tier, from its versioned
+/// `agent-priority-{critical,high,low}` labels (since `v0.10.0`); an issue
+/// with none is `normal`. Admission orders by it within a Kind (R-ADM-3).
+/// Ordered most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    Critical,
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl Tier {
+    /// The most urgent tier among `labels`.
+    pub fn of(labels: &[String]) -> Tier {
+        labels
+            .iter()
+            .filter_map(|l| match l.as_str() {
+                "agent-priority-critical" => Some(Tier::Critical),
+                "agent-priority-high" => Some(Tier::High),
+                "agent-priority-low" => Some(Tier::Low),
+                _ => None,
+            })
+            .min()
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::Tier;
+
+    #[test]
+    fn the_most_urgent_priority_label_wins_and_none_is_normal() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(Tier::of(&l(&[])), Tier::Normal);
+        assert_eq!(Tier::of(&l(&["bug", "agent-priority-low"])), Tier::Low);
+        assert_eq!(
+            Tier::of(&l(&["agent-priority-low", "agent-priority-critical"])),
+            Tier::Critical
+        );
+        assert!(Tier::Critical < Tier::High && Tier::High < Tier::Normal);
+        assert!(Tier::Normal < Tier::Low);
+    }
 }

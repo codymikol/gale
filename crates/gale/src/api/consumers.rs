@@ -6,6 +6,7 @@
 //! GET    /api/consumers/{name}   snapshot
 //! PATCH  /api/consumers/{name}   {"cap": n | null}
 //! DELETE /api/consumers/{name}   204; its Clone goes, its Actions stay
+//! POST   /api/consumers/{name}/pause|resume    202 snapshot (R-CON-6)
 //! POST   /api/consumers/{name}/retry-prepare   202 snapshot; 409 not_failed
 //! GET    /api/consumers/{name}/queue   the Queue as last polled (R-RUN-1)
 //! ```
@@ -33,6 +34,38 @@ pub fn router() -> Router<AppState> {
             "/consumers/{name}/retry-prepare",
             axum::routing::post(retry_prepare),
         )
+        .route("/consumers/{name}/pause", axum::routing::post(pause))
+        .route("/consumers/{name}/resume", axum::routing::post(resume))
+}
+
+async fn pause(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    set_paused(state, actor, name, true).await
+}
+
+async fn resume(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    set_paused(state, actor, name, false).await
+}
+
+/// Pauses or Resumes a Consumer; a pass follows (R-ADM-6).
+async fn set_paused(
+    state: AppState,
+    actor: Actor,
+    name: String,
+    paused: bool,
+) -> Result<Response, ApiError> {
+    let (snapshot, changed) = state.consumers.set_paused(&name, paused, actor).await?;
+    if changed {
+        state.admission.kick();
+    }
+    Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
 }
 
 async fn queue(
@@ -148,7 +181,9 @@ async fn patch(
         },
         _ => return Err(bad_body(usage)),
     };
-    Ok(Json(state.consumers.set_cap(&name, cap, actor).await?))
+    let snapshot = state.consumers.set_cap(&name, cap, actor).await?;
+    state.admission.kick();
+    Ok(Json(snapshot))
 }
 
 async fn remove(

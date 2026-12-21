@@ -122,6 +122,14 @@ pub struct Snapshot {
     pub added_at: String,
     /// The most Runs at once; `None` for no limit (R-CON-6).
     pub cap: Option<u32>,
+    /// Paused by the Operator: gale launches nothing for it (R-CON-6).
+    pub paused: bool,
+    /// gale stopped launching for it after two Startup failures in a row,
+    /// until the Operator resumes it (R-RUN-5).
+    pub unhealthy: bool,
+    /// Why it is Unhealthy, as a sentence.
+    #[serde(skip)]
+    pub unhealthy_reason: Option<String>,
     pub clone: CloneView,
     /// The newest Prepared revision, which Runs use (R-WEB-4's facts).
     pub prepared: Option<PreparedView>,
@@ -675,6 +683,7 @@ impl Consumers {
                 let tx = conn.transaction()?;
                 prepare::delete(&tx, &owned)?;
                 tx.execute("DELETE FROM clones WHERE consumer = ?1", [&owned])?;
+                tx.execute("DELETE FROM declines WHERE consumer = ?1", [&owned])?;
                 tx.execute("DELETE FROM consumers WHERE name = ?1", [&owned])?;
                 tx.commit()
             })
@@ -740,6 +749,52 @@ impl Consumers {
         };
         self.record(name, actor, "consumer_cap", detail).await?;
         self.publish(name).await
+    }
+
+    /// Pauses or Resumes the Consumer (R-CON-6), recorded as an Action.
+    /// Resume also clears Unhealthy and its Startup-failure count
+    /// (R-RUN-5). Returns its snapshot and whether anything changed.
+    pub async fn set_paused(
+        &self,
+        name: &str,
+        paused: bool,
+        actor: Actor,
+    ) -> Result<(Snapshot, bool), ConsumersError> {
+        let _writing = self.writing.lock().await;
+        let before = self.get(name).await?;
+        let clears = !paused && before.unhealthy;
+        if before.paused == paused && !clears {
+            return Ok((before, false));
+        }
+        let owned = name.to_owned();
+        self.store
+            .call(move |conn| {
+                if paused {
+                    conn.execute(
+                        "UPDATE consumers SET paused = 1 WHERE name = ?1",
+                        params![owned],
+                    )
+                } else {
+                    conn.execute(
+                        "UPDATE consumers SET paused = 0, unhealthy = NULL, \
+                         startup_failures = 0 WHERE name = ?1",
+                        params![owned],
+                    )
+                }
+            })
+            .await?;
+        let (what, detail) = if paused {
+            ("pause", format!("Paused {name}."))
+        } else if clears {
+            (
+                "resume",
+                format!("Resumed {name}, clearing Unhealthy: gale launches for it again."),
+            )
+        } else {
+            ("resume", format!("Resumed {name}."))
+        };
+        self.record(name, actor, what, detail).await?;
+        Ok((self.publish(name).await?, true))
     }
 
     /// The Consumer's Clone now holds `tip` as its default branch's tip
@@ -974,7 +1029,7 @@ impl Consumers {
 fn select(tail: &str) -> String {
     format!(
         "SELECT c.name, c.repo, c.added_at, c.cap, k.host, k.state, k.reason, \
-         k.default_branch, k.tip \
+         k.default_branch, k.tip, c.paused, c.unhealthy \
          FROM consumers c LEFT JOIN clones k ON k.consumer = c.name AND k.host = ?1 {tail}"
     )
 }
@@ -997,6 +1052,9 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<(Snapshot, Option<String>)> {
             repo: row.get(1)?,
             added_at: row.get(2)?,
             cap: row.get(3)?,
+            paused: row.get(9)?,
+            unhealthy: row.get::<_, Option<String>>(10)?.is_some(),
+            unhealthy_reason: row.get(10)?,
             clone,
             prepared: None,
             prepare: None,
@@ -1089,6 +1147,20 @@ fn conditions(s: &Snapshot) -> Vec<Condition> {
             ),
         }),
         _ => {}
+    }
+    if let Some(why) = &s.unhealthy_reason {
+        out.push(Condition {
+            code: "unhealthy",
+            sentence: format!(
+                "Unhealthy: {why} gale launches nothing for it until you fix it and Resume it."
+            ),
+        });
+    }
+    if s.paused {
+        out.push(Condition {
+            code: "paused",
+            sentence: "Paused: gale launches nothing for it until you Resume it.".into(),
+        });
     }
     if let Some(r) = s.prepared.as_ref().filter(|r| r.untested) {
         out.push(Condition {

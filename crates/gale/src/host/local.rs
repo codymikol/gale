@@ -21,6 +21,7 @@ use super::{
     BoxSpec, Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, ImageSpec,
     Inspected, LOCAL, LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
 };
+use crate::run_log::LogSource;
 use crate::spindrift;
 
 mod image;
@@ -508,6 +509,32 @@ impl Host for LocalHost {
         record_id: &'a str,
     ) -> HostFuture<'a, Option<String>> {
         Box::pin(self.dispatch_reason_now(consumer, record_id))
+    }
+
+    fn log_sources<'a>(
+        &'a self,
+        run: &'a str,
+    ) -> HostFuture<'a, io::Result<Vec<(LogSource, u64)>>> {
+        Box::pin(async move { self.log_sources_now(run) })
+    }
+
+    fn read_log<'a>(
+        &'a self,
+        run: &'a str,
+        source: &'a LogSource,
+        offset: u64,
+        limit: usize,
+    ) -> HostFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(async move { self.read_log_now(run, source, offset, limit) })
+    }
+
+    fn link_pass_log<'a>(
+        &'a self,
+        run: &'a str,
+        consumer: &'a str,
+        file: &'a str,
+    ) -> HostFuture<'a, io::Result<bool>> {
+        Box::pin(async move { self.link_pass_log_now(run, consumer, file) })
     }
 }
 

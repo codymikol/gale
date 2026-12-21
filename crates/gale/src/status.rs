@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+use crate::admission::walk::{Held, Placed};
 use crate::app::AppState;
 use crate::capacity::{Measurement, Runtime};
 use crate::credential::View;
@@ -25,6 +26,8 @@ pub struct Status {
     pub credential: View,
     /// How polling GitHub is going, and why it stopped if it did (R-POL-5).
     pub poll: Health,
+    /// gale as a whole is Paused: nothing new launches (G-2).
+    pub paused: bool,
 }
 
 /// One Host's Capacity and conditions.
@@ -39,16 +42,25 @@ pub struct HostStatus {
     /// `None` when there is neither.
     pub capacity_bytes: Option<u64>,
     pub capacity_source: CapacitySource,
-    /// The sum of the live Runs' Footprints and the Prepare reservation
-    /// (and later, held Capacity).
+    /// The sum of the live Runs' Footprints, the Prepare reservation and
+    /// held Capacity.
     pub used_bytes: u64,
     /// The Prepare running on this Host, holding the Prepare reservation
     /// against Capacity (R-PRE-3).
     pub prepare: Option<PrepareUse>,
-    /// Each live Run and its Footprint. Filled once gale launches Runs.
+    /// Each live Run and its Footprint.
     pub runs: Vec<RunUse>,
+    /// Capacity held for the front candidate, naming it (R-ADM-5).
+    pub held: Option<Held>,
+    /// The last admission pass's candidates in walk order, each with its
+    /// position, Kind, tier, Footprint and verdict (R-ADM-4, R-WEB-4).
+    pub candidates: Vec<Placed>,
     /// Host conditions, each with a sentence for the app (R-WEB-9).
     pub conditions: Vec<Condition>,
+    /// Why launches are paused on this Host after a Run exited 5
+    /// (host-tainted, R-RUN-5); `None` when they are not. gale-wide Resume
+    /// lifts it.
+    pub tainted: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -86,8 +98,27 @@ impl Status {
     /// The status as it stands now.
     pub async fn current(state: &AppState) -> Result<Status, StoreError> {
         let settings = settings::load(&state.store).await?;
+        let paused = settings::paused(&state.store).await?;
+        let tainted = settings::tainted(&state.store).await?;
         let measured = state.meter.latest();
         let mut conditions = Vec::new();
+        if let Some(why) = &tainted {
+            conditions.push(Condition {
+                code: "host_tainted",
+                sentence: format!(
+                    "Host tainted: {why} gale launches nothing on this Host until you fix it \
+                     and Resume all. Runs already going carry on."
+                ),
+            });
+        }
+        if paused {
+            conditions.push(Condition {
+                code: "paused",
+                sentence: "gale is Paused: nothing new launches until you Resume it. Runs \
+                           already going carry on."
+                    .into(),
+            });
+        }
         if measured == Measurement::NoRuntime {
             conditions.push(Condition {
                 code: "no_container_runtime",
@@ -122,6 +153,8 @@ impl Status {
             })
             .collect();
         let runs_bytes: u64 = runs.iter().map(|r| r.footprint_bytes).sum();
+        let walk = state.admission.last();
+        let held_bytes = walk.held.as_ref().map_or(0, |h| h.bytes);
         let local = HostStatus {
             name: "local",
             runtime: measured.runtime(),
@@ -132,10 +165,15 @@ impl Status {
             } else {
                 CapacitySource::Measured
             },
-            used_bytes: runs_bytes + prepare.as_ref().map_or(0, |p| p.reservation_bytes),
+            used_bytes: runs_bytes
+                + prepare.as_ref().map_or(0, |p| p.reservation_bytes)
+                + held_bytes,
             prepare,
             runs,
+            held: walk.held,
+            candidates: walk.candidates,
             conditions,
+            tainted,
         };
         Ok(Status {
             version: env!("CARGO_PKG_VERSION"),
@@ -143,6 +181,7 @@ impl Status {
             hosts: vec![local],
             credential: state.credential.view().await?,
             poll: state.poller.health(),
+            paused,
         })
     }
 }

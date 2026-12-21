@@ -22,7 +22,7 @@ export function parseRepo(text) {
 }
 
 /** Conditions that need the Operator, shown in the attention colour. */
-const ATTENTION = new Set(['add_failed', 'tip_failed', 'unreachable', 'secrets_unavailable']);
+const ATTENTION = new Set(['add_failed', 'tip_failed', 'unreachable', 'secrets_unavailable', 'unhealthy']);
 
 const GIB = 1024 ** 3;
 const gib = (bytes) => String(Math.round((bytes / GIB) * 10) / 10);
@@ -113,6 +113,34 @@ export const add = (repo) => call('POST', '/api/consumers', { repo });
 export const remove = (name) => call('DELETE', at(name));
 /** Starts the failed tip's Prepare again. Resolves to the snapshot. */
 export const retryPrepare = (name) => call('POST', `${at(name)}/retry-prepare`);
+/** Pauses (`true`) or Resumes a Consumer (R-CON-6). Resolves to the snapshot. */
+export const setPaused = (name, paused) => call('POST', `${at(name)}/${paused ? 'pause' : 'resume'}`);
+/** Sets "Most Runs at once"; `null` for no limit. Resolves to the snapshot. */
+export const setCap = (name, cap) => call('PATCH', at(name), { cap });
+
+/**
+ * "Most Runs at once" as typed: empty is no limit, else a whole number of
+ * at least 1. Returns `{cap}` or `{error}`.
+ */
+export function parseCap(text) {
+  const s = String(text ?? '').trim();
+  if (s === '') return { cap: null };
+  if (!/^\d+$/.test(s) || Number(s) < 1) {
+    return { error: 'Most Runs at once is a whole number of at least 1, or empty for no limit.' };
+  }
+  return { cap: Number(s) };
+}
+
+/**
+ * A header's live Runs against the cap (R-WEB-2), counting the Queue's
+ * items with a live Run: "1 of 2 Runs", or "3 Runs" with no cap.
+ */
+export function runsLine(consumer, queue) {
+  const live = (queue?.items ?? []).filter((i) => i.run).length;
+  if (consumer?.cap != null) return `${live} of ${consumer.cap} Run${consumer.cap === 1 ? '' : 's'}`;
+  return `${live} Run${live === 1 ? '' : 's'}`;
+}
+
 /** The Consumer's Actions, newest first. */
 export const activity = async (name) =>
   (await call('GET', `/api/activity?consumer=${encodeURIComponent(name)}`)).actions;

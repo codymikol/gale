@@ -88,6 +88,12 @@ pub type ProbeFuture<'a> = Pin<Box<dyn Future<Output = Measurement> + Send + 'a>
 /// Measures a Host's runtime memory. Tests substitute their own.
 pub trait MemoryProbe: Send + Sync + 'static {
     fn measure(&self) -> ProbeFuture<'_>;
+
+    /// The memory available right now, for admission's brake (R-ADM-2);
+    /// `None` when the probe cannot see it, which never brakes.
+    fn available(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A probe that always reports the same thing.
@@ -253,6 +259,11 @@ impl MemoryProbe for LocalProbe {
     fn measure(&self) -> ProbeFuture<'_> {
         Box::pin(self.measure_local())
     }
+
+    /// `MemAvailable` from `/proc/meminfo`, where there is one (Linux).
+    fn available(&self) -> Option<u64> {
+        parse_mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -300,6 +311,15 @@ pub fn parse_docker_info(out: &str) -> Option<u64> {
 pub fn parse_meminfo(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let rest = line.strip_prefix("MemTotal:")?;
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        Some(kb * 1024)
+    })
+}
+
+/// `/proc/meminfo`: `MemAvailable`, in bytes.
+pub fn parse_mem_available(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemAvailable:")?;
         let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
         Some(kb * 1024)
     })
@@ -353,6 +373,11 @@ impl Meter {
     /// The latest measurement.
     pub fn latest(&self) -> Measurement {
         *self.latest.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The memory available right now, if the probe can see it.
+    pub fn available(&self) -> Option<u64> {
+        self.probe.available()
     }
 
     /// Measures again; returns whether anything changed.
