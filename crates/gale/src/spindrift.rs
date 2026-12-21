@@ -22,6 +22,8 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::poll::QueueKind;
+
 /// A spindrift release, `vMAJOR.MINOR.PATCH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Release(pub u64, pub u64, pub u64);
@@ -338,6 +340,26 @@ pub struct Labels {
 }
 
 impl Labels {
+    /// The labels that put an issue in its Queue under `kind`: what a
+    /// Startup failure's swap takes off (ADR 0002). A recover is asked for
+    /// by the trigger label or by `agent-failed`.
+    pub fn queue_labels(&self, kind: QueueKind) -> Vec<String> {
+        match kind {
+            QueueKind::Dispatch => vec![self.dispatch.clone()],
+            QueueKind::Research => vec![self.research.clone()],
+            QueueKind::Recover => vec![self.recover_trigger.clone(), self.failed.clone()],
+        }
+    }
+
+    /// The eligible label Retry puts an issue of `kind` back on (R-RUN-6):
+    /// research goes back to research, anything else to dispatch.
+    pub fn eligible_label(&self, kind: QueueKind) -> &str {
+        match kind {
+            QueueKind::Research => &self.research,
+            QueueKind::Dispatch | QueueKind::Recover => &self.dispatch,
+        }
+    }
+
     /// The branch spindrift pushes issue `issue`'s work to.
     pub fn branch(&self, issue: u64) -> String {
         format!("{}{issue}", self.branch_prefix)

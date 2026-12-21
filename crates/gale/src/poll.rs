@@ -51,8 +51,7 @@ use crate::github::{
     QueryError, Resolved, TouchAsk, Touched,
 };
 use crate::host::{Host, Traces};
-use crate::report::SettledState;
-use crate::runs::{self, Control, Filter, Overlay, Run, RunState, Runs};
+use crate::runs::{self, Control, Filter, Overlay, Run, RunState, Runs, Status};
 use crate::secrets::Secret;
 use crate::spindrift::{self, Labels, Tier};
 use crate::touches;
@@ -212,7 +211,7 @@ impl Queue {
             // still recovering it (R-REC-1), as its polled row says.
             let recovering = run.kind == QueueKind::Recover
                 && run.actor == Actor::Gale
-                && run.outcome == Some(SettledState::Failed);
+                && run.status == Status::Failed;
             if let Some(at) = self.items.iter().position(|i| i.number == run.issue) {
                 if !stale || recovering {
                     continue;
@@ -1078,16 +1077,20 @@ impl Poller {
 
 /// The row status of an issue whose latest Run ended (R-WEB-3).
 fn ended_status(run: &Run) -> Option<ItemStatus> {
-    Some(match (run.state, run.outcome) {
-        (RunState::Settled, Some(SettledState::Complete)) => ItemStatus::Complete,
-        (RunState::Settled, Some(SettledState::Failed)) => ItemStatus::Failed,
-        (RunState::Settled, Some(SettledState::Recoverable)) => ItemStatus::Recoverable,
-        (RunState::Settled, _) => ItemStatus::Ambiguous,
-        (RunState::Declined, _) => ItemStatus::Declined,
-        (RunState::StartupFailed, _) => ItemStatus::StartupFailed,
-        (RunState::Cancelled, _) => ItemStatus::Cancelled,
-        (RunState::Lost, _) => ItemStatus::Lost,
-        (RunState::Starting | RunState::Running | RunState::Gating, _) => return None,
+    Some(match run.status {
+        Status::Complete => ItemStatus::Complete,
+        Status::Failed => ItemStatus::Failed,
+        Status::Recoverable => ItemStatus::Recoverable,
+        Status::Ambiguous => ItemStatus::Ambiguous,
+        Status::Declined => ItemStatus::Declined,
+        Status::StartupFailed => ItemStatus::StartupFailed,
+        Status::Cancelled => ItemStatus::Cancelled,
+        Status::Lost => ItemStatus::Lost,
+        Status::Starting
+        | Status::Running
+        | Status::Gating
+        | Status::Stopping
+        | Status::Cancelling => return None,
     })
 }
 

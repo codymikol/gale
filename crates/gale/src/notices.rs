@@ -412,7 +412,7 @@ pub fn ending(run: &Run, by_operator: bool) -> Option<(Level, String)> {
         Level::Ending,
         format!(
             "{who} ended {}.{reason}{pr}",
-            word(run.status).to_lowercase()
+            word(run.status.as_str()).to_lowercase()
         ),
     ))
 }

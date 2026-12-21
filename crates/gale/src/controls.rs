@@ -55,10 +55,7 @@ pub async fn retry(state: &AppState, id: &str, actor: Actor) -> Result<Run, Cont
             ))
         })?;
     let labels = &prepared.labels;
-    let add = match run.kind {
-        QueueKind::Research => labels.research.clone(),
-        QueueKind::Dispatch | QueueKind::Recover => labels.dispatch.clone(),
-    };
+    let add = labels.eligible_label(run.kind).to_owned();
     let remove = vec![
         labels.failed.clone(),
         labels.in_progress.clone(),

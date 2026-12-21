@@ -202,6 +202,78 @@ impl RunState {
     }
 }
 
+/// The word a Run's row shows (R-WEB-3): its outcome once settled, its
+/// overlay while live, else its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Starting,
+    Running,
+    Gating,
+    Stopping,
+    Cancelling,
+    Complete,
+    Failed,
+    Recoverable,
+    Ambiguous,
+    Declined,
+    StartupFailed,
+    Cancelled,
+    Lost,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Starting => "starting",
+            Status::Running => "running",
+            Status::Gating => "gating",
+            Status::Stopping => "stopping",
+            Status::Cancelling => "cancelling",
+            Status::Complete => "complete",
+            Status::Failed => "failed",
+            Status::Recoverable => "recoverable",
+            Status::Ambiguous => "ambiguous",
+            Status::Declined => "declined",
+            Status::StartupFailed => "startup_failed",
+            Status::Cancelled => "cancelled",
+            Status::Lost => "lost",
+        }
+    }
+
+    fn of(state: RunState, outcome: Option<SettledState>, overlay: Option<Overlay>) -> Status {
+        match (state, outcome, overlay) {
+            (RunState::Settled, Some(SettledState::Complete), _) => Status::Complete,
+            (RunState::Settled, Some(SettledState::Failed), _) => Status::Failed,
+            (RunState::Settled, Some(SettledState::Recoverable), _) => Status::Recoverable,
+            (RunState::Settled, _, _) => Status::Ambiguous,
+            (_, _, Some(Overlay::Stopping)) => Status::Stopping,
+            (_, _, Some(Overlay::Cancelling)) => Status::Cancelling,
+            (RunState::Starting, _, _) => Status::Starting,
+            (RunState::Running, _, _) => Status::Running,
+            (RunState::Gating, _, _) => Status::Gating,
+            (RunState::Declined, _, _) => Status::Declined,
+            (RunState::StartupFailed, _, _) => Status::StartupFailed,
+            (RunState::Cancelled, _, _) => Status::Cancelled,
+            (RunState::Lost, _, _) => Status::Lost,
+        }
+    }
+
+    /// Whether a Run that ended with it can be Retried (R-RUN-6).
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            Status::Failed | Status::Ambiguous | Status::StartupFailed
+        )
+    }
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The `run` snapshot (R-API-1) and `GET /api/runs/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Run {
@@ -223,7 +295,7 @@ pub struct Run {
     pub overlay: Option<Overlay>,
     /// The word a row shows (R-WEB-3): the outcome once settled, the
     /// overlay while live, else the state.
-    pub status: &'static str,
+    pub status: Status,
     /// The controls its status allows now (R-RUN-6); Force kill only once
     /// a Cancel has taken longer than the Cancel timeout.
     pub controls: Vec<Control>,
@@ -277,11 +349,7 @@ impl Run {
         if !self.live {
             self.overlay = None;
         }
-        self.status = match (self.state, self.outcome, self.overlay) {
-            (RunState::Settled, Some(o), _) => o.as_str(),
-            (_, _, Some(overlay)) => overlay.as_str(),
-            (s, _, _) => s.as_str(),
-        };
+        self.status = Status::of(self.state, self.outcome, self.overlay);
         self.controls = match (self.live, self.overlay) {
             (true, None) => vec![Control::Stop, Control::Cancel],
             (true, Some(Overlay::Stopping)) => vec![Control::Cancel],
@@ -291,7 +359,7 @@ impl Run {
             (true, Some(Overlay::Cancelling)) => Vec::new(),
             (false, _) => {
                 let mut controls = Vec::new();
-                if retryable(self.status) {
+                if self.status.retryable() {
                     controls.push(Control::Retry);
                 }
                 if self.salvage && self.outcome == Some(SettledState::Failed) {
@@ -366,7 +434,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         salvage: row.get(28)?,
         reprepared: row.get(29)?,
         controls: Vec::new(),
-        status: "",
+        status: Status::Starting,
         live: false,
         phase: row.get(10)?,
         outcome: outcome.as_deref().and_then(SettledState::parse),
@@ -1717,7 +1785,7 @@ impl Runs {
         self.inner.live.lock().unwrap().remove(id);
         self.keep_ended(run.clone());
         self.inner.resolved.lock().unwrap().remove(id);
-        tracing::info!(run = %id, state = run.status, "a Run ended");
+        tracing::info!(run = %id, status = %run.status, "a Run ended");
         self.publish(&run);
         let _ = self.inner.changes.send(Change {
             consumer: run.consumer.clone(),
@@ -1838,12 +1906,7 @@ impl Runs {
                 return;
             }
         };
-        let labels = &prepared.labels;
-        let remove = match run.kind {
-            QueueKind::Dispatch => vec![labels.dispatch.clone()],
-            QueueKind::Research => vec![labels.research.clone()],
-            QueueKind::Recover => vec![labels.recover_trigger.clone(), labels.failed.clone()],
-        };
+        let remove = prepared.labels.queue_labels(run.kind);
         let swap = LabelSwap {
             consumer: run.consumer.clone(),
             run: run.id.clone(),
@@ -2233,11 +2296,6 @@ impl Runs {
             by_operator: false,
         });
     }
-}
-
-/// Whether a Run that ended with `status` can be Retried (R-RUN-6).
-fn retryable(status: &str) -> bool {
-    matches!(status, "failed" | "ambiguous" | "startup_failed")
 }
 
 fn now_ms() -> i64 {
