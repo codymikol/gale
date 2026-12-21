@@ -2,7 +2,7 @@ import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import { actionLine } from '../consumers.js';
 import { groupOf, statusWord } from '../queue.js';
-import { issueActivity, issueRuns, pickRun, runFacts } from '../runs.js';
+import { CONTROL_LABELS, control, controlsFor, issueActivity, issueRuns, pickRun, runFacts } from '../runs.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -10,8 +10,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(
  * The `#issue=<consumer>/<n>[&run=<id>]` panel (R-WEB-4): the title and
  * status, the shown Run's facts (the route's Run, else the latest), the
  * earlier Runs, the Action timeline and the live log. When a new Run of
- * the issue starts, the panel follows it. Controls come with the Run
- * controls ticket.
+ * the issue starts, the panel follows it. It shows the Run
+ * controls its status allows (R-RUN-6).
  * Attributes: `consumer`, `issue`, and `run` when the route names one.
  */
 class GaleIssueDetail extends GaleElement {
@@ -29,6 +29,7 @@ class GaleIssueDetail extends GaleElement {
     .at { color: var(--muted); font-size: 12px; display: block; }
     a { color: inherit; }
     .error { color: var(--attention); }
+    .controls { display: flex; gap: 8px; margin: 14px 0 0; }
   `);
 
   static observedAttributes = ['consumer', 'issue', 'run'];
@@ -123,6 +124,9 @@ class GaleIssueDetail extends GaleElement {
     const facts = shown
       ? `<dl>${runFacts(shown).map((f) => `<dt>${esc(f.label)}</dt><dd>${f.label === 'PR' ? `<a href="${esc(f.value)}" target="_blank" rel="noopener">${esc(f.value)}</a>` : esc(f.value)}</dd>`).join('')}</dl>`
       : `<p class="muted">${this.#runs === null ? 'Loading…' : 'No Run yet.'}</p>`;
+    const controls = controlsFor(item, shown, runs[0])
+      .map((c) => `<button type="button" data-control="${c}">${CONTROL_LABELS[c]}</button>`)
+      .join('');
     const others = runs.filter((r) => r !== shown);
     const earlier = others.length
       ? `<h3>Other Runs</h3><ul>${others.map((r) => `<li><a href="#issue=${encodeURIComponent(this.consumer)}/${this.issue}&run=${encodeURIComponent(r.id)}">${esc(statusWord(r.status))}</a><span class="at">${esc(r.created_at)} · ${esc(r.kind)}</span></li>`).join('')}</ul>`
@@ -145,14 +149,30 @@ class GaleIssueDetail extends GaleElement {
       <h2><span class="num">#${this.issue}</span>${esc(title)}</h2>
       <p class="muted">${esc(this.consumer)}</p>
       ${status ? `<p class="status"><span class="mark ${groupOf(status)}"></span><span>${esc(statusWord(status))}${reason ? ` · ${esc(reason)}` : ''}</span></p>` : ''}
+      ${controls ? `<p class="controls">${controls}</p>` : ''}
       <h3>${shown && shown.id !== runs[0]?.id ? 'Earlier Run' : 'Latest Run'}</h3>
       ${facts}
       ${earlier}`;
+    for (const b of this.shadowRoot.querySelectorAll('.top [data-control]')) {
+      b.addEventListener('click', () => this.#control(b, shown));
+    }
     this.shadowRoot.querySelector('.bottom').innerHTML = `
       <h3>Activity</h3>
       ${timeline}
       ${this.#error ? `<p class="error" role="alert">${esc(this.#error)}</p>` : ''}`;
     this.#setLog(shown);
+  }
+
+  async #control(button, run) {
+    button.disabled = true;
+    try {
+      await control(button.dataset.control, { consumer: this.consumer, issue: this.issue, run: run?.id });
+      this.#error = '';
+      this.#actions = await issueActivity(this.consumer, this.issue);
+    } catch (err) {
+      this.#error = err.message;
+    }
+    this.render();
   }
 
   #setLog(run) {

@@ -11,6 +11,7 @@ pub mod blockers;
 pub mod capacity;
 pub mod config;
 pub mod consumers;
+pub mod controls;
 pub mod credential;
 pub mod data_dir;
 pub mod error;

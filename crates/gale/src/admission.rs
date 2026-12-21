@@ -329,7 +329,12 @@ impl Admission {
                 title: c.title.clone(),
                 prepared: prepared.clone(),
                 footprint_bytes: c.footprint_bytes,
-                actor: Actor::Gale,
+                // Run next is the Operator's launch.
+                actor: if c.run_next {
+                    Actor::Operator
+                } else {
+                    Actor::Gale
+                },
             };
             match inner.runs.launch(launch).await {
                 Ok(_) => {

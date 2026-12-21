@@ -58,6 +58,8 @@ pub struct AppState {
     pub logs: Logs,
     /// Prunes old Run directories (R-PKG-4).
     pub retention: Retention,
+    /// GitHub's API, for the Operator's Retry (R-RUN-6).
+    pub github: GitHub,
 }
 
 impl AppState {
@@ -97,6 +99,9 @@ pub struct Options {
     /// How often gale prunes old Run directories; `None` prunes only when
     /// asked ([`Retention::prune`]).
     pub prune_every: Option<Duration>,
+    /// How the Run controls are timed: the Cancel timeout before Force
+    /// kill, and the gap between Cancel's two SIGTERMs.
+    pub controls: runs::ControlTiming,
     /// How old a GitHub App installation token gets before gale mints
     /// another, and how long a failed mint waits (R-SEC-5).
     pub remint_after: Duration,
@@ -119,6 +124,7 @@ impl Default for Options {
             observe_every: runs::OBSERVE_EVERY,
             admit: true,
             prune_every: Some(retention::PRUNE_EVERY),
+            controls: runs::ControlTiming::default(),
             remint_after: credential::REMINT_AFTER,
             mint_retry: credential::MINT_RETRY,
             remint: true,
@@ -176,6 +182,7 @@ impl App {
             observe_every,
             admit,
             prune_every,
+            controls,
             remint_after,
             mint_retry,
             remint,
@@ -225,10 +232,12 @@ impl App {
             secrets.clone(),
             prepares.clone(),
             observe_every,
+            controls,
         )
         .with_credential(credential.clone());
         let logs = Logs::new(host, runs.clone(), observe_every);
         let labeller = github.clone();
+        let relabeller = github.clone();
         let poller = Poller::new(
             github,
             credential.clone(),
@@ -248,6 +257,7 @@ impl App {
         );
         let retention = Retention::new(store.clone(), runs.clone(), retention_host);
         let state = AppState {
+            github: relabeller,
             logs,
             retention,
             runs,

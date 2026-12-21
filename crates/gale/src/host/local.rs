@@ -20,6 +20,7 @@ use tokio::process::Command;
 use super::{
     BoxSpec, Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, ImageSpec,
     Inspected, LOCAL, LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
+    Signal, SignalFailure,
 };
 use crate::run_log::LogSource;
 use crate::spindrift;
@@ -489,6 +490,10 @@ impl Host for LocalHost {
 
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, io::Result<Observed>> {
         Box::pin(async move { self.observe_now(&run, offset) })
+    }
+
+    fn signal(&self, run: RunProcess, signal: Signal) -> HostFuture<'_, Result<(), SignalFailure>> {
+        Box::pin(self.signal_now(run, signal))
     }
 
     fn remove_box(&self, spec: BoxSpec) -> HostFuture<'_, Result<(), HostFailure>> {

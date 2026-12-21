@@ -560,6 +560,48 @@ impl GitHub {
         Ok(())
     }
 
+    /// Retry (R-RUN-6): puts issue `number` of `repo` back on the Queue's
+    /// eligible label `add`, then takes `remove` off (labels the issue does
+    /// not carry are fine). The Operator's control, not gale's own label
+    /// (ADR 0002). The error is a sentence gale wrote.
+    pub async fn relabel(
+        &self,
+        token: &Secret,
+        repo: &str,
+        number: u64,
+        add: &str,
+        remove: &[String],
+    ) -> Result<(), String> {
+        let added = self
+            .rest(
+                token,
+                reqwest::Method::POST,
+                &format!("/repos/{repo}/issues/{number}/labels"),
+                Some(json!({ "labels": [add] })),
+            )
+            .await?;
+        if !added.is_success() {
+            return Err(format!("GitHub answered {} adding {add}", added.as_u16()));
+        }
+        for old in remove {
+            let removed = self
+                .rest(
+                    token,
+                    reqwest::Method::DELETE,
+                    &format!("/repos/{repo}/issues/{number}/labels/{}", encode_path(old)),
+                    None,
+                )
+                .await?;
+            if !removed.is_success() && removed != StatusCode::NOT_FOUND {
+                return Err(format!(
+                    "GitHub answered {} removing {old}",
+                    removed.as_u16()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Sends one GraphQL query; the answer's `data` and `errors`.
     async fn graphql(
         &self,

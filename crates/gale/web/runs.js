@@ -155,6 +155,47 @@ async function call(path) {
 export const issueRuns = async (consumer, issue) =>
   (await call(`/api/runs?consumer=${encodeURIComponent(consumer)}&issue=${issue}&limit=50`)).runs;
 
+/** Each control's button text (R-RUN-6). */
+export const CONTROL_LABELS = {
+  run_next: 'Run next',
+  stop: 'Stop',
+  cancel: 'Cancel',
+  force_kill: 'Force kill',
+  retry: 'Retry',
+};
+
+/**
+ * The controls an issue's status allows (R-WEB-3): Run next on an eligible
+ * Queue item with no Run, else what the shown Run's snapshot lists, with
+ * Retry only when that Run is the issue's latest. `item` is the Queue item
+ * (if any), `run` the shown Run, `latest` the issue's newest Run.
+ */
+export function controlsFor(item, run, latest) {
+  if (item && !item.run && (item.status === 'eligible' || item.status === 'recover')) {
+    return ['run_next'];
+  }
+  if (!run) return [];
+  return (run.controls ?? []).filter((c) => c !== 'retry' || run.id === latest?.id);
+}
+
+/**
+ * Uses control `which` on `{consumer, issue, run}`. Resolves to gale's
+ * snapshot; rejects with gale's message.
+ */
+export async function control(which, { consumer, issue, run }) {
+  const [path, body] = which === 'run_next'
+    ? [`/api/consumers/${encodeURIComponent(consumer)}/run-next`, { issue }]
+    : [`/api/runs/${encodeURIComponent(run)}/${which.replace('_', '-')}`, undefined];
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: body ? { 'content-type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json?.error?.message ?? `gale answered ${res.status}.`);
+  return json;
+}
+
 /** The issue's Actions, newest first. */
 export const issueActivity = async (consumer, issue) =>
   (await call(`/api/activity?issue=${encodeURIComponent(consumer)}/${issue}`)).actions;

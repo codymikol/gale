@@ -2,6 +2,7 @@ import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import { firstCondition, runsLine, setPaused } from '../consumers.js';
 import { age, filters, groupOf, rowLine, visible } from '../queue.js';
+import { CONTROL_LABELS, control, controlsFor } from '../runs.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -13,7 +14,8 @@ const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 
  * headers: the name in display type, the repo, live Runs against the cap,
  * the Footprint, the first condition as a sentence, and Pause / Resume. Under each, the issues the state and text filters keep: the
  * number and title, then the status and its reason in words, with the
- * Kind and age on the right. A Consumer with no matching issues stays
+ * Kind, age and only the controls the status allows on the right
+ * (R-RUN-6: Run next, Stop, Cancel, Force kill). A Consumer with no matching issues stays
  * visible. A header opens `#consumer=<name>`, a row `#issue=<name>/<n>`.
  */
 class GaleIssueList extends GaleElement {
@@ -41,7 +43,8 @@ class GaleIssueList extends GaleElement {
     .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .num { color: var(--muted); margin-right: 6px; }
     .why { grid-column: 2; color: var(--muted); }
-    .side { grid-row: 1 / span 2; grid-column: 3; color: var(--muted); display: flex; gap: 12px; }
+    .side { grid-row: 1 / span 2; grid-column: 3; color: var(--muted); display: flex; gap: 12px; align-items: baseline; }
+    .side button { padding: 2px 8px; }
     .empty { color: var(--muted); margin: 0 0 14px; }
   `);
 
@@ -59,6 +62,10 @@ class GaleIssueList extends GaleElement {
   subscribe() {
     this.listen('consumer', () => this.render());
     this.listen('queue', () => this.render());
+    // A live row's controls follow its Run (Force kill after the timeout).
+    this.listen('run', (run) => {
+      if (run.live || this.shadowRoot.querySelector(`[data-run="${CSS.escape(run.id)}"]`)) this.render();
+    });
     this.listen('reset', () => this.render());
   }
 
@@ -92,6 +99,23 @@ class GaleIssueList extends GaleElement {
     for (const b of this.shadowRoot.querySelectorAll('[data-name]')) {
       b.addEventListener('click', () => { location.hash = `consumer=${encodeURIComponent(b.dataset.name)}`; });
     }
+    for (const b of this.shadowRoot.querySelectorAll('[data-control]')) {
+      b.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        b.disabled = true;
+        try {
+          await control(b.dataset.control, {
+            consumer: b.dataset.consumer,
+            issue: Number(b.dataset.issue),
+            run: b.dataset.run,
+          });
+        } catch (err) {
+          b.disabled = false;
+          b.title = err.message;
+        }
+      });
+    }
     for (const b of this.shadowRoot.querySelectorAll('[data-pause]')) {
       b.addEventListener('click', async () => {
         b.disabled = true;
@@ -107,10 +131,15 @@ class GaleIssueList extends GaleElement {
 
   row(consumer, item) {
     const href = `#issue=${encodeURIComponent(consumer.name)}/${item.number}`;
+    const run = item.run ? store.get('run', item.run) : null;
+    const buttons = controlsFor(item, run, run)
+      .filter((c) => c !== 'retry')
+      .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
+      .join('');
     return `<li><a href="${href}">
       <span class="mark ${MARK[groupOf(item.status)]}"></span>
       <span class="title"><span class="num">#${item.number}</span>${esc(item.title)}</span>
-      <span class="side"><span>${esc(item.kind)}</span><time datetime="${esc(item.updated_at)}">${age(item.updated_at)}</time></span>
+      <span class="side">${buttons}<span>${esc(item.kind)}</span><time datetime="${esc(item.updated_at)}">${age(item.updated_at)}</time></span>
       <span class="why">${esc(rowLine(item))}</span>
     </a></li>`;
   }
