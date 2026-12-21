@@ -186,6 +186,39 @@ async fn the_github_tab_and_the_first_run_screen_are_served() {
 }
 
 #[tokio::test]
+async fn the_browser_tab_and_the_tab_signals_are_served() {
+    let gale = TestGale::start().await;
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+
+    let main = text(get(&gale, "/main.js").await.2);
+    assert!(main.contains("./components/gale-browser-settings.js"));
+    let settings = text(get(&gale, "/components/gale-settings.js").await.2);
+    assert!(settings.contains("browser: 'gale-browser-settings'"));
+    let tab = text(get(&gale, "/components/gale-browser-settings.js").await.2);
+    for part in [
+        "Save changes",
+        "Light",
+        "Dark",
+        "System",
+        "Allow notifications",
+        "name=\"problems\"",
+        "name=\"endings\"",
+    ] {
+        assert!(tab.contains(part), "This browser lacks {part}");
+    }
+    let app = text(get(&gale, "/components/gale-app.js").await.2);
+    assert!(app.contains("document.title = titleText("));
+    assert!(app.contains("notifier.onSnapshot"));
+    let html = text(get(&gale, "/").await.2);
+    assert!(html.contains(r#"rel="icon""#), "{html}");
+    let (status, ty, _) = get(&gale, "/favicon.svg").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ty.starts_with("image/svg+xml"), "{ty}");
+    let (status, _, _) = get(&gale, "/notices.js").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn an_unknown_asset_is_a_404() {
     let gale = TestGale::start().await;
     let (status, _, _) = get(&gale, "/no-such-file.js").await;

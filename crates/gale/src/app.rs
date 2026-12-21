@@ -20,6 +20,7 @@ use crate::github::{self, GitHub};
 use crate::host::Host;
 use crate::host::local::LocalHost;
 use crate::linux_builder::{self, LinuxBuilder};
+use crate::notices::{self, Notices};
 use crate::poll::{self, Poller};
 use crate::prepare::{self, Prepares};
 use crate::retention::{self, Retention};
@@ -60,6 +61,8 @@ pub struct AppState {
     pub retention: Retention,
     /// GitHub's API, for the Operator's Retry (R-RUN-6).
     pub github: GitHub,
+    /// What the Operator should know about (R-NOT-1).
+    pub notices: Notices,
 }
 
 impl AppState {
@@ -109,6 +112,9 @@ pub struct Options {
     /// Whether gale re-mints due installation tokens on its own; `false`
     /// re-mints only when asked ([`Credential::maintain`]).
     pub remint: bool,
+    /// How long after a start a problem held before it is not cleared
+    /// ([`notices::GRACE`]).
+    pub notice_grace: Duration,
 }
 
 impl Default for Options {
@@ -128,6 +134,7 @@ impl Default for Options {
             remint_after: credential::REMINT_AFTER,
             mint_retry: credential::MINT_RETRY,
             remint: true,
+            notice_grace: notices::GRACE,
         }
     }
 }
@@ -186,6 +193,7 @@ impl App {
             remint_after,
             mint_retry,
             remint,
+            notice_grace,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -257,7 +265,9 @@ impl App {
             linux_builder.clone(),
         );
         let retention = Retention::new(store.clone(), runs.clone(), retention_host);
+        let notices = Notices::new(store.clone(), events.clone(), notice_grace).await?;
         let state = AppState {
+            notices,
             github: relabeller,
             logs,
             retention,
@@ -273,6 +283,7 @@ impl App {
             linux_builder,
             meter,
         };
+        state.notices.start(&state.runs).await?;
         let first_start = first_start(&state).await?;
         state.refresh_status().await?;
         state.secrets.publish_all().await?;
@@ -462,6 +473,7 @@ async fn follow_runs(state: AppState, mut changes: broadcast::Receiver<runs::Cha
                     consumer: c.name,
                     run: String::new(),
                     ended: true,
+                    by_operator: false,
                 })
                 .collect(),
             Err(broadcast::error::RecvError::Closed) => return,

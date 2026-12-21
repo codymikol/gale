@@ -500,6 +500,8 @@ pub struct Change {
     pub run: String,
     /// The Run ended with this change.
     pub ended: bool,
+    /// It ended after the Operator's Stop, Cancel or Force kill.
+    pub by_operator: bool,
 }
 
 /// Automatic recovers of one issue in a row after which gale stops
@@ -1474,6 +1476,8 @@ impl Runs {
         let Some(mut run) = self.inner.live.lock().unwrap().get(id).cloned() else {
             return;
         };
+        // Read before the ending clears the overlay (R-NOT-1).
+        let by_operator = run.overlay.is_some() || run.force_killed;
         run.state = state;
         run.reason = reason;
         run.exit_code = code;
@@ -1539,7 +1543,12 @@ impl Runs {
         self.inner.again.lock().unwrap().remove(id);
         tracing::info!(run = %id, state = run.status, "a Run ended");
         self.publish(&run);
-        self.announce(&run, true);
+        let _ = self.inner.changes.send(Change {
+            consumer: run.consumer.clone(),
+            run: run.id.clone(),
+            ended: true,
+            by_operator,
+        });
         if state == RunState::Lost {
             self.remove_box(&run).await;
         }
@@ -1987,6 +1996,7 @@ impl Runs {
             consumer: run.consumer.clone(),
             run: run.id.clone(),
             ended,
+            by_operator: false,
         });
     }
 }
