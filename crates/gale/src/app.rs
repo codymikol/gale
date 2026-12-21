@@ -189,6 +189,7 @@ impl App {
             events.clone(),
             host,
             secrets.clone(),
+            prepares.clone(),
             observe_every,
         );
         let poller = Poller::new(

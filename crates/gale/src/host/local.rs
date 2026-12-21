@@ -18,11 +18,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
 use super::{
-    Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, Inspected, LOCAL,
-    LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
+    Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, ImageSpec, Inspected,
+    LOCAL, LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
 };
 use crate::spindrift;
 
+mod image;
 mod run;
 
 pub use run::process_start;
@@ -475,6 +476,14 @@ impl Host for LocalHost {
 
     fn launch(&self, spec: LaunchSpec) -> HostFuture<'_, Result<RunProcess, HostFailure>> {
         Box::pin(self.launch_now(spec))
+    }
+
+    fn probe_image(&self, spec: ImageSpec) -> HostFuture<'_, Result<(), HostFailure>> {
+        Box::pin(async move { self.probe_image_now(&spec).await })
+    }
+
+    fn probe_runtime<'a>(&'a self, runtime: &'a str) -> HostFuture<'a, Result<(), HostFailure>> {
+        Box::pin(self.probe_runtime_now(runtime))
     }
 
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, io::Result<Observed>> {

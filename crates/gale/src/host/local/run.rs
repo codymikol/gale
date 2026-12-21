@@ -53,6 +53,17 @@ impl LocalHost {
         let fail = |what: &str, e: io::Error| HostFailure(format!("{what}: {e}"));
         let dir = self.run_dir(&spec.run);
         create_private_dir(&dir).map_err(|e| fail("could not make the Run directory", e))?;
+        // A relaunch after a missing image (R-SUP-5) reuses the directory:
+        // the first attempt's exit must not read as the second's. Its
+        // output stays in the logs, and its report was empty.
+        for file in ["exit_code", "pid"] {
+            match std::fs::remove_file(dir.join(file)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(fail("could not clear the Run directory", e));
+                }
+                _ => {}
+            }
+        }
         for file in ["report.jsonl", "stdout.log", "stderr.log"] {
             std::fs::OpenOptions::new()
                 .create(true)
