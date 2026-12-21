@@ -147,6 +147,16 @@ pub struct RunProcess {
     pub wrapper_start: Option<String>,
 }
 
+/// The Box of one issue of a Consumer, for [`Host::remove_box`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxSpec {
+    pub consumer: String,
+    pub issue: u64,
+    /// The Prepared revision's `RUNTIME` (`podman`, `docker`, `rancher`,
+    /// `bwrap`).
+    pub runtime: String,
+}
+
 /// What [`Host::observe`] found in a Run's directory.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Observed {
@@ -227,6 +237,11 @@ pub trait Host: Send + Sync + 'static {
     /// Looks at a Run's directory: its exit status if it exited, the report
     /// from `offset` on, and whether it is gone without one.
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, std::io::Result<Observed>>;
+
+    /// Force-removes the Box container a Run of `spec.issue` started from
+    /// the Consumer's Clone would have left (R-REC-3), if its runtime has
+    /// containers. A missing container is not a failure.
+    fn remove_box(&self, spec: BoxSpec) -> HostFuture<'_, Result<(), HostFailure>>;
 
     /// Deletes an ended Run's directory, if there is one (R-PKG-4).
     fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, std::io::Result<()>>;

@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
 use super::{
-    Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, Inspected, LOCAL,
+    BoxSpec, Built, CloneSpec, Cloned, FetchSpec, Host, HostFailure, HostFuture, Inspected, LOCAL,
     LaunchSpec, Observed, PrepareFailure, PrepareSpec, RunOutput, RunProcess,
 };
 use crate::spindrift;
@@ -479,6 +479,10 @@ impl Host for LocalHost {
 
     fn observe(&self, run: RunProcess, offset: u64) -> HostFuture<'_, io::Result<Observed>> {
         Box::pin(async move { self.observe_now(&run, offset) })
+    }
+
+    fn remove_box(&self, spec: BoxSpec) -> HostFuture<'_, Result<(), HostFailure>> {
+        Box::pin(self.remove_box_now(spec))
     }
 
     fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, io::Result<()>> {
