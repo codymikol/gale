@@ -533,11 +533,7 @@ impl Viewer {
     /// One read of every file from the viewer's position; whether it found
     /// anything.
     async fn read_round(&mut self) -> bool {
-        let sources = self
-            .host
-            .log_sources(&self.run)
-            .await
-            .unwrap_or_default();
+        let sources = self.host.log_sources(&self.run).await.unwrap_or_default();
         let mut found = false;
         for (source, _) in sources {
             let at = self.pos.get(&source);

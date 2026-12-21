@@ -73,7 +73,11 @@ async fn launch(gale: &TestGale, n: u64, script: &str) -> String {
     );
     gale.app.state().poller.poll_now().await;
     let page = until(gale, "/api/runs", "a Run", |p| {
-        p["runs"].as_array().unwrap().iter().any(|r| r["issue"] == n)
+        p["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["issue"] == n)
     })
     .await;
     page["runs"]
@@ -102,10 +106,7 @@ fn run_dir(gale: &TestGale, id: &str) -> PathBuf {
 }
 
 fn clone_logs(gale: &TestGale) -> PathBuf {
-    gale.app
-        .data_dir()
-        .repos_dir()
-        .join("api/.spindrift/logs")
+    gale.app.data_dir().repos_dir().join("api/.spindrift/logs")
 }
 
 /// Two Box passes, each writing its Pass log only after its `box` record.
@@ -241,7 +242,10 @@ async fn opening_a_live_run_streams_its_output_report_and_pass_lines() {
         .collect();
     assert_eq!(reports.len(), 1, "{seen:#?}");
     assert_eq!(reports[0]["event"], "box");
-    assert!(seen.iter().all(|f| f.id.is_some()), "every line has a cursor");
+    assert!(
+        seen.iter().all(|f| f.id.is_some()),
+        "every line has a cursor"
+    );
 
     // Lines written later stream as they are written.
     open(&gates[0]);
@@ -251,11 +255,20 @@ async fn opening_a_live_run_streams_its_output_report_and_pass_lines() {
             later.extend(read_until(&mut stream, text, |f| says(f, "pass", text)).await);
         }
     }
-    let fix = later.iter().find(|f| says(f, "pass", "fixer line")).unwrap();
+    let fix = later
+        .iter()
+        .find(|f| says(f, "pass", "fixer line"))
+        .unwrap();
     assert_eq!(fix.json()["pass"], "fix-pass-1");
     open(&gates[1]);
-    let rest = read_until(&mut stream, "the end", |f| f.event.as_deref() == Some("end")).await;
-    assert!(rest.iter().any(|f| says(f, "output", "launcher done")), "{rest:#?}");
+    let rest = read_until(&mut stream, "the end", |f| {
+        f.event.as_deref() == Some("end")
+    })
+    .await;
+    assert!(
+        rest.iter().any(|f| says(f, "output", "launcher done")),
+        "{rest:#?}"
+    );
     assert!(
         rest.iter().any(|f| f.event.as_deref() == Some("report")
             && f.json()["text"].as_str().unwrap().contains("settled")),
@@ -263,4 +276,160 @@ async fn opening_a_live_run_streams_its_output_report_and_pass_lines() {
     );
     // The stream ends with the Run.
     assert!(stream.next_event().await.is_none());
+}
+
+/// Writes `$1` numbered lines (from `$2`) to stdout and the Pass log.
+const COUNTING: &str = r#"
+mkdir -p .spindrift/logs
+lines() { i=$2; while [ $i -lt $(( $2 + $1 )) ]; do echo "out $i"; echo "agent $i" >> .spindrift/logs/issue-$FAKE_ISSUE.log; i=$((i+1)); done; }
+report '{"event":"box","issue":"'$FAKE_ISSUE'","phase":"initial","pass_log":".spindrift/logs/issue-'$FAKE_ISSUE'.log"}'
+lines 50 0
+gate more
+lines 50 50
+gate end
+lines 50 100
+report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
+"#;
+
+fn texts(frames: &[Frame], event: &str) -> Vec<String> {
+    frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some(event))
+        .map(|f| f.json()["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn numbered(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix} {i}")).collect()
+}
+
+#[tokio::test]
+async fn reconnecting_with_a_cursor_resumes_without_gaps_or_duplicates() {
+    let gale = ready().await;
+    let gates = ["more", "end"].map(|g| gate(&gale, 3, g));
+    let id = launch(&gale, 3, COUNTING).await;
+    let linked = run_dir(&gale, &id).join("pass/issue-3.log");
+    eventually("the Pass log has 50 lines", || {
+        std::fs::read_to_string(&linked).is_ok_and(|t| t.lines().count() == 50)
+    })
+    .await;
+
+    // A first visit reads part of the log and goes away.
+    let mut first = watch(&gale, &id, None).await;
+    let mut seen = Vec::new();
+    for (event, text) in [("pass", "agent 49"), ("output", "out 49")] {
+        if !seen.iter().any(|f| says(f, event, text)) {
+            seen.extend(read_until(&mut first, text, |f| says(f, event, text)).await);
+        }
+    }
+    let cursor = seen.last().unwrap().id.clone().unwrap();
+    drop(first);
+    open(&gates[0]);
+    eventually("more lines", || {
+        std::fs::read_to_string(&linked).is_ok_and(|t| t.lines().count() == 100)
+    })
+    .await;
+
+    // The browser comes back with the last cursor as `Last-Event-ID`.
+    let mut req = request("GET", &format!("/api/runs/{id}/log"));
+    req.headers_mut()
+        .insert("last-event-id", cursor.parse().unwrap());
+    let mut second = Stream::new(gale.send_authed(req).await);
+    seen.extend(read_until(&mut second, "agent 99", |f| says(f, "pass", "agent 99")).await);
+    let cursor = seen.last().unwrap().id.clone().unwrap();
+    drop(second);
+    open(&gates[1]);
+
+    // And again with `from`, after the Run ended.
+    until(&gale, &format!("/api/runs/{id}"), "settled", |r| {
+        r["state"] == "settled"
+    })
+    .await;
+    let mut third = watch(&gale, &id, Some(&cursor)).await;
+    seen.extend(read_until(&mut third, "the end", |f| f.event.as_deref() == Some("end")).await);
+
+    assert_eq!(texts(&seen, "pass"), numbered("agent", 150));
+    assert_eq!(texts(&seen, "output"), numbered("out", 150));
+    assert_eq!(texts(&seen, "report").len(), 2);
+}
+
+#[tokio::test]
+async fn viewers_of_a_run_share_one_tailer_which_stops_when_they_all_leave() {
+    let gale = ready().await;
+    let end = gate(&gale, 4, "end");
+    let id = launch(&gale, 4, TALKING).await;
+    let logs = gale.app.state().logs.clone();
+    assert_eq!(logs.tailers(), 0, "nobody watches yet");
+
+    let mut a = watch(&gale, &id, None).await;
+    let mut b = watch(&gale, &id, None).await;
+    for s in [&mut a, &mut b] {
+        read_until(s, "launcher starting", |f| {
+            says(f, "output", "launcher starting")
+        })
+        .await;
+    }
+    assert_eq!(logs.tailers(), 1);
+    drop(a);
+    assert_eq!(logs.tailers(), 1, "one viewer is left");
+    drop(b);
+    eventually("the tailer stopped", || logs.tailers() == 0).await;
+    open(&end);
+}
+
+#[tokio::test]
+async fn an_ended_runs_log_is_its_last_64_kb_then_the_end() {
+    let gale = ready().await;
+    let id = launch(
+        &gale,
+        5,
+        r#"
+i=0; while [ $i -lt 3000 ]; do echo "a line of output number $i"; i=$((i+1)); done
+report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
+"#,
+    )
+    .await;
+    until(&gale, &format!("/api/runs/{id}"), "settled", |r| {
+        r["state"] == "settled"
+    })
+    .await;
+
+    let mut stream = watch(&gale, &id, None).await;
+    let seen = read_until(&mut stream, "the end", |f| {
+        f.event.as_deref() == Some("end")
+    })
+    .await;
+    let out = texts(&seen, "output");
+    let bytes: usize = out.iter().map(|l| l.len() + 1).sum();
+    assert!(
+        (16 * 1024..=64 * 1024).contains(&bytes),
+        "about 64 KB of backfill, at line starts: {bytes}"
+    );
+    assert_eq!(out.last().unwrap(), "a line of output number 2999");
+    assert!(out[0].starts_with("a line of output number "), "{}", out[0]);
+    assert_eq!(
+        gale.app.state().logs.tailers(),
+        0,
+        "an ended Run needs none"
+    );
+    assert!(stream.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn an_unknown_run_or_a_bad_cursor_is_refused() {
+    let gale = ready().await;
+    let res = gale
+        .send_authed(request("GET", "/api/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/log"))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let id = launch(&gale, 6, "echo hi\n").await;
+    let res = gale
+        .send_authed(request(
+            "GET",
+            &format!("/api/runs/{id}/log?from=..%2Fetc%3D1"),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(res).await["error"]["code"], "bad_cursor");
 }

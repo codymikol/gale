@@ -103,7 +103,11 @@ async fn log(
     let from = match given {
         None => None,
         Some(text) => Some(Cursor::parse(&text).ok_or_else(|| {
-            ApiError::new(StatusCode::BAD_REQUEST, "bad_cursor", "That is not a log cursor.")
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_cursor",
+                "That is not a log cursor.",
+            )
         })?),
     };
     Ok(state.logs.stream(&run.id, from).await.into_response())
