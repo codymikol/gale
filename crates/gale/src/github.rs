@@ -3,9 +3,10 @@
 //! It checks a token (the gale credential's Test) over REST, and polls
 //! (R-POL-1 to R-POL-3) over GraphQL with three queries: `Poll` (per batch
 //! of Consumers, their label lists and default branch tips), `Refs`
-//! (issues' states and native blockers, aliased per 100) and `Reach`
-//! (whether an Unreachable Consumer can be seen again). The App's
-//! installation calls grow here.
+//! (issues' states and native blockers, aliased per 100), `Reach`
+//! (whether an Unreachable Consumer can be seen again) and `Touches`
+//! (issues' bodies and their open PRs' changed files, for the touch gate).
+//! The App's installation calls grow here.
 
 use std::time::Duration;
 
@@ -90,6 +91,12 @@ pub const POLL_BATCH: usize = 50;
 
 /// The most issues one `Refs` query asks about (R-POL-3).
 pub const REFS_BATCH: usize = 100;
+
+/// The most issues one `Touches` query asks about.
+pub const TOUCHES_BATCH: usize = 50;
+
+/// How many of an open PR's changed files gale reads for its touch-set.
+pub const PR_FILES_FIRST: usize = 100;
 
 /// How many issues of each label list one poll reads.
 pub const LIST_FIRST: usize = 50;
@@ -178,6 +185,25 @@ pub struct Resolved {
     pub states: Vec<Option<bool>>,
     /// Per asked issue: its native blockers, or `None` when unseen.
     pub blockers: Vec<Option<Vec<NativeBlocker>>>,
+}
+
+/// An issue whose touch-set gale needs (R-RUN-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchAsk {
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
+    /// The head branch its open PR would be from.
+    pub branch: String,
+}
+
+/// What a `Touches` query learned of one issue.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Touched {
+    /// Its body; `None` when gale cannot see the issue.
+    pub body: Option<String>,
+    /// The changed files of its open PR from the asked branch, if any.
+    pub pr_files: Vec<String>,
 }
 
 const ISSUE_FIELDS: &str = "totalCount nodes { number title updatedAt body labels(first: 50) { nodes { name } } issueDependenciesSummary { blockedBy totalBlockedBy } }";
@@ -537,6 +563,58 @@ impl GitHub {
                                 .collect()
                         }));
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each issue's body and its open PR's changed files (R-RUN-2), with
+    /// aliased `Touches` queries of [`TOUCHES_BATCH`] issues each. The
+    /// answer is in the same order as `asks`; `None` for a repo gale
+    /// cannot see.
+    pub async fn touches(
+        &self,
+        token: &Secret,
+        asks: &[TouchAsk],
+    ) -> Result<Vec<Option<Touched>>, QueryError> {
+        let mut out = Vec::with_capacity(asks.len());
+        for batch in asks.chunks(TOUCHES_BATCH) {
+            let mut params = Vec::new();
+            let mut body = String::new();
+            let mut vars = serde_json::Map::new();
+            for (j, ask) in batch.iter().enumerate() {
+                let (owner, name) = split_repo(&ask.repo);
+                params.push(format!(
+                    "$o{j}: String!, $n{j}: String!, $k{j}: Int!, $h{j}: String!"
+                ));
+                vars.insert(format!("o{j}"), owner.into());
+                vars.insert(format!("n{j}"), name.into());
+                vars.insert(format!("k{j}"), ask.number.into());
+                vars.insert(format!("h{j}"), ask.branch.clone().into());
+                body.push_str(&format!(
+                    " t{j}: repository(owner: $o{j}, name: $n{j}) {{ issue(number: $k{j}) {{ body }} \
+                     pullRequests(headRefName: $h{j}, states: OPEN, first: 1) {{ nodes {{ \
+                     files(first: {PR_FILES_FIRST}) {{ nodes {{ path }} }} }} }} }}"
+                ));
+            }
+            let query = format!("query Touches({}) {{{body} }}", params.join(", "));
+            let (data, _) = self.graphql(token, query, vars).await?;
+            for j in 0..batch.len() {
+                let repo = &data[&format!("t{j}")];
+                if repo.is_null() {
+                    out.push(None);
+                    continue;
+                }
+                out.push(Some(Touched {
+                    body: repo["issue"]["body"].as_str().map(str::to_owned),
+                    pr_files: repo["pullRequests"]["nodes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|pr| pr["files"]["nodes"].as_array().into_iter().flatten())
+                        .filter_map(|f| f["path"].as_str().map(str::to_owned))
+                        .collect(),
+                }));
             }
         }
         Ok(out)

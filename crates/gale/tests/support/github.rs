@@ -11,7 +11,9 @@
 //!   as `c{i} { defaultBranchRef, dispatch, research, recover }`;
 //! - `Refs`: `x{j}` (`xo/xn/xk`: an issue's state) and `b{j}` (`bo/bn/bk`:
 //!   an issue's native blockers);
-//! - `Reach`: `c{i} { id }`.
+//! - `Reach`: `c{i} { id }`;
+//! - `Touches`: `t{j}` (`o/n/k/h`: an issue's body and the changed files of
+//!   the open PR from branch `h`).
 //!
 //! A repo the fake does not know, or has hidden, is `null` with a
 //! `NOT_FOUND` error, as GitHub answers a repo a token cannot see.
@@ -89,6 +91,8 @@ struct FakeRepo {
     hidden: bool,
     oid: Option<String>,
     issues: Vec<FakeIssue>,
+    /// Open PRs: head branch and changed files.
+    pulls: Vec<(String, Vec<String>)>,
     /// The repo's labels, as created through the API.
     labels: Vec<String>,
 }
@@ -194,6 +198,18 @@ impl FakeGitHub {
         let r = inner.repos.entry(repo.to_owned()).or_default();
         r.issues.retain(|i| i.number != issue.number);
         r.issues.push(issue);
+    }
+
+    /// Opens a PR in `repo` from `branch` that changes `files`, replacing
+    /// any from that branch.
+    pub fn pull(&self, repo: &str, branch: &str, files: &[&str]) {
+        let mut inner = self.inner.lock().unwrap();
+        let r = inner.repos.entry(repo.to_owned()).or_default();
+        r.pulls.retain(|(b, _)| b != branch);
+        r.pulls.push((
+            branch.to_owned(),
+            files.iter().map(|f| f.to_string()).collect(),
+        ));
     }
 
     /// Whether the credential can see `repo`.
@@ -405,6 +421,41 @@ async fn graphql(
                     };
                     data.insert(alias, value);
                 }
+            }
+        }
+        "Touches" => {
+            for j in 0.. {
+                let (Some(o), Some(n)) = (s(format!("o{j}")), s(format!("n{j}"))) else {
+                    break;
+                };
+                let k = vars[format!("k{j}")].as_u64().unwrap();
+                let head = s(format!("h{j}")).unwrap();
+                let name = format!("{o}/{n}");
+                let alias = format!("t{j}");
+                let Some(repo) = visible(&name) else {
+                    data.insert(alias.clone(), Value::Null);
+                    errors.push(not_found(&alias, &name));
+                    continue;
+                };
+                let issue = repo
+                    .issues
+                    .iter()
+                    .find(|i| i.number == k)
+                    .map(|i| json!({"body": i.body}))
+                    .unwrap_or(Value::Null);
+                let pulls: Vec<Value> = repo
+                    .pulls
+                    .iter()
+                    .filter(|(b, _)| *b == head)
+                    .map(|(_, files)| {
+                        json!({"files": {"nodes": files.iter()
+                            .map(|f| json!({"path": f})).collect::<Vec<_>>()}})
+                    })
+                    .collect();
+                data.insert(
+                    alias,
+                    json!({"issue": issue, "pullRequests": {"nodes": pulls}}),
+                );
             }
         }
         _ => {

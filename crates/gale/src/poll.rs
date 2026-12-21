@@ -12,6 +12,13 @@
 //! query per 100 issues. Closed body refs are remembered, as closed is
 //! final enough.
 //!
+//! Touch-sets (R-RUN-2): each poll asks, with `Touches` queries, for the
+//! body and open-PR changed files of every touch-gated item (dispatch and
+//! recover) and every live Run's issue, which spindrift has usually moved
+//! off the polled lists. An item's touch-set is its declared `## Touches`
+//! plus those files; a live Run keeps its last known one when a query
+//! fails.
+//!
 //! When GitHub's default branch tip differs from the Clone's, the Consumer
 //! is fetched (at most one fetch each at a time), which Prepares the new
 //! tip (R-CON-4). A Consumer the credential cannot see is Unreachable: it
@@ -33,18 +40,19 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::admission::walk::{Code, Key, Verdict, Walk};
+use crate::admission::walk::{self, Code, Key, Verdict, Walk};
 use crate::blockers::{self, Ref};
 use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
 use crate::credential::Credential;
 use crate::events::{Events, Kind};
 use crate::github::{
     self, GitHub, IssueRef, Lists, NativeBlocker, PollTarget, Polled, PolledIssue, PolledRepo,
-    QueryError, Resolved,
+    QueryError, Resolved, TouchAsk, Touched,
 };
 use crate::runs::{Run, RunState, Runs};
 use crate::secrets::Secret;
 use crate::spindrift::{Labels, Tier};
+use crate::touches;
 
 /// How often gale polls (R-POL-1).
 pub const EVERY: Duration = Duration::from_secs(60);
@@ -63,13 +71,14 @@ pub enum QueueKind {
 
 /// A Queue item's status (R-RUN-1), or its live Run's state (R-WEB-3:
 /// rows are issues, and an issue being worked shows its Run). Touch-gated
-/// and Stranded come later.
+/// comes from the admission walk's verdict; Stranded comes later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {
     Eligible,
     Recover,
     Blocked,
+    TouchGated,
     Starting,
     Running,
     Gating,
@@ -100,6 +109,10 @@ pub struct Item {
     /// item's `reason`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Code>,
+    /// Its touch-set: the globs its body's `## Touches` declares, then its
+    /// open PR's changed files (R-RUN-2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -150,6 +163,7 @@ impl Queue {
                         tier: Tier::Normal,
                         position: None,
                         verdict: None,
+                        touches: Vec::new(),
                     });
                     self.items.last_mut().expect("just pushed")
                 }
@@ -173,6 +187,9 @@ impl Queue {
                 item.verdict = Some(verdict.code);
                 if verdict.code != Code::Launch {
                     item.reason = verdict.sentence.clone();
+                }
+                if verdict.code == Code::TouchGated {
+                    item.status = ItemStatus::TouchGated;
                 }
             }
         }
@@ -214,6 +231,8 @@ struct Memory {
     polls: u64,
     /// Each candidate's position and verdict in the last admission walk.
     walk: HashMap<Key, (u32, Verdict)>,
+    /// The touch-sets of polled items and live Runs' issues (R-RUN-2).
+    touches: HashMap<Key, Vec<String>>,
 }
 
 struct Inner {
@@ -273,6 +292,7 @@ impl Poller {
                     next_recheck: None,
                     polls: 0,
                     walk: HashMap::new(),
+                    touches: HashMap::new(),
                 }),
                 changed: watch::channel(0).0,
                 polled: watch::channel(0).0,
@@ -320,6 +340,20 @@ impl Poller {
         polled
             .with_runs(&self.inner.runs.live_for(consumer))
             .with_walk(&walk)
+    }
+
+    /// The touch-set of the Consumer's issue as last polled: its declared
+    /// `## Touches` and open-PR changed files (R-RUN-2). Empty when gale
+    /// knows none.
+    pub fn touches(&self, consumer: &str, issue: u64) -> Vec<String> {
+        self.inner
+            .memory
+            .lock()
+            .unwrap()
+            .touches
+            .get(&(consumer.to_owned(), issue))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Keeps the admission walk's positions and verdicts for the Queues
@@ -650,12 +684,95 @@ impl Poller {
                 }
             }
         }
+        // Touch-sets (R-RUN-2).
+        let mut asks: Vec<TouchAsk> = Vec::new();
+        let mut live_issues: HashMap<String, Vec<u64>> = HashMap::new();
+        for ((c, _), plan) in seen.iter().zip(&plans) {
+            let Some(prepared) = &c.prepared else {
+                continue;
+            };
+            let live: Vec<u64> = self
+                .inner
+                .runs
+                .live_for(&c.name)
+                .iter()
+                .filter(|r| walk::gated(r.kind))
+                .map(|r| r.issue)
+                .collect();
+            let mut numbers: Vec<u64> = plan
+                .iter()
+                .filter(|p| walk::gated(p.kind))
+                .map(|p| p.polled.number)
+                .collect();
+            numbers.extend(
+                live.iter()
+                    .filter(|n| !numbers.contains(n))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            asks.extend(numbers.into_iter().map(|number| TouchAsk {
+                repo: c.repo.clone(),
+                number,
+                branch: prepared.labels.branch(number),
+            }));
+            live_issues.insert(c.name.clone(), live);
+        }
+        let fetched: HashMap<IssueRef, Touched> = if asks.is_empty() {
+            HashMap::new()
+        } else {
+            match self
+                .ask(&mut token, |t| {
+                    let asks = &asks;
+                    async move { github.touches(&t, asks).await }
+                })
+                .await
+            {
+                Outcome::Answer(answers) => asks
+                    .iter()
+                    .zip(answers)
+                    .filter_map(|(a, t)| Some(((a.repo.clone(), a.number), t?)))
+                    .collect(),
+                Outcome::Stopped(why) => return Outcome::Stopped(why),
+                Outcome::Failed(why) => {
+                    tracing::warn!(reason = %why, "reading touch-sets failed");
+                    HashMap::new()
+                }
+            }
+        };
         for ((c, _), plan) in seen.iter().zip(plans) {
             let closed = self.inner.memory.lock().unwrap().closed.clone();
-            let items = plan
+            let items: Vec<Item> = plan
                 .into_iter()
-                .map(|p| p.item(&c.repo, &closed, &open, &named))
+                .map(|p| {
+                    let mut item = p.item(&c.repo, &closed, &open, &named);
+                    if let Some(t) = fetched.get(&(c.repo.clone(), item.number)) {
+                        add_all(&mut item.touches, &t.pr_files);
+                    }
+                    item
+                })
                 .collect();
+            {
+                let mut m = self.inner.memory.lock().unwrap();
+                let live = live_issues.remove(&c.name).unwrap_or_default();
+                m.touches.retain(|(name, n), _| {
+                    name != &c.name || live.contains(n) || items.iter().any(|i| i.number == *n)
+                });
+                for item in &items {
+                    m.touches
+                        .insert((c.name.clone(), item.number), item.touches.clone());
+                }
+                for n in live {
+                    if items.iter().any(|i| i.number == n) {
+                        continue;
+                    }
+                    // Not polled: its own body, else what gale last knew.
+                    if let Some(t) = fetched.get(&(c.repo.clone(), n)) {
+                        let mut set = t.body.as_deref().map(touches::parse).unwrap_or_default();
+                        add_all(&mut set, &t.pr_files);
+                        m.touches.insert((c.name.clone(), n), set);
+                    }
+                }
+            }
             self.publish(Queue {
                 consumer: c.name.clone(),
                 polled_at: Some(polled_at.clone()),
@@ -773,6 +890,15 @@ fn plan(repo: &str, polled: &PolledRepo, labels: Option<&Labels>) -> Vec<Planned
     out
 }
 
+/// Appends each of `more` not already in `set`.
+fn add_all(set: &mut Vec<String>, more: &[String]) {
+    for m in more {
+        if !set.contains(m) {
+            set.push(m.clone());
+        }
+    }
+}
+
 /// `#12` in `repo` itself, else `owner/name#12`.
 fn name_ref(repo: &str, (r, n): &IssueRef) -> String {
     if r == repo {
@@ -879,6 +1005,7 @@ impl Planned {
             run: None,
             position: None,
             verdict: None,
+            touches: touches::parse(&self.polled.body),
         }
     }
 }

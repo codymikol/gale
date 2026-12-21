@@ -307,6 +307,23 @@ pub struct Labels {
     /// its picks: it launches with `--yes`, which would dispatch them anyway.
     #[serde(default)]
     pub route: Vec<String>,
+    /// `BRANCH_PREFIX`: an issue's PR is from `<prefix><N>`
+    /// (`forge.AgentBranchName`). Its changed files join the issue's
+    /// touch-set (R-RUN-2).
+    #[serde(default = "branch_prefix")]
+    pub branch_prefix: String,
+}
+
+impl Labels {
+    /// The branch spindrift pushes issue `issue`'s work to.
+    pub fn branch(&self, issue: u64) -> String {
+        format!("{}{issue}", self.branch_prefix)
+    }
+}
+
+/// spindrift's default `BRANCH_PREFIX`.
+fn branch_prefix() -> String {
+    "agent/issue-".into()
 }
 
 impl Labels {
@@ -534,6 +551,9 @@ impl RunInput {
                 research: research_label(),
                 recover_trigger: recover_trigger_label(),
                 route: route_labels(setting("ISSUE_ROUTE").unwrap_or_default())?,
+                branch_prefix: setting("BRANCH_PREFIX")
+                    .filter(|p| !p.is_empty())
+                    .map_or_else(branch_prefix, str::to_owned),
             },
             image_tag: artifact("IMAGE_TAG").map(str::to_owned),
             closure_paths,
