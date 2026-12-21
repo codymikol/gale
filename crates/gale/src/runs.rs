@@ -63,6 +63,14 @@
 //! pauses launches host-wide until gale-wide Resume, and is neither a
 //! decline nor a Startup failure.
 //!
+//! # Layout
+//!
+//! This file holds the Run model, launching, supervision and endings. The
+//! rest of `impl Runs` lives beside it: `secrets` (what a Run's
+//! environment gets), `image` (a missing Box image), `startup` (Startup
+//! failures, the label swap, the automatic recover count) and `controls`
+//! (Stop, Cancel, Force kill).
+//!
 //! Every change is published as a `run` snapshot and announced on
 //! [`Runs::changes`] with the Consumer's name, which app.rs turns into a
 //! Queue republish, a `status` refresh and (when a Run ended) an admission
@@ -96,6 +104,15 @@ use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::settings;
 use crate::spindrift;
 use crate::store::{Store, StoreError};
+
+mod controls;
+mod image;
+mod secrets;
+mod startup;
+
+use image::{image_spec, probes_first};
+use startup::Counted;
+pub use startup::LabelSwap;
 
 /// How often a live Run's directory is looked at.
 pub const OBSERVE_EVERY: Duration = Duration::from_secs(1);
@@ -491,24 +508,6 @@ pub enum RunsError {
     Secrets(#[from] SecretsError),
 }
 
-/// Why gale did not launch a Run again after its Box image went missing
-/// (R-SUP-5). Each message is a sentence.
-#[derive(Debug)]
-enum Relaunch {
-    /// The image is still missing right after a re-Prepare: a Startup
-    /// failure.
-    StillMissing(String),
-    /// The runtime did not answer, the re-Prepare failed, or a Secret did
-    /// not resolve: not the Consumer's fault, so not a Startup failure.
-    NotRelaunched(String),
-}
-
-impl From<String> for Relaunch {
-    fn from(why: String) -> Relaunch {
-        Relaunch::NotRelaunched(why)
-    }
-}
-
 /// Why a Run control did nothing (R-API-3). Each message is a sentence.
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
@@ -601,27 +600,6 @@ pub const DECLINES: u32 = 3;
 /// Startup failures in a row that make a Consumer Unhealthy (R-RUN-5).
 pub const UNHEALTHY_AFTER: u32 = 2;
 
-/// What an ending did to the Startup-failure counters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Counted {
-    /// The Consumer's first Startup failure in a row: label the issue.
-    Label,
-    /// Its second: the Consumer is now Unhealthy, and no issue is labelled.
-    Unhealthy,
-    /// The Consumer was Unhealthy already (a Run launched before it was).
-    AlreadyUnhealthy,
-}
-
-/// A Startup failure's label swap (ADR 0002): `agent-startup-failed` on,
-/// the labels that put the issue in its Queue off.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabelSwap {
-    pub consumer: String,
-    pub run: String,
-    pub issue: u64,
-    pub remove: Vec<String>,
-}
-
 struct Inner {
     label_swaps: broadcast::Sender<LabelSwap>,
     store: Store,
@@ -652,15 +630,6 @@ struct Inner {
     /// The gale credential, for App-backed Runs' Forge credential (R-SEC-6).
     credential: Option<Credential>,
 }
-
-/// A Run's resolved Secret env, the names to unset, the entries resolved,
-/// and the App installation token file for `--gh-token-refresh-file`.
-type Resolution = (
-    Vec<(String, Secret)>,
-    Vec<String>,
-    Vec<(Scope, Name)>,
-    Option<PathBuf>,
-);
 
 /// Every Run on the `local` Host. Cheap to clone.
 #[derive(Clone)]
@@ -708,45 +677,6 @@ impl Runs {
             .expect("with_credential is called before Runs is shared")
             .credential = Some(credential);
         self
-    }
-
-    /// The App's installation token for the Consumer's Runs: `None` when
-    /// the Consumer has its own `GH_TOKEN`, or the credential is not an App
-    /// with an installation for its owner.
-    async fn app_forge(&self, consumer: &str) -> Result<Option<AppForge>, RunsError> {
-        let Some(credential) = &self.inner.credential else {
-            return Ok(None);
-        };
-        let name = Name::parse(spindrift::FORGE_SECRET).expect("a valid name");
-        match self
-            .inner
-            .secrets
-            .entry(&Scope::Consumer(consumer.to_owned()), &name)
-            .await
-        {
-            Ok(_) => return Ok(None),
-            Err(SecretsError::NotFound) => {}
-            Err(err) => return Err(err.into()),
-        }
-        let owned = consumer.to_owned();
-        let repo = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.query_row("SELECT repo FROM consumers WHERE name = ?1", [owned], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()
-            })
-            .await?
-            .unwrap_or_default();
-        let owner = crate::consumers::Repo::owner_of(&repo);
-        match credential.app_forge(owner).await? {
-            Ok(app) => Ok(app),
-            Err(failure) => Err(RunsError::SecretsUnavailable(format!(
-                "the Forge credential, {failure}"
-            ))),
-        }
     }
 
     /// Supervises every live Run again (adoption, ADR 0006). A Run that
@@ -1141,120 +1071,6 @@ impl Runs {
         Ok(())
     }
 
-    /// Prepares a `starting` Run's revision again and then launches it, in
-    /// the background: its Box image is missing (R-SUP-5, R-SUP-6).
-    fn relaunch_later(&self, run: Run, missing: String) {
-        let this = self.clone();
-        tokio::spawn(async move {
-            match this.prepare_again_and_launch(&run, &missing).await {
-                Ok(()) => {}
-                // A second miss right after a re-Prepare (R-SUP-5).
-                Err(Relaunch::StillMissing(why)) => {
-                    this.end(&run.id, RunState::StartupFailed, Some(why), None)
-                        .await;
-                }
-                // Not the Consumer's fault (R-SUP-5, R-SEC-3): spindrift
-                // never took it, and nothing is labelled or counted.
-                Err(Relaunch::NotRelaunched(why)) => {
-                    this.end(&run.id, RunState::Declined, Some(why), None).await;
-                }
-            }
-        });
-    }
-
-    /// Probes the runtime, re-Prepares the pinned revision, probes again
-    /// where gale probes before a launch, and launches. The error says why
-    /// it did not launch, and whether that is a Startup failure.
-    async fn prepare_again_and_launch(&self, run: &Run, missing: &str) -> Result<(), Relaunch> {
-        let sha = short(&run.sha).to_owned();
-        tracing::info!(run = %run.id, %missing, "a Run's Box image is missing: Preparing again");
-        if let Err(err) = actions::record(
-            &self.inner.store,
-            NewAction {
-                actor: Actor::Gale,
-                consumer: Some(run.consumer.clone()),
-                issue: Some(run.issue),
-                run: Some(run.id.clone()),
-                what: "reprepare".into(),
-                detail: format!(
-                    "The Box image of {sha} is missing ({missing}): Preparing it again before \
-                     launching #{}.",
-                    run.issue
-                ),
-            },
-        )
-        .await
-        {
-            tracing::error!(%err, run = %run.id, "could not record an Action");
-        }
-        let prepared = self.prepared(run).await?;
-        if let Err(HostFailure(why)) = self.inner.host.probe_runtime(&prepared.runtime).await {
-            return Err(Relaunch::NotRelaunched(format!(
-                "Its Box image looked missing, but {} is not answering ({why}), so gale did not \
-                 Prepare {sha} again.",
-                prepared.runtime
-            )));
-        }
-        self.inner
-            .prepares
-            .prepare_again(&run.consumer, &run.sha)
-            .await
-            .map_err(|why| format!("gale could not Prepare {sha} again: {why}"))?;
-        self.mark_reprepared(&run.id).await;
-        // The build may have recorded a new image tag.
-        let prepared = self.prepared(run).await?;
-        if probes_first(run, &prepared)
-            && let Err(HostFailure(missing)) = self
-                .inner
-                .host
-                .probe_image(image_spec(&run.consumer, &prepared))
-                .await
-        {
-            return Err(Relaunch::StillMissing(format!(
-                "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
-            )));
-        }
-        let (env, unset, names, refresh) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
-            RunsError::SecretsUnavailable(why) => why,
-            other => {
-                tracing::error!(err = %other, run = %run.id, "could not resolve a Run's Secrets");
-                "gale could not resolve the Run's Secrets.".to_owned()
-            }
-        })?;
-        if !self.inner.live.lock().unwrap().contains_key(&run.id) {
-            return Ok(());
-        }
-        self.inner
-            .resolved
-            .lock()
-            .unwrap()
-            .insert(run.id.clone(), names);
-        let current = self.get(&run.id).await.map_err(|err| {
-            tracing::error!(%err, run = %run.id, "could not read a Run");
-            "gale could not read the Run.".to_owned()
-        })?;
-        self.spawn_process(&current, &prepared, env, unset, refresh)
-            .await
-            .map_err(|err| {
-                tracing::error!(%err, run = %run.id, "could not record a Run");
-                "gale could not record the Run's launch.".to_owned()
-            })
-            .map_err(Relaunch::NotRelaunched)
-    }
-
-    /// Records that gale Prepared a live Run's revision again (R-SUP-5).
-    async fn mark_reprepared(&self, id: &str) {
-        let updated = self.inner.live.lock().unwrap().get_mut(id).map(|r| {
-            r.reprepared = true;
-            r.clone()
-        });
-        if let Some(run) = updated
-            && let Err(err) = self.save(&run).await
-        {
-            tracing::error!(run = %id, %err, "could not record a Run");
-        }
-    }
-
     /// The Prepared revision a Run is pinned to.
     async fn prepared(&self, run: &Run) -> Result<PreparedRevision, String> {
         let (c, s) = (run.consumer.clone(), run.sha.clone());
@@ -1268,118 +1084,6 @@ impl Runs {
                 "gale could not read the Run's revision.".to_owned()
             })?
             .ok_or_else(|| format!("Its revision {} is no longer Prepared.", short(&run.sha)))
-    }
-
-    /// Puts a Run whose spindrift found no Box image back to `starting`,
-    /// with no process, and Prepares it again (R-SUP-5).
-    async fn missed_image(&self, id: &str, line: &str) {
-        let updated = {
-            let mut live = self.inner.live.lock().unwrap();
-            let Some(run) = live.get_mut(id) else {
-                return;
-            };
-            run.state = RunState::Starting;
-            run.process = None;
-            run.exit_code = None;
-            run.report_offset = 0;
-            run.reason = Some(format!(
-                "Its Box image is missing: gale is Preparing {} again.",
-                short(&run.sha)
-            ));
-            run.refresh_status();
-            run.clone()
-        };
-        let rid = id.to_owned();
-        let cleared = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE runs SET pid = NULL, pid_start = NULL, wrapper_pid = NULL, \
-                     wrapper_start = NULL WHERE id = ?1",
-                    [rid],
-                )
-            })
-            .await;
-        if let Err(err) = cleared {
-            tracing::error!(run = %id, %err, "could not record a Run");
-        }
-        if let Err(err) = self.save(&updated).await {
-            tracing::error!(run = %id, %err, "could not record a Run");
-        }
-        self.publish(&updated);
-        self.announce(&updated, false);
-        self.relaunch_later(updated, line.to_owned());
-    }
-
-    /// Resolves the Secrets a Run of `consumer` needs, without launching
-    /// anything (R-SEC-3): `Err(RunsError::SecretsUnavailable)` when one
-    /// fails. Values that resolve stay cached for the launch.
-    /// `driver` is the Prepared revision's Driver, or `""` when there is
-    /// none yet (then only `GH_TOKEN` is needed).
-    pub async fn check_secrets(&self, consumer: &str, driver: &str) -> Result<(), RunsError> {
-        let app = self.app_forge(consumer).await?.is_some();
-        for wanted in spindrift::needed_secrets(driver) {
-            if app && wanted == spindrift::FORGE_SECRET {
-                continue;
-            }
-            let name = Name::parse(wanted).expect("a valid name");
-            match self.inner.secrets.resolve_for(consumer, &name).await {
-                Ok(Resolved {
-                    scope,
-                    value: Err(failure),
-                }) => return Err(unavailable(&scope, wanted, &failure)),
-                Ok(_) | Err(SecretsError::NotFound) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Ok(())
-    }
-
-    /// The Run's Secret env (R-SEC-2): the Driver's credential and
-    /// `GH_TOKEN` (the Forge credential, R-SEC-6), each from the Consumer's
-    /// own entry or else the gale-wide one, and only if one is set; the
-    /// names to keep out of the environment (the knobs, every candidate
-    /// gale did not resolve, and every `<NAME>_CMD`, since gale never uses
-    /// spindrift's `_CMD`); and the entries resolved.
-    /// With an App installation as the Forge credential, `GH_TOKEN` is its
-    /// token and the Run gets its refresh file.
-    async fn resolve(
-        &self,
-        consumer: &str,
-        prepared: &PreparedRevision,
-    ) -> Result<Resolution, RunsError> {
-        let mut env = Vec::new();
-        let mut unset: Vec<String> = prepared.knobs.clone();
-        let mut names = Vec::new();
-        let app = self.app_forge(consumer).await?;
-        let refresh_file = app.as_ref().map(|a| a.refresh_file.clone());
-        for wanted in spindrift::needed_secrets(&prepared.driver) {
-            let name = Name::parse(wanted).expect("a valid name");
-            unset.push(format!("{wanted}_CMD"));
-            if wanted == spindrift::FORGE_SECRET
-                && let Some(app) = &app
-            {
-                env.push((wanted.to_owned(), app.token.clone()));
-                continue;
-            }
-            match self.inner.secrets.resolve_for(consumer, &name).await {
-                Ok(Resolved {
-                    scope,
-                    value: Ok(value),
-                }) => {
-                    env.push((wanted.to_owned(), value));
-                    names.push((scope, name));
-                }
-                Ok(Resolved {
-                    scope,
-                    value: Err(failure),
-                }) => return Err(unavailable(&scope, wanted, &failure)),
-                Err(SecretsError::NotFound) => unset.push(wanted.to_owned()),
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Ok((env, unset, names, refresh_file))
     }
 
     fn supervise(&self, id: String, process: RunProcess, offset: u64) {
@@ -1801,421 +1505,6 @@ impl Runs {
         }
     }
 
-    /// Consecutive declines of the Run's issue so far (R-RUN-4).
-    async fn declines(&self, run: &Run) -> u32 {
-        let (consumer, issue) = (run.consumer.clone(), run.issue as i64);
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.query_row(
-                    "SELECT count FROM declines WHERE consumer = ?1 AND issue = ?2",
-                    params![consumer, issue],
-                    |r| r.get::<_, u32>(0),
-                )
-                .optional()
-            })
-            .await
-            .unwrap_or_else(|err| {
-                tracing::error!(%err, "could not read an issue's declines");
-                None
-            })
-            .unwrap_or(0)
-    }
-
-    /// Counts an ending towards the Startup-failure counters (R-RUN-4,
-    /// R-RUN-5, persisted per R-STO-1): a decline spindrift made (not a
-    /// host-tainted one)
-    /// adds one to its issue's; a Startup failure clears its issue's and
-    /// adds one to its Consumer's, the second in a row making the Consumer
-    /// Unhealthy; a Run that got its Box clears both.
-    async fn count(&self, run: &Run) -> Result<Option<Counted>, StoreError> {
-        let (consumer, issue) = (run.consumer.clone(), run.issue as i64);
-        let (state, boxed, code) = (run.state, run.boxed, run.exit_code);
-        self.inner
-            .store
-            .call(move |conn| {
-                let tx = conn.transaction()?;
-                let counted = match state {
-                    // A decline with no exit status is gale not relaunching
-                    // it (R-SUP-5): it counts nothing.
-                    RunState::Declined if code.is_some_and(|c| c != 5) => {
-                        tx.execute(
-                            "INSERT INTO declines (consumer, issue, count) VALUES (?1, ?2, 1) \
-                             ON CONFLICT (consumer, issue) DO UPDATE SET count = count + 1",
-                            params![consumer, issue],
-                        )?;
-                        None
-                    }
-                    RunState::StartupFailed => {
-                        tx.execute(
-                            "DELETE FROM declines WHERE consumer = ?1 AND issue = ?2",
-                            params![consumer, issue],
-                        )?;
-                        let row: Option<(u32, Option<String>)> = tx
-                            .query_row(
-                                "UPDATE consumers SET startup_failures = startup_failures + 1 \
-                                 WHERE name = ?1 RETURNING startup_failures, unhealthy",
-                                [&consumer],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
-                            )
-                            .optional()?;
-                        match row {
-                            None => None,
-                            Some((_, Some(_))) => Some(Counted::AlreadyUnhealthy),
-                            Some((n, None)) if n >= UNHEALTHY_AFTER => {
-                                tx.execute(
-                                    "UPDATE consumers SET unhealthy = ?1 WHERE name = ?2",
-                                    params![
-                                        format!(
-                                            "{n} Startup failures in a row, the last on #{issue}."
-                                        ),
-                                        consumer
-                                    ],
-                                )?;
-                                Some(Counted::Unhealthy)
-                            }
-                            Some(_) => Some(Counted::Label),
-                        }
-                    }
-                    _ if boxed => {
-                        tx.execute(
-                            "DELETE FROM declines WHERE consumer = ?1 AND issue = ?2",
-                            params![consumer, issue],
-                        )?;
-                        tx.execute(
-                            "UPDATE consumers SET startup_failures = 0 WHERE name = ?1",
-                            [&consumer],
-                        )?;
-                        None
-                    }
-                    _ => None,
-                };
-                tx.commit()?;
-                Ok(counted)
-            })
-            .await
-    }
-
-    /// Asks for the Run's issue to be labelled `agent-startup-failed`
-    /// (ADR 0002): the swap goes out on [`Runs::label_swaps`].
-    async fn label_later(&self, run: &Run) {
-        let prepared = match self.prepared(run).await {
-            Ok(p) => p,
-            Err(why) => {
-                tracing::error!(run = %run.id, reason = %why, "cannot label a Startup failure");
-                return;
-            }
-        };
-        let remove = prepared.labels.queue_labels(run.kind);
-        let swap = LabelSwap {
-            consumer: run.consumer.clone(),
-            run: run.id.clone(),
-            issue: run.issue,
-            remove,
-        };
-        let row = swap.clone();
-        let kept = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO label_swaps (run, consumer, issue, remove) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        row.run,
-                        row.consumer,
-                        row.issue as i64,
-                        serde_json::to_string(&row.remove).expect("strings serialize")
-                    ],
-                )
-            })
-            .await;
-        if let Err(err) = kept {
-            tracing::error!(run = %run.id, %err, "could not record a label swap");
-        }
-        let _ = self.inner.label_swaps.send(swap);
-    }
-
-    /// The label swaps GitHub has not taken yet, oldest first.
-    pub async fn pending_label_swaps(&self) -> Result<Vec<LabelSwap>, StoreError> {
-        self.inner
-            .store
-            .call(|conn| {
-                conn.prepare("SELECT run, consumer, issue, remove FROM label_swaps ORDER BY run")?
-                    .query_map([], |r| {
-                        let remove: String = r.get(3)?;
-                        Ok(LabelSwap {
-                            run: r.get(0)?,
-                            consumer: r.get(1)?,
-                            issue: r.get::<_, i64>(2)? as u64,
-                            remove: serde_json::from_str(&remove).unwrap_or_default(),
-                        })
-                    })?
-                    .collect()
-            })
-            .await
-    }
-
-    /// Forgets a label swap: GitHub took it, or it can no longer be done.
-    pub async fn label_swap_done(&self, run: &str) -> Result<(), StoreError> {
-        let run = run.to_owned();
-        self.inner
-            .store
-            .call(move |conn| conn.execute("DELETE FROM label_swaps WHERE run = ?1", [run]))
-            .await?;
-        Ok(())
-    }
-
-    /// The automatic recovers (Actor gale) of the issue as an `agent-failed`
-    /// one (not for the trigger label) since the count last
-    /// reset (R-REC-1): since the Operator last acted on it (a Run of
-    /// theirs, Retry, Recover or Run next) or a dispatch Run of it settled.
-    /// Derived from `runs` and `actions`, so it survives restarts.
-    pub async fn auto_recovers(&self, consumer: &str, issue: u64) -> Result<u32, StoreError> {
-        let (consumer, issue) = (consumer.to_owned(), issue as i64);
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                     AND kind = 'recover' AND actor = 'gale' AND failed_recover = 1 \
-                     AND created_at > COALESCE(( \
-                       SELECT MAX(at) FROM ( \
-                         SELECT created_at AS at FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                           AND (actor = 'operator' OR (kind = 'dispatch' AND state = 'settled')) \
-                         UNION ALL \
-                         SELECT at FROM actions WHERE consumer = ?1 AND issue = ?2 \
-                           AND actor = 'operator' AND what IN ('retry', 'recover', 'run_next') \
-                       )), '')",
-                    params![consumer, issue],
-                    |r| r.get::<_, u32>(0),
-                )
-            })
-            .await
-    }
-
-    /// Every label swap a Startup failure asks for, as it happens; each is
-    /// also kept in [`Runs::pending_label_swaps`] until it is done.
-    pub fn label_swaps(&self) -> broadcast::Receiver<LabelSwap> {
-        self.inner.label_swaps.subscribe()
-    }
-
-    /// Stop (R-RUN-6): one SIGTERM, after which spindrift drains, settles
-    /// and exits.
-    pub async fn stop_run(&self, id: &str, actor: Actor) -> Result<Run, ControlError> {
-        let _controlling = self.inner.controlling.lock().await;
-        let run = self.live_run(id).await?;
-        if let Some(overlay) = run.overlay {
-            return Err(ControlError::AlreadySignalled(format!(
-                "Run {id} is already {}.",
-                overlay.as_str()
-            )));
-        }
-        self.send(&run, Signal::Term).await?;
-        let run = self.set_overlay(id, Overlay::Stopping).await?;
-        self.record_control(&run, actor, "stop", "Stopped").await?;
-        Ok(run)
-    }
-
-    /// Cancel (R-RUN-6): two SIGTERMs in all (one more after a Stop), after
-    /// which spindrift aborts, releases the issue and exits 7.
-    pub async fn cancel_run(&self, id: &str, actor: Actor) -> Result<Run, ControlError> {
-        let _controlling = self.inner.controlling.lock().await;
-        let run = self.live_run(id).await?;
-        let drained = match run.overlay {
-            Some(Overlay::Cancelling) => {
-                return Err(ControlError::AlreadySignalled(format!(
-                    "Run {id} is already cancelling."
-                )));
-            }
-            Some(Overlay::Stopping) => false,
-            None => {
-                self.send(&run, Signal::Term).await?;
-                self.set_overlay(id, Overlay::Stopping).await?;
-                tokio::time::sleep(self.inner.timing.signal_gap).await;
-                true
-            }
-        };
-        match self.send(&run, Signal::Term).await {
-            Ok(()) => {}
-            // The first SIGTERM already ended it: the stream tells how.
-            Err(ControlError::PidMismatch(_)) if drained => {
-                let run = self.get(id).await.map_err(|err| match err {
-                    RunsError::Store(err) => err.into(),
-                    other => ControlError::Failed(other.to_string()),
-                })?;
-                self.record_control(&run, actor, "cancel", "Cancelled")
-                    .await?;
-                return Ok(run);
-            }
-            Err(err) => return Err(err),
-        }
-        let run = self.set_overlay(id, Overlay::Cancelling).await?;
-        self.record_control(&run, actor, "cancel", "Cancelled")
-            .await?;
-        Ok(run)
-    }
-
-    /// Force kill (R-RUN-6): once a Cancel has taken longer than the
-    /// Cancel timeout, SIGKILL, then remove the Box container.
-    pub async fn force_kill_run(&self, id: &str, actor: Actor) -> Result<Run, ControlError> {
-        let _controlling = self.inner.controlling.lock().await;
-        let run = self.live_run(id).await?;
-        if run.overlay != Some(Overlay::Cancelling) {
-            return Err(ControlError::NotCancelling(format!(
-                "Run {id} is not cancelling: Cancel it first."
-            )));
-        }
-        if run.force_killed {
-            return Err(ControlError::AlreadySignalled(format!(
-                "Run {id} was already force-killed."
-            )));
-        }
-        if !self.is_overdue(&run) {
-            return Err(ControlError::TooSoon(format!(
-                "Run {id} has been cancelling for less than {} seconds.",
-                self.inner.timing.cancel_timeout.as_secs()
-            )));
-        }
-        self.send(&run, Signal::Kill).await?;
-        let updated = {
-            let mut live = self.inner.live.lock().unwrap();
-            live.get_mut(id).map(|r| {
-                r.force_killed = true;
-                r.refresh_status();
-                r.clone()
-            })
-        };
-        let run = match updated {
-            Some(r) => {
-                self.save(&r).await?;
-                self.publish(&r);
-                self.announce(&r, false);
-                r
-            }
-            None => run,
-        };
-        self.remove_box(&run).await;
-        self.record_control(&run, actor, "force_kill", "Force-killed")
-            .await?;
-        Ok(run)
-    }
-
-    /// The live Run `id`, which a control may signal.
-    async fn live_run(&self, id: &str) -> Result<Run, ControlError> {
-        if let Some(run) = self.inner.live.lock().unwrap().get(id) {
-            return Ok(run.clone());
-        }
-        match self.get(id).await {
-            Ok(run) => Err(ControlError::NotRunning(format!(
-                "Run {id} is not running: it is {}.",
-                run.status
-            ))),
-            Err(RunsError::NotFound) => Err(ControlError::NotFound),
-            Err(RunsError::Store(err)) => Err(err.into()),
-            Err(other) => Err(ControlError::Failed(other.to_string())),
-        }
-    }
-
-    /// Sends `signal` to the Run's spindrift.
-    async fn send(&self, run: &Run, signal: Signal) -> Result<(), ControlError> {
-        let Some(process) = run.process.clone().filter(|p| p.pid.is_some()) else {
-            return Err(ControlError::NotRunning(format!(
-                "Run {} has no spindrift process yet.",
-                run.id
-            )));
-        };
-        match self.inner.host.signal(process, signal).await {
-            Ok(()) => {
-                tracing::info!(run = %run.id, ?signal, "signalled a Run");
-                Ok(())
-            }
-            Err(SignalFailure::Mismatch) => Err(ControlError::PidMismatch(format!(
-                "Run {}'s spindrift is gone or is not the process gale started: gale sent \
-                 nothing.",
-                run.id
-            ))),
-            Err(SignalFailure::Failed(why)) => Err(ControlError::Failed(format!(
-                "gale could not signal Run {}: {why}",
-                run.id
-            ))),
-        }
-    }
-
-    /// Sets a live Run's overlay, saves and publishes it.
-    async fn set_overlay(&self, id: &str, overlay: Overlay) -> Result<Run, ControlError> {
-        let updated = {
-            let mut live = self.inner.live.lock().unwrap();
-            live.get_mut(id).map(|r| {
-                r.overlay = Some(overlay);
-                r.overlay_ms = Some(now_ms());
-                r.overdue = false;
-                r.refresh_status();
-                r.clone()
-            })
-        };
-        match updated {
-            Some(run) => {
-                self.save(&run).await?;
-                self.publish(&run);
-                self.announce(&run, false);
-                Ok(run)
-            }
-            // It ended meanwhile.
-            None => self.get(id).await.map_err(|err| match err {
-                RunsError::Store(err) => err.into(),
-                other => ControlError::Failed(other.to_string()),
-            }),
-        }
-    }
-
-    fn is_overdue(&self, run: &Run) -> bool {
-        run.overlay == Some(Overlay::Cancelling)
-            && run.overlay_ms.is_some_and(|at| {
-                now_ms().saturating_sub(at) >= self.inner.timing.cancel_timeout.as_millis() as i64
-            })
-    }
-
-    /// Offers Force kill once a Cancel has run past the Cancel timeout.
-    async fn check_overdue(&self, id: &str) {
-        let updated = {
-            let mut live = self.inner.live.lock().unwrap();
-            let Some(run) = live.get_mut(id) else {
-                return;
-            };
-            if run.overdue || !self.is_overdue(run) {
-                return;
-            }
-            run.overdue = true;
-            run.refresh_status();
-            run.clone()
-        };
-        self.publish(&updated);
-        self.announce(&updated, false);
-    }
-
-    async fn record_control(
-        &self,
-        run: &Run,
-        actor: Actor,
-        what: &str,
-        done: &str,
-    ) -> Result<(), StoreError> {
-        actions::record(
-            &self.inner.store,
-            NewAction {
-                actor,
-                consumer: Some(run.consumer.clone()),
-                issue: Some(run.issue),
-                run: Some(run.id.clone()),
-                what: what.into(),
-                detail: format!("{done} Run {} of #{}.", run.id, run.issue),
-            },
-        )
-        .await?;
-        Ok(())
-    }
-
     /// Removes the Box container a Lost Run may have left (R-REC-3): its
     /// name would block the issue's next Box. Labels are left alone.
     async fn remove_box(&self, run: &Run) {
@@ -2298,12 +1587,6 @@ impl Runs {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 /// Applies one report record to a live Run.
 fn apply(run: &mut Run, record: Record) {
     match record {
@@ -2350,15 +1633,6 @@ fn apply(run: &mut Run, record: Record) {
     }
 }
 
-/// Secrets unavailable (R-SEC-3), saying whose entry failed and how.
-fn unavailable(scope: &Scope, wanted: &str, failure: &crate::secrets::Failure) -> RunsError {
-    let whose = match scope {
-        Scope::Gale => "the gale-wide Secret".to_owned(),
-        Scope::Consumer(c) => format!("{c}'s own Secret"),
-    };
-    RunsError::SecretsUnavailable(format!("{whose} {wanted} did not resolve ({failure})"))
-}
-
 /// Whether a Run's last output line looks like a credential was refused,
 /// so the Secrets it was given are resolved afresh next time (R-SEC-2).
 pub fn looks_like_auth_failure(line: &str) -> bool {
@@ -2376,23 +1650,6 @@ pub fn looks_like_auth_failure(line: &str) -> bool {
     ]
     .iter()
     .any(|p| l.contains(p))
-}
-
-/// Whether gale checks the Box image before launching `run` (R-SUP-6): on
-/// bwrap, and for every recover Run.
-fn probes_first(run: &Run, prepared: &PreparedRevision) -> bool {
-    prepared.runtime == "bwrap" || run.kind == QueueKind::Recover
-}
-
-fn image_spec(consumer: &str, prepared: &PreparedRevision) -> ImageSpec {
-    ImageSpec {
-        consumer: consumer.to_owned(),
-        runtime: prepared.runtime.clone(),
-        image_tag: prepared.image_tag.clone(),
-        generation: prepared.generation.clone(),
-        nix_in_box: prepared.nix_in_box,
-        closure_paths: prepared.closure_paths.clone(),
-    }
 }
 
 /// The footprint a Prepared revision's Runs take (R-ADM-1).
