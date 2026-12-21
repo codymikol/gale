@@ -25,7 +25,7 @@ use crate::capacity::GIB;
 use crate::events::{Events, Kind};
 use crate::host::{CloneSpec, FetchSpec, Host, HostFailure};
 use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
-use crate::secrets::{Name, Scope, Secret, Secrets, SecretsError};
+use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::settings;
 use crate::spindrift::{Labels, TESTED};
 use crate::status::Condition;
@@ -37,9 +37,7 @@ pub const ASSUMED_MEMORY_LIMIT: u64 = 5 * GIB;
 /// Where Consumers' repos live, unless gale is told otherwise.
 pub const GITHUB: &str = "https://github.com";
 
-/// The gale-wide Secret that is every Consumer's Forge credential until
-/// per-Consumer tokens and the App land.
-pub const FORGE_SECRET: &str = "GH_TOKEN";
+pub use crate::spindrift::FORGE_SECRET;
 
 /// A GitHub repo, `owner/name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,8 +211,26 @@ pub struct Consumers {
     /// Consumers the gale credential cannot see (R-POL-5). In memory only:
     /// the next poll finds out again.
     unreachable: Arc<Mutex<HashSet<String>>>,
+    /// Consumers that are Secrets unavailable (R-SEC-3), with the reason.
+    /// In memory only: every admission pass finds out again.
+    secrets_unavailable: Arc<Mutex<HashMap<String, String>>>,
     /// Consumers with a fetch in flight: at most one each (R-CON-4).
     fetching: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Why there is no Forge credential to use.
+enum ForgeFailure {
+    /// The Secret did not resolve: the Consumer is Secrets unavailable.
+    Unavailable(String),
+    Other(String),
+}
+
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// The tombstone of a removed Consumer's Queue on the state stream.
@@ -255,6 +271,7 @@ impl Consumers {
             cloning: Arc::default(),
             writing: Arc::default(),
             unreachable: Arc::default(),
+            secrets_unavailable: Arc::default(),
             fetching: Arc::default(),
         }
     }
@@ -289,6 +306,41 @@ impl Consumers {
         self.unreachable.lock().unwrap().contains(name)
     }
 
+    /// Notes that a Secret the Consumer needs did not resolve (`Some(why)`,
+    /// a gale-written sentence) or that all of them did (`None`), and
+    /// republishes it when that changed (R-SEC-3). No issue is touched.
+    pub async fn set_secrets_unavailable(
+        &self,
+        name: &str,
+        why: Option<String>,
+    ) -> Result<(), ConsumersError> {
+        let changed = {
+            let mut map = self.secrets_unavailable.lock().unwrap();
+            match why {
+                Some(why) => map.insert(name.to_owned(), why.clone()).as_ref() != Some(&why),
+                None => map.remove(name).is_some(),
+            }
+        };
+        if changed {
+            match self.secrets_unavailable(name) {
+                Some(why) => {
+                    tracing::warn!(consumer = %name, reason = %why, "the Consumer is Secrets unavailable")
+                }
+                None => tracing::info!(consumer = %name, "the Consumer's Secrets resolve again"),
+            }
+            match self.publish(name).await {
+                Ok(_) | Err(ConsumersError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the Consumer is Secrets unavailable, if it is.
+    pub fn secrets_unavailable(&self, name: &str) -> Option<String> {
+        self.secrets_unavailable.lock().unwrap().get(name).cloned()
+    }
+
     /// Fetches the Consumer's Clone with its Forge credential (R-CON-4,
     /// R-CON-5) and, when its default branch moved, records the new tip and
     /// Prepares it. Returns the new tip, or `None` when it did not move or a
@@ -307,10 +359,19 @@ impl Consumers {
         else {
             return Ok(None);
         };
-        let token = self
-            .forge_credential()
-            .await
-            .map_err(|f| ConsumersError::Fetch(f.0))?;
+        // Fetches skip a Consumer that is Secrets unavailable (R-SEC-3).
+        if self.secrets_unavailable(name).is_some() {
+            return Ok(None);
+        }
+        let token = match self.forge_credential(name).await {
+            Ok(token) => token,
+            Err(ForgeFailure::Unavailable(why)) => {
+                self.set_secrets_unavailable(name, Some(why.clone()))
+                    .await?;
+                return Err(ConsumersError::Fetch(why));
+            }
+            Err(ForgeFailure::Other(why)) => return Err(ConsumersError::Fetch(why)),
+        };
         let tip = self
             .host
             .fetch(FetchSpec {
@@ -434,6 +495,20 @@ impl Consumers {
             _ => None,
         };
         snapshot.conditions = conditions(&snapshot);
+        if let Some(why) = self.secrets_unavailable(&snapshot.name) {
+            snapshot.conditions.insert(
+                0,
+                Condition {
+                    code: "secrets_unavailable",
+                    sentence: format!(
+                        "Secrets unavailable: {why}, so gale launches nothing for {} and does \
+                         not fetch it. No issue is touched; gale tries again every pass and \
+                         this clears on its own.",
+                        snapshot.name
+                    ),
+                },
+            );
+        }
         if self.is_unreachable(&snapshot.name) {
             snapshot.conditions.insert(
                 0,
@@ -552,6 +627,7 @@ impl Consumers {
         )
         .await?;
         self.unreachable.lock().unwrap().remove(name);
+        self.secrets_unavailable.lock().unwrap().remove(name);
         self.events.remove(
             Kind::Queue,
             name,
@@ -668,7 +744,10 @@ impl Consumers {
     }
 
     async fn clone_now(&self, name: &str, repo: &Repo) -> Result<crate::host::Cloned, HostFailure> {
-        let token = self.forge_credential().await?;
+        let token = self.forge_credential(name).await.map_err(|f| match f {
+            ForgeFailure::Unavailable(why) => HostFailure(capitalise(&why) + "."),
+            ForgeFailure::Other(why) => HostFailure(why),
+        })?;
         let spec = CloneSpec {
             consumer: name.to_owned(),
             url: format!("{}/{}.git", self.git_url, repo.full()),
@@ -677,19 +756,32 @@ impl Consumers {
         self.host.clone_consumer(spec).await
     }
 
-    /// The Consumer's Forge credential: the gale-wide `GH_TOKEN` for now,
-    /// or none at all (an anonymous clone) when there is no such entry.
-    async fn forge_credential(&self) -> Result<Option<Secret>, HostFailure> {
+    /// The Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN`
+    /// Secret, else the gale-wide one, or none at all (an anonymous clone)
+    /// when neither exists. The App's installation token (#50) goes
+    /// between the two.
+    async fn forge_credential(&self, consumer: &str) -> Result<Option<Secret>, ForgeFailure> {
         let name = Name::parse(FORGE_SECRET).expect("a valid name");
-        match self.secrets.resolve(&Scope::Gale, &name).await {
-            Ok(Ok(token)) => Ok(Some(token)),
-            Ok(Err(failure)) => Err(HostFailure(format!(
-                "The Forge credential, the gale-wide {FORGE_SECRET}, did not resolve: {failure}."
-            ))),
+        match self.secrets.resolve_for(consumer, &name).await {
+            Ok(Resolved {
+                value: Ok(token), ..
+            }) => Ok(Some(token)),
+            Ok(Resolved {
+                scope,
+                value: Err(failure),
+            }) => {
+                let whose = match scope {
+                    Scope::Gale => "the gale-wide".to_owned(),
+                    Scope::Consumer(c) => format!("{c}'s own"),
+                };
+                Err(ForgeFailure::Unavailable(format!(
+                    "the Forge credential, {whose} {FORGE_SECRET}, did not resolve ({failure})"
+                )))
+            }
             Err(SecretsError::NotFound) => Ok(None),
             Err(err) => {
                 tracing::error!(%err, "could not resolve the Forge credential");
-                Err(HostFailure(
+                Err(ForgeFailure::Other(
                     "gale could not read the Forge credential.".into(),
                 ))
             }

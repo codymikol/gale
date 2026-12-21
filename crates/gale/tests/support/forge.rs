@@ -143,6 +143,11 @@ impl FakeForge {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
+    /// Accepts `token` as a password too.
+    pub fn accept(&self, token: &str) {
+        self.inner.lock().unwrap().accepted.insert(token.to_owned());
+    }
+
     pub fn reject(&self, token: &str) {
         self.inner.lock().unwrap().accepted.remove(token);
     }
