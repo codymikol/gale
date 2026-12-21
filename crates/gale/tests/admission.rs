@@ -127,6 +127,15 @@ report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
     );
 }
 
+/// A `podman` in the test's bin (searched before the Host's) that answers
+/// every call with exit `code`.
+fn fake_podman(bin: &std::path::Path, code: i32) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = bin.join("podman");
+    std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn gate(gale: &TestGale, issue: u64) -> PathBuf {
     let path = gale.bin.join(format!("gate-{issue}-end"));
     std::fs::write(&path, "").unwrap();
@@ -254,6 +263,9 @@ async fn two_seven_gib_consumers_under_fourteen_gib_run_two_at_once_and_the_rest
 #[tokio::test]
 async fn recover_launches_before_research_and_research_before_dispatch_whatever_the_tier() {
     let gale = TestGale::start().await;
+    // A recover launch probes the Box image first (R-SUP-6): this Host's
+    // runtime has it, whatever the machine running the test has.
+    fake_podman(&gale.bin, 0);
     ready(&gale, "api").await;
     // Room for one Run at a time.
     capacity(&gale, 7, 600).await;
