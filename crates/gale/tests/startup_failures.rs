@@ -201,17 +201,30 @@ async fn an_unexplained_exit_before_a_box_is_a_decline_not_a_startup_failure() {
     poll_and_pass(&gale).await;
     let run = &ended(&gale, 1).await[0];
     assert_eq!(run["state"], "declined", "{run:#}");
-    assert!(run["reason"].as_str().unwrap().contains("(exit 1)"), "{run:#}");
+    assert!(
+        run["reason"].as_str().unwrap().contains("(exit 1)"),
+        "{run:#}"
+    );
 
-    set_dispatch(&gale.bin, "echo 'config-invalid: MAX_PARALLEL is set' >&2\nexit 6\n");
+    set_dispatch(
+        &gale.bin,
+        "echo 'config-invalid: MAX_PARALLEL is set' >&2\nexit 6\n",
+    );
     poll_and_pass(&gale).await;
     let run = &ended(&gale, 2).await[0];
     assert_eq!(run["state"], "declined", "{run:#}");
 
     // Neither labelled the issue nor counted towards Unhealthy.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(gale.github.labels_of("acme/api", 4), vec![DISPATCH.to_owned()]);
-    assert!(gale.github.writes().is_empty(), "{:?}", gale.github.writes());
+    assert_eq!(
+        gale.github.labels_of("acme/api", 4),
+        vec![DISPATCH.to_owned()]
+    );
+    assert!(
+        gale.github.writes().is_empty(),
+        "{:?}",
+        gale.github.writes()
+    );
     let c = get(&gale, "/api/consumers/api").await;
     assert_eq!(c["unhealthy"], false, "{c:#}");
 

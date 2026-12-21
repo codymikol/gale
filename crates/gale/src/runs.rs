@@ -68,7 +68,7 @@
 //! Queue republish, a `status` refresh and (when a Run ended) an admission
 //! pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -279,6 +279,10 @@ pub struct Run {
     /// is offered (R-RUN-6).
     #[serde(skip)]
     pub salvage: bool,
+    /// gale Prepared its revision again for a missing Box image: a second
+    /// miss is a Startup failure (R-SUP-5).
+    #[serde(skip)]
+    pub reprepared: bool,
 }
 
 impl Run {
@@ -349,7 +353,7 @@ impl Run {
 const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
      state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
      wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned, overlay, \
-     overlay_ms, force_killed, salvage";
+     overlay_ms, force_killed, salvage, reprepared";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(9)?;
@@ -374,6 +378,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         overdue: false,
         force_killed: row.get(27)?,
         salvage: row.get(28)?,
+        reprepared: row.get(29)?,
         controls: Vec::new(),
         status: "",
         live: false,
@@ -430,6 +435,24 @@ pub enum RunsError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Secrets(#[from] SecretsError),
+}
+
+/// Why gale did not launch a Run again after its Box image went missing
+/// (R-SUP-5). Each message is a sentence.
+#[derive(Debug)]
+enum Relaunch {
+    /// The image is still missing right after a re-Prepare: a Startup
+    /// failure.
+    StillMissing(String),
+    /// The runtime did not answer, the re-Prepare failed, or a Secret did
+    /// not resolve: not the Consumer's fault, so not a Startup failure.
+    NotRelaunched(String),
+}
+
+impl From<String> for Relaunch {
+    fn from(why: String) -> Relaunch {
+        Relaunch::NotRelaunched(why)
+    }
 }
 
 /// Why a Run control did nothing (R-API-3). Each message is a sentence.
@@ -560,10 +583,6 @@ struct Inner {
     /// starts for a Consumer on its way out.
     launching: tokio::sync::Mutex<()>,
     prepares: Prepares,
-    /// Live Runs whose revision gale Prepared again for a missing image: a
-    /// second miss is a Startup failure (R-SUP-5). In memory only, so a
-    /// restart in between allows one more re-Prepare.
-    again: Mutex<HashSet<String>>,
     changes: broadcast::Sender<Change>,
     /// Set once this gale stops: its supervisors let go of their Runs, which
     /// live on for the next gale to adopt.
@@ -611,7 +630,6 @@ impl Runs {
                 resolved: Mutex::default(),
                 launching: tokio::sync::Mutex::new(()),
                 prepares,
-                again: Mutex::default(),
                 changes: broadcast::channel(1024).0,
                 stopped: tokio::sync::watch::Sender::new(false),
                 credential: None,
@@ -997,17 +1015,26 @@ impl Runs {
     fn relaunch_later(&self, run: Run, missing: String) {
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(why) = this.prepare_again_and_launch(&run, &missing).await {
-                this.end(&run.id, RunState::StartupFailed, Some(why), None)
-                    .await;
+            match this.prepare_again_and_launch(&run, &missing).await {
+                Ok(()) => {}
+                // A second miss right after a re-Prepare (R-SUP-5).
+                Err(Relaunch::StillMissing(why)) => {
+                    this.end(&run.id, RunState::StartupFailed, Some(why), None)
+                        .await;
+                }
+                // Not the Consumer's fault (R-SUP-5, R-SEC-3): spindrift
+                // never took it, and nothing is labelled or counted.
+                Err(Relaunch::NotRelaunched(why)) => {
+                    this.end(&run.id, RunState::Declined, Some(why), None).await;
+                }
             }
         });
     }
 
     /// Probes the runtime, re-Prepares the pinned revision, probes again
-    /// where gale probes before a launch, and launches. The error is the
-    /// reason the Run ends `startup_failed`.
-    async fn prepare_again_and_launch(&self, run: &Run, missing: &str) -> Result<(), String> {
+    /// where gale probes before a launch, and launches. The error says why
+    /// it did not launch, and whether that is a Startup failure.
+    async fn prepare_again_and_launch(&self, run: &Run, missing: &str) -> Result<(), Relaunch> {
         let sha = short(&run.sha).to_owned();
         tracing::info!(run = %run.id, %missing, "a Run's Box image is missing: Preparing again");
         if let Err(err) = actions::record(
@@ -1031,18 +1058,18 @@ impl Runs {
         }
         let prepared = self.prepared(run).await?;
         if let Err(HostFailure(why)) = self.inner.host.probe_runtime(&prepared.runtime).await {
-            return Err(format!(
+            return Err(Relaunch::NotRelaunched(format!(
                 "Its Box image looked missing, but {} is not answering ({why}), so gale did not \
                  Prepare {sha} again.",
                 prepared.runtime
-            ));
+            )));
         }
         self.inner
             .prepares
             .prepare_again(&run.consumer, &run.sha)
             .await
             .map_err(|why| format!("gale could not Prepare {sha} again: {why}"))?;
-        self.inner.again.lock().unwrap().insert(run.id.clone());
+        self.mark_reprepared(&run.id).await;
         // The build may have recorded a new image tag.
         let prepared = self.prepared(run).await?;
         if probes_first(run, &prepared)
@@ -1052,9 +1079,9 @@ impl Runs {
                 .probe_image(image_spec(&run.consumer, &prepared))
                 .await
         {
-            return Err(format!(
+            return Err(Relaunch::StillMissing(format!(
                 "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
-            ));
+            )));
         }
         let (env, unset, names, refresh) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
             RunsError::SecretsUnavailable(why) => why,
@@ -1081,6 +1108,20 @@ impl Runs {
                 tracing::error!(%err, run = %run.id, "could not record a Run");
                 "gale could not record the Run's launch.".to_owned()
             })
+            .map_err(Relaunch::NotRelaunched)
+    }
+
+    /// Records that gale Prepared a live Run's revision again (R-SUP-5).
+    async fn mark_reprepared(&self, id: &str) {
+        let updated = self.inner.live.lock().unwrap().get_mut(id).map(|r| {
+            r.reprepared = true;
+            r.clone()
+        });
+        if let Some(run) = updated
+            && let Err(err) = self.save(&run).await
+        {
+            tracing::error!(run = %id, %err, "could not record a Run");
+        }
     }
 
     /// The Prepared revision a Run is pinned to.
@@ -1361,7 +1402,7 @@ impl Runs {
                 .stderr
                 .as_deref()
                 .is_some_and(spindrift::is_missing_image);
-        let again = self.inner.again.lock().unwrap().contains(id);
+        let again = run.reprepared;
         if missed && !again {
             self.missed_image(id, output.stderr.as_deref().unwrap_or_default())
                 .await;
@@ -1566,7 +1607,6 @@ impl Runs {
         }
         self.inner.live.lock().unwrap().remove(id);
         self.inner.resolved.lock().unwrap().remove(id);
-        self.inner.again.lock().unwrap().remove(id);
         tracing::info!(run = %id, state = run.status, "a Run ended");
         self.publish(&run);
         let _ = self.inner.changes.send(Change {
@@ -1605,7 +1645,8 @@ impl Runs {
     }
 
     /// Counts an ending towards the Startup-failure counters (R-RUN-4,
-    /// R-RUN-5, persisted per R-STO-1): a decline (not a host-tainted one)
+    /// R-RUN-5, persisted per R-STO-1): a decline spindrift made (not a
+    /// host-tainted one)
     /// adds one to its issue's; a Startup failure clears its issue's and
     /// adds one to its Consumer's, the second in a row making the Consumer
     /// Unhealthy; a Run that got its Box clears both.
@@ -1617,7 +1658,9 @@ impl Runs {
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 let counted = match state {
-                    RunState::Declined if code != Some(5) => {
+                    // A decline with no exit status is gale not relaunching
+                    // it (R-SUP-5): it counts nothing.
+                    RunState::Declined if code.is_some_and(|c| c != 5) => {
                         tx.execute(
                             "INSERT INTO declines (consumer, issue, count) VALUES (?1, ?2, 1) \
                              ON CONFLICT (consumer, issue) DO UPDATE SET count = count + 1",
@@ -1990,7 +2033,7 @@ impl Runs {
                 conn.execute(
                     "UPDATE runs SET state = ?1, phase = ?2, outcome = ?3, reason = ?4, \
                      pr_url = ?5, record_id = ?6, boxed = ?7, report_offset = ?8, exit_code = ?9, \
-                     overlay = ?11, overlay_ms = ?12, force_killed = ?13, salvage = ?14, \
+                     overlay = ?11, overlay_ms = ?12, force_killed = ?13, salvage = ?14, reprepared = ?15, \
                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?10",
                     params![
                         r.state.as_str(),
@@ -2006,7 +2049,8 @@ impl Runs {
                         r.overlay.map(Overlay::as_str),
                         r.overlay_ms,
                         r.force_killed,
-                        r.salvage
+                        r.salvage,
+                        r.reprepared
                     ],
                 )
             })

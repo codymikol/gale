@@ -729,7 +729,9 @@ mod broken_flake_tests {
         assert!(is_broken_flake(
             "error: flake 'git+file:///x' does not provide attribute 'apps.x86_64-linux.default'"
         ));
-        assert!(is_broken_flake("       error: attribute 'spindrift' missing"));
+        assert!(is_broken_flake(
+            "       error: attribute 'spindrift' missing"
+        ));
         assert!(is_broken_flake("error: syntax error, unexpected '}'"));
         assert!(is_broken_flake("error: undefined variable 'pkgs'"));
         assert!(is_broken_flake(

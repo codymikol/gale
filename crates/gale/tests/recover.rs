@@ -12,7 +12,7 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -577,7 +577,11 @@ async fn trigger_label_recovers_do_not_count_towards_the_cap() {
     failed_record(&gale, 44, "relay-failed", "");
     issue(&gale, 44, &[FAILED], "");
 
-    assert_eq!(auto_recover_once(&gale, 44).await, 4, "gale recovers it on its own");
+    assert_eq!(
+        auto_recover_once(&gale, 44).await,
+        4,
+        "gale recovers it on its own"
+    );
     assert_ne!(row(&gale, 44).await["status"], "failed", "not stopped");
 }
 

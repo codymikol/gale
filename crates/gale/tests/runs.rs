@@ -433,9 +433,11 @@ exit 1
     let reason = run["reason"].as_str().unwrap();
     assert!(reason.contains("without settling"), "{reason}");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let containers =
-        std::fs::read_to_string(gale.bin.join("containers.log")).unwrap_or_default();
-    assert!(!containers.contains(" rm "), "gale removed a Box: {containers}");
+    let containers = std::fs::read_to_string(gale.bin.join("containers.log")).unwrap_or_default();
+    assert!(
+        !containers.contains(" rm "),
+        "gale removed a Box: {containers}"
+    );
 }
 
 #[tokio::test]
