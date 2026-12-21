@@ -243,6 +243,9 @@ pub trait Host: Send + Sync + 'static {
     /// containers. A missing container is not a failure.
     fn remove_box(&self, spec: BoxSpec) -> HostFuture<'_, Result<(), HostFailure>>;
 
+    /// Deletes an ended Run's directory, if there is one (R-PKG-4).
+    fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, std::io::Result<()>>;
+
     /// The last lines of a Run's stdout and stderr.
     fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput>;
 

@@ -175,6 +175,9 @@ pub struct Run {
     pub exit_code: Option<i32>,
     pub created_at: String,
     pub ended_at: Option<String>,
+    /// Whether retention removed the Run's directory (R-PKG-4): its row
+    /// stays, its logs are gone.
+    pub logs_pruned: bool,
     /// Whether a `box` record was seen: spindrift claimed the issue.
     #[serde(skip)]
     pub boxed: bool,
@@ -214,7 +217,7 @@ impl Run {
 
 const COLUMNS: &str = "id, consumer, host, kind, issue, title, sha, actor, footprint_bytes, \
      state, phase, outcome, reason, pr_url, record_id, boxed, pid, pid_start, wrapper_pid, \
-     wrapper_start, report_offset, exit_code, created_at, ended_at";
+     wrapper_start, report_offset, exit_code, created_at, ended_at, logs_pruned";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(9)?;
@@ -254,6 +257,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         exit_code: row.get(21)?,
         created_at: row.get(22)?,
         ended_at: row.get(23)?,
+        logs_pruned: row.get(24)?,
     };
     run.refresh_status();
     Ok(run)
@@ -505,6 +509,24 @@ impl Runs {
             .into_iter()
             .map(|r| live.get(&r.id).cloned().unwrap_or(r))
             .collect())
+    }
+
+    /// Marks an ended Run's logs pruned (R-PKG-4) and publishes it.
+    pub async fn mark_logs_pruned(&self, id: &str) -> Result<(), RunsError> {
+        let rid = id.to_owned();
+        self.inner
+            .store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE runs SET logs_pruned = 1, \
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+                    [rid],
+                )
+            })
+            .await?;
+        let run = self.get(id).await?;
+        self.publish(&run);
+        Ok(())
     }
 
     /// Launches `launch` (R-SUP-1). The caller holds

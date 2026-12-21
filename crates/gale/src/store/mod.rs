@@ -48,6 +48,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         sql: include_str!("migrations/0006_runs.sql"),
     },
+    Migration {
+        version: 7,
+        sql: include_str!("migrations/0007_logs_pruned.sql"),
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]

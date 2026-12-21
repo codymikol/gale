@@ -485,6 +485,10 @@ impl Host for LocalHost {
         Box::pin(self.remove_box_now(spec))
     }
 
+    fn remove_run_dir<'a>(&'a self, run: &'a str) -> HostFuture<'a, io::Result<()>> {
+        Box::pin(async move { self.remove_run_dir_now(run) })
+    }
+
     fn run_output<'a>(&'a self, run: &'a str) -> HostFuture<'a, RunOutput> {
         Box::pin(async move { self.run_output_now(run) })
     }
