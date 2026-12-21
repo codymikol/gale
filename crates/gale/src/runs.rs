@@ -54,6 +54,7 @@
 //! pass.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,6 +65,7 @@ use tokio::sync::broadcast;
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::consumers::ASSUMED_MEMORY_LIMIT;
+use crate::credential::{AppForge, Credential};
 use crate::events::{Events, Kind};
 use crate::host::{
     BoxSpec, Host, HostFailure, ImageSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess,
@@ -345,7 +347,18 @@ struct Inner {
     /// Set once this gale stops: its supervisors let go of their Runs, which
     /// live on for the next gale to adopt.
     stopped: tokio::sync::watch::Sender<bool>,
+    /// The gale credential, for App-backed Runs' Forge credential (R-SEC-6).
+    credential: Option<Credential>,
 }
+
+/// A Run's resolved Secret env, the names to unset, the entries resolved,
+/// and the App installation token file for `--gh-token-refresh-file`.
+type Resolution = (
+    Vec<(String, Secret)>,
+    Vec<String>,
+    Vec<(Scope, Name)>,
+    Option<PathBuf>,
+);
 
 /// Every Run on the `local` Host. Cheap to clone.
 #[derive(Clone)]
@@ -376,7 +389,57 @@ impl Runs {
                 again: Mutex::default(),
                 changes: broadcast::channel(1024).0,
                 stopped: tokio::sync::watch::Sender::new(false),
+                credential: None,
             }),
+        }
+    }
+
+    /// Gives Runs of an owner the App installation covers its installation
+    /// token as their Forge credential, unless the Consumer has its own
+    /// `GH_TOKEN` (R-SEC-6). Call it before cloning the handle.
+    pub fn with_credential(mut self, credential: Credential) -> Runs {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_credential is called before Runs is shared")
+            .credential = Some(credential);
+        self
+    }
+
+    /// The App's installation token for the Consumer's Runs: `None` when
+    /// the Consumer has its own `GH_TOKEN`, or the credential is not an App
+    /// with an installation for its owner.
+    async fn app_forge(&self, consumer: &str) -> Result<Option<AppForge>, RunsError> {
+        let Some(credential) = &self.inner.credential else {
+            return Ok(None);
+        };
+        let name = Name::parse(spindrift::FORGE_SECRET).expect("a valid name");
+        match self
+            .inner
+            .secrets
+            .entry(&Scope::Consumer(consumer.to_owned()), &name)
+            .await
+        {
+            Ok(_) => return Ok(None),
+            Err(SecretsError::NotFound) => {}
+            Err(err) => return Err(err.into()),
+        }
+        let owned = consumer.to_owned();
+        let repo = self
+            .inner
+            .store
+            .call(move |conn| {
+                conn.query_row("SELECT repo FROM consumers WHERE name = ?1", [owned], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            })
+            .await?
+            .unwrap_or_default();
+        let owner = repo.split('/').next().unwrap_or_default();
+        match credential.app_forge(owner).await? {
+            Ok(app) => Ok(app),
+            Err(failure) => Err(RunsError::SecretsUnavailable(format!(
+                "the Forge credential, {failure}"
+            ))),
         }
     }
 
@@ -555,7 +618,7 @@ impl Runs {
     /// resolve, or on a store error; a Host that cannot launch it ends the
     /// Run `startup_failed`.
     pub async fn launch(&self, launch: Launch) -> Result<Run, RunsError> {
-        let (env, unset, names) = self.resolve(&launch.consumer, &launch.prepared).await?;
+        let (env, unset, names, refresh) = self.resolve(&launch.consumer, &launch.prepared).await?;
         let id = ulid();
         let host = self.inner.host.name();
         let row = {
@@ -630,7 +693,7 @@ impl Runs {
             self.relaunch_later(row, missing);
             return self.get(&id).await;
         }
-        self.spawn_process(&row, &launch.prepared, env, unset)
+        self.spawn_process(&row, &launch.prepared, env, unset, refresh)
             .await?;
         self.get(&id).await
     }
@@ -643,17 +706,19 @@ impl Runs {
         prepared: &PreparedRevision,
         env: Vec<(String, Secret)>,
         unset: Vec<String>,
+        refresh_file: Option<PathBuf>,
     ) -> Result<(), StoreError> {
         let id = run.id.clone();
+        let mut args =
+            spindrift::launch_args(kind_str(run.kind), run.issue, prepared.memory_limit_bytes);
+        if let Some(file) = refresh_file {
+            args.extend(spindrift::refresh_file_args(&file));
+        }
         let spec = LaunchSpec {
             run: id.clone(),
             consumer: run.consumer.clone(),
             sha: prepared.sha.clone(),
-            args: spindrift::launch_args(
-                kind_str(run.kind),
-                run.issue,
-                prepared.memory_limit_bytes,
-            ),
+            args,
             env,
             unset,
         };
@@ -756,7 +821,7 @@ impl Runs {
                 "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
             ));
         }
-        let (env, unset, names) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
+        let (env, unset, names, refresh) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
             RunsError::SecretsUnavailable(why) => why,
             other => {
                 tracing::error!(err = %other, run = %run.id, "could not resolve a Run's Secrets");
@@ -775,7 +840,7 @@ impl Runs {
             tracing::error!(%err, run = %run.id, "could not read a Run");
             "gale could not read the Run.".to_owned()
         })?;
-        self.spawn_process(&current, &prepared, env, unset)
+        self.spawn_process(&current, &prepared, env, unset, refresh)
             .await
             .map_err(|err| {
                 tracing::error!(%err, run = %run.id, "could not record a Run");
@@ -846,7 +911,11 @@ impl Runs {
     /// `driver` is the Prepared revision's Driver, or `""` when there is
     /// none yet (then only `GH_TOKEN` is needed).
     pub async fn check_secrets(&self, consumer: &str, driver: &str) -> Result<(), RunsError> {
+        let app = self.app_forge(consumer).await?.is_some();
         for wanted in spindrift::needed_secrets(driver) {
+            if app && wanted == spindrift::FORGE_SECRET {
+                continue;
+            }
             let name = Name::parse(wanted).expect("a valid name");
             match self.inner.secrets.resolve_for(consumer, &name).await {
                 Ok(Resolved {
@@ -866,18 +935,27 @@ impl Runs {
     /// names to keep out of the environment (the knobs, every candidate
     /// gale did not resolve, and every `<NAME>_CMD`, since gale never uses
     /// spindrift's `_CMD`); and the entries resolved.
-    #[allow(clippy::type_complexity)]
+    /// With an App installation as the Forge credential, `GH_TOKEN` is its
+    /// token and the Run gets its refresh file.
     async fn resolve(
         &self,
         consumer: &str,
         prepared: &PreparedRevision,
-    ) -> Result<(Vec<(String, Secret)>, Vec<String>, Vec<(Scope, Name)>), RunsError> {
+    ) -> Result<Resolution, RunsError> {
         let mut env = Vec::new();
         let mut unset: Vec<String> = prepared.knobs.clone();
         let mut names = Vec::new();
+        let app = self.app_forge(consumer).await?;
+        let refresh_file = app.as_ref().map(|a| a.refresh_file.clone());
         for wanted in spindrift::needed_secrets(&prepared.driver) {
             let name = Name::parse(wanted).expect("a valid name");
             unset.push(format!("{wanted}_CMD"));
+            if wanted == spindrift::FORGE_SECRET
+                && let Some(app) = &app
+            {
+                env.push((wanted.to_owned(), app.token.clone()));
+                continue;
+            }
             match self.inner.secrets.resolve_for(consumer, &name).await {
                 Ok(Resolved {
                     scope,
@@ -894,7 +972,7 @@ impl Runs {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok((env, unset, names))
+        Ok((env, unset, names, refresh_file))
     }
 
     fn supervise(&self, id: String, process: RunProcess, offset: u64) {

@@ -105,9 +105,25 @@ impl Query {
     }
 }
 
+/// The GitHub App the fake knows, when a test set one up.
+struct FakeApp {
+    id: u64,
+    slug: String,
+    /// The fixture key's public half (PKCS#1 `RSAPublicKey` DER).
+    public_key: Vec<u8>,
+    /// Installations: id -> owner.
+    installations: Vec<(u64, String)>,
+    /// Whether minting fails (500).
+    failing: bool,
+    minted: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     accepted: HashSet<String>,
+    /// Installation tokens see only their owner's repos.
+    scoped: HashMap<String, String>,
+    app: Option<FakeApp>,
     expiration: Option<String>,
     /// Every token sent, in order.
     seen: Vec<String>,
@@ -128,6 +144,9 @@ impl FakeGitHub {
         let app = Router::new()
             .route("/rate_limit", get(rate_limit))
             .route("/graphql", post(graphql))
+            .route("/app", get(get_app))
+            .route("/app/installations", get(installations))
+            .route("/app/installations/{id}/access_tokens", post(access_tokens))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -192,6 +211,178 @@ impl FakeGitHub {
     pub fn clear_queries(&self) {
         self.inner.lock().unwrap().queries.clear();
     }
+
+    /// Sets up a GitHub App `id` (named `slug`) whose key is
+    /// [`APP_KEY_PEM`], with no installations yet.
+    pub fn app(&self, id: u64, slug: &str) {
+        use ring::signature::KeyPair;
+        let der = pem_der(APP_KEY_PEM);
+        let pair = ring::signature::RsaKeyPair::from_der(&der).unwrap();
+        self.inner.lock().unwrap().app = Some(FakeApp {
+            id,
+            slug: slug.into(),
+            public_key: pair.public_key().as_ref().to_vec(),
+            installations: Vec::new(),
+            failing: false,
+            minted: 0,
+        });
+    }
+
+    /// Installs the App for `owner`; returns the installation id.
+    pub fn install(&self, owner: &str) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let app = inner.app.as_mut().expect("an App");
+        let id = 1000 + app.installations.len() as u64 + 1;
+        app.installations.push((id, owner.into()));
+        id
+    }
+
+    /// Makes minting installation tokens fail (or work again).
+    pub fn fail_mints(&self, failing: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .app
+            .as_mut()
+            .expect("an App")
+            .failing = failing;
+    }
+
+    /// How many installation tokens the fake has minted.
+    pub fn minted(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .app
+            .as_ref()
+            .map_or(0, |a| a.minted)
+    }
+}
+
+/// The fixture GitHub App private key (PKCS#1 PEM, as GitHub hands it out).
+pub const APP_KEY_PEM: &str = include_str!("../fixtures/github/app-key.pem");
+
+fn pem_der(pem: &str) -> Vec<u8> {
+    use base64::Engine;
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap()
+}
+
+/// Checks an App JWT: RS256 by the App's key, `iss` = its id, unexpired.
+fn verify_jwt(app: &FakeApp, jwt: &str) -> bool {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut parts = jwt.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(sig) = b64.decode(s) else {
+        return false;
+    };
+    let key = ring::signature::UnparsedPublicKey::new(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        &app.public_key,
+    );
+    if key.verify(format!("{h}.{p}").as_bytes(), &sig).is_err() {
+        return false;
+    }
+    let decode = |part: &str| -> Value {
+        b64.decode(part)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    };
+    let (header, claims) = (decode(h), decode(p));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let iss_ok = claims["iss"].as_str() == Some(app.id.to_string().as_str())
+        || claims["iss"].as_u64() == Some(app.id);
+    header["alg"] == "RS256"
+        && iss_ok
+        && claims["exp"]
+            .as_i64()
+            .is_some_and(|e| e > now && e - now <= 600)
+        && claims["iat"].as_i64().is_some_and(|i| i <= now)
+}
+
+/// The App, when the request carries a JWT it accepts.
+fn app_auth<'a>(inner: &'a mut Inner, headers: &HeaderMap) -> Option<&'a mut FakeApp> {
+    let jwt = bearer(headers);
+    inner.seen.push(jwt.clone());
+    let app = inner.app.as_mut()?;
+    verify_jwt(app, &jwt).then_some(app)
+}
+
+fn unauthorized() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        r#"{"message":"A JSON web token could not be decoded"}"#,
+    )
+        .into_response()
+}
+
+async fn get_app(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let mut inner = inner.lock().unwrap();
+    let Some(app) = app_auth(&mut inner, &headers) else {
+        return unauthorized();
+    };
+    (
+        StatusCode::OK,
+        json!({"id": app.id, "slug": app.slug}).to_string(),
+    )
+        .into_response()
+}
+
+async fn installations(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let mut inner = inner.lock().unwrap();
+    let Some(app) = app_auth(&mut inner, &headers) else {
+        return unauthorized();
+    };
+    let list: Vec<Value> = app
+        .installations
+        .iter()
+        .map(|(id, owner)| json!({"id": id, "account": {"login": owner}}))
+        .collect();
+    (StatusCode::OK, Value::Array(list).to_string()).into_response()
+}
+
+async fn access_tokens(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let mut guard = inner.lock().unwrap();
+    let inner = &mut *guard;
+    let Some(app) = app_auth(inner, &headers) else {
+        return unauthorized();
+    };
+    if app.failing {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "{}").into_response();
+    }
+    let Some((_, owner)) = app.installations.iter().find(|(i, _)| *i == id).cloned() else {
+        return (StatusCode::NOT_FOUND, r#"{"message":"Not Found"}"#).into_response();
+    };
+    app.minted += 1;
+    let token = format!("ghs_fake-{id}-{}", app.minted);
+    inner.accepted.insert(token.clone());
+    inner.scoped.insert(token.clone(), owner);
+    (
+        StatusCode::CREATED,
+        json!({"token": token, "expires_at": "2099-01-01T00:00:00Z"}).to_string(),
+    )
+        .into_response()
 }
 
 fn bearer(headers: &HeaderMap) -> String {
@@ -213,7 +404,11 @@ async fn rate_limit(
     if !inner.accepted.contains(&token) {
         return (StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials"}"#).into_response();
     }
-    let mut res = (StatusCode::OK, r#"{"resources":{}}"#).into_response();
+    let mut res = (
+        StatusCode::OK,
+        r#"{"resources":{"core":{"limit":5000,"remaining":4990},"graphql":{"limit":5000,"remaining":4900}}}"#,
+    )
+        .into_response();
     if let Some(e) = &inner.expiration {
         res.headers_mut()
             .insert("github-authentication-token-expiration", e.parse().unwrap());
@@ -248,7 +443,13 @@ async fn graphql(
     let mut data = serde_json::Map::new();
     let mut errors = Vec::new();
     let s = |k: String| vars.get(&k).and_then(Value::as_str).map(str::to_owned);
-    let visible = |repo: &str| inner.repos.get(repo).filter(|r| !r.hidden);
+    let scope = inner.scoped.get(&token).cloned();
+    let visible = |repo: &str| {
+        let in_scope = scope
+            .as_deref()
+            .is_none_or(|owner| repo.split('/').next() == Some(owner));
+        inner.repos.get(repo).filter(|r| !r.hidden && in_scope)
+    };
     let not_found = |alias: &str, repo: &str| {
         json!({"type": "NOT_FOUND", "path": [alias],
                "message": format!("Could not resolve to a Repository with the name '{repo}'.")})

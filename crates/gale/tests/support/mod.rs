@@ -156,6 +156,9 @@ impl TestGale {
             admit: false,
             // Tests prune when they ask (`state.retention.prune()`).
             prune_every: None,
+            // Tests re-mint App tokens when they ask
+            // (`state.credential.maintain()`).
+            remint: false,
             ..Options::default()
         };
         tune(&bin, &mut options);

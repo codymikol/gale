@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::capacity::GIB;
+use crate::credential::Credential;
 use crate::events::{Events, Kind};
 use crate::host::{CloneSpec, FetchSpec, Host, HostFailure};
 use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
@@ -213,12 +214,23 @@ pub struct Consumers {
     writing: Arc<tokio::sync::Mutex<()>>,
     /// Consumers the gale credential cannot see (R-POL-5). In memory only:
     /// the next poll finds out again.
-    unreachable: Arc<Mutex<HashSet<String>>>,
+    unreachable: Arc<Mutex<HashMap<String, Unreachable>>>,
+    /// The gale credential, for the App's installation tokens (R-SEC-6).
+    credential: Option<Credential>,
     /// Consumers that are Secrets unavailable (R-SEC-3), with the reason.
     /// In memory only: every admission pass finds out again.
     secrets_unavailable: Arc<Mutex<HashMap<String, String>>>,
     /// Consumers with a fetch in flight: at most one each (R-CON-4).
     fetching: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Why a Consumer is Unreachable (R-POL-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unreachable {
+    /// The gale credential cannot see its repo.
+    Unseen,
+    /// The gale credential is an App with no installation for its owner.
+    NoInstallation,
 }
 
 /// Why there is no Forge credential to use.
@@ -274,39 +286,70 @@ impl Consumers {
             cloning: Arc::default(),
             writing: Arc::default(),
             unreachable: Arc::default(),
+            credential: None,
             secrets_unavailable: Arc::default(),
             fetching: Arc::default(),
         }
     }
 
+    /// Uses `credential`'s App installation tokens as Forge credentials.
+    pub fn with_credential(mut self, credential: Credential) -> Consumers {
+        self.credential = Some(credential);
+        self
+    }
+
     /// Notes whether the gale credential can see the Consumer's repo
     /// (R-POL-5), and republishes it when that changed.
-    pub async fn set_reachable(&self, name: &str, reachable: bool) -> Result<(), ConsumersError> {
-        let changed = {
-            let mut set = self.unreachable.lock().unwrap();
-            if reachable {
-                set.remove(name)
-            } else {
-                set.insert(name.to_owned())
+    /// Returns whether it turned Unreachable just now.
+    pub async fn set_reachable(&self, name: &str, reachable: bool) -> Result<bool, ConsumersError> {
+        self.mark_unreachable(name, (!reachable).then_some(Unreachable::Unseen))
+            .await
+    }
+
+    /// Notes that the gale credential is an App with no installation for
+    /// the Consumer's owner (R-POL-1): it is Unreachable. Returns whether it
+    /// turned Unreachable just now.
+    pub async fn set_no_installation(&self, name: &str) -> Result<bool, ConsumersError> {
+        self.mark_unreachable(name, Some(Unreachable::NoInstallation))
+            .await
+    }
+
+    async fn mark_unreachable(
+        &self,
+        name: &str,
+        why: Option<Unreachable>,
+    ) -> Result<bool, ConsumersError> {
+        let (changed, turned) = {
+            let mut map = self.unreachable.lock().unwrap();
+            match why {
+                None => (map.remove(name).is_some(), false),
+                Some(why) => match map.insert(name.to_owned(), why) {
+                    None => (true, true),
+                    Some(old) => (old != why, false),
+                },
             }
         };
         if changed {
-            if reachable {
-                tracing::info!(consumer = %name, "the Consumer is reachable again");
-            } else {
-                tracing::warn!(consumer = %name, "the gale credential cannot see the Consumer");
+            match why {
+                None => tracing::info!(consumer = %name, "the Consumer is reachable again"),
+                Some(Unreachable::Unseen) => {
+                    tracing::warn!(consumer = %name, "the gale credential cannot see the Consumer")
+                }
+                Some(Unreachable::NoInstallation) => {
+                    tracing::warn!(consumer = %name, "the GitHub App has no installation for the Consumer's owner")
+                }
             }
             match self.publish(name).await {
                 Ok(_) | Err(ConsumersError::NotFound) => {}
                 Err(err) => return Err(err),
             }
         }
-        Ok(())
+        Ok(turned)
     }
 
     /// Whether the Consumer is Unreachable.
     pub fn is_unreachable(&self, name: &str) -> bool {
-        self.unreachable.lock().unwrap().contains(name)
+        self.unreachable.lock().unwrap().contains_key(name)
     }
 
     /// Notes that a Secret the Consumer needs did not resolve (`Some(why)`,
@@ -516,16 +559,32 @@ impl Consumers {
                 },
             );
         }
-        if self.is_unreachable(&snapshot.name) {
+        let unreachable = self
+            .unreachable
+            .lock()
+            .unwrap()
+            .get(&snapshot.name)
+            .copied();
+        if let Some(why) = unreachable {
+            let sentence = match why {
+                Unreachable::Unseen => format!(
+                    "Unreachable: the gale credential cannot see {}, so gale does not poll \
+                     its Queue. This clears on its own once it can.",
+                    snapshot.repo
+                ),
+                Unreachable::NoInstallation => format!(
+                    "Unreachable: the GitHub App has no installation for {}, so gale does not \
+                     poll {}. Install the App there, then Refresh installations in Settings → \
+                     GitHub.",
+                    snapshot.repo.split('/').next().unwrap_or_default(),
+                    snapshot.repo
+                ),
+            };
             snapshot.conditions.insert(
                 0,
                 Condition {
                     code: "unreachable",
-                    sentence: format!(
-                        "Unreachable: the gale credential cannot see {}, so gale does not poll \
-                         its Queue. This clears on its own once it can.",
-                        snapshot.repo
-                    ),
+                    sentence,
                 },
             );
         }
@@ -764,11 +823,43 @@ impl Consumers {
     }
 
     /// The Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN`
-    /// Secret, else the gale-wide one, or none at all (an anonymous clone)
-    /// when neither exists. The App's installation token (#50) goes
-    /// between the two.
+    /// Secret, else the App's installation token for its owner, else the
+    /// gale-wide `GH_TOKEN`, or none at all (an anonymous clone) when there
+    /// is none of those.
     async fn forge_credential(&self, consumer: &str) -> Result<Option<Secret>, ForgeFailure> {
         let name = Name::parse(FORGE_SECRET).expect("a valid name");
+        let own = Scope::Consumer(consumer.to_owned());
+        let has_own = match self.secrets.entry(&own, &name).await {
+            Ok(_) => true,
+            Err(SecretsError::NotFound) => false,
+            Err(err) => {
+                tracing::error!(%err, "could not read the Forge credential");
+                return Err(ForgeFailure::Other(
+                    "gale could not read the Forge credential.".into(),
+                ));
+            }
+        };
+        if !has_own && let Some(credential) = &self.credential {
+            let owner = self.owner_of(consumer).await.map_err(|err| {
+                tracing::error!(%err, "could not read a Consumer");
+                ForgeFailure::Other("gale could not read the Forge credential.".into())
+            })?;
+            match credential.app_forge(&owner).await {
+                Ok(Ok(Some(app))) => return Ok(Some(app.token)),
+                Ok(Ok(None)) => {}
+                Ok(Err(failure)) => {
+                    return Err(ForgeFailure::Unavailable(format!(
+                        "the Forge credential, {failure}"
+                    )));
+                }
+                Err(err) => {
+                    tracing::error!(%err, "could not read the gale credential");
+                    return Err(ForgeFailure::Other(
+                        "gale could not read the Forge credential.".into(),
+                    ));
+                }
+            }
+        }
         match self.secrets.resolve_for(consumer, &name).await {
             Ok(Resolved {
                 value: Ok(token), ..
@@ -793,6 +884,22 @@ impl Consumers {
                 ))
             }
         }
+    }
+
+    /// The owner of the Consumer's repo.
+    async fn owner_of(&self, consumer: &str) -> Result<String, StoreError> {
+        let name = consumer.to_owned();
+        let repo = self
+            .store
+            .call(move |conn| {
+                conn.query_row("SELECT repo FROM consumers WHERE name = ?1", [name], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            })
+            .await?
+            .unwrap_or_default();
+        Ok(repo.split('/').next().unwrap_or_default().to_owned())
     }
 
     async fn finish_clone(

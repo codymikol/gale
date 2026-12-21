@@ -35,7 +35,7 @@ use tokio::time::Instant;
 
 use crate::blockers::{self, Ref};
 use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
-use crate::credential::Credential;
+use crate::credential::{Credential, Serving};
 use crate::events::{Events, Kind};
 use crate::github::{
     self, GitHub, IssueRef, Lists, NativeBlocker, PollTarget, Polled, PolledIssue, PolledRepo,
@@ -358,13 +358,31 @@ impl Poller {
             return fetches;
         }
 
-        // Group by the token that serves each Consumer (R-POL-1).
+        // Group by the token that serves each Consumer (R-POL-1): one per
+        // App installation, or the one Token.
         let mut groups: Vec<(Secret, Vec<Snapshot>)> = Vec::new();
         for c in cloned {
             let owner = c.repo.split('/').next().unwrap_or_default().to_owned();
-            let token = match self.inner.credential.token_for(&owner).await {
-                Ok(Ok(token)) => token,
-                Ok(Err(failure)) => {
+            let token = match self.inner.credential.serve(&owner).await {
+                Ok(Serving::Token(token)) => token,
+                Ok(Serving::NoInstallation) => {
+                    match self.inner.consumers.set_no_installation(&c.name).await {
+                        Ok(true) => self.relist(),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(%err, consumer = %c.name, "could not publish a Consumer")
+                        }
+                    }
+                    self.publish(Queue {
+                        consumer: c.name.clone(),
+                        polled_at: Some(github::rfc3339(unix_now())),
+                        items: Vec::new(),
+                        poll: 0,
+                    })
+                    .await;
+                    continue;
+                }
+                Ok(Serving::Failed(failure)) => {
                     self.stop(failure.reason());
                     return fetches;
                 }
@@ -622,9 +640,25 @@ impl Poller {
     }
 
     async fn reachable(&self, name: &str, reachable: bool) {
-        if let Err(err) = self.inner.consumers.set_reachable(name, reachable).await {
-            tracing::error!(%err, consumer = %name, "could not publish a Consumer");
+        match self.inner.consumers.set_reachable(name, reachable).await {
+            // Installations are re-listed when a Consumer turns Unreachable
+            // (R-SEC-5).
+            Ok(true) => self.relist(),
+            Ok(false) => {}
+            Err(err) => tracing::error!(%err, consumer = %name, "could not publish a Consumer"),
         }
+    }
+
+    /// Re-lists the App's installations in the background, and checks
+    /// Unreachable Consumers again on the next poll.
+    fn relist(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = this.inner.credential.relist().await {
+                tracing::error!(%err, "could not re-list the App's installations");
+            }
+            this.recheck_unreachable();
+        });
     }
 
     async fn publish(&self, mut queue: Queue) {
