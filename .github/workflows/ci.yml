@@ -1,0 +1,35 @@
+# Gate every PR and push to main on gale building and its tests passing.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # tests/web_js.rs runs the web app's JavaScript tests under Node;
+      # the Consumer tests clone from a fake forge with git (both on the runner).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Build
+        run: cargo build --locked --all-targets
+      - name: Test
+        run: cargo test --locked
