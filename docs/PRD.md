@@ -305,7 +305,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
   An open issue whose Run has ended (complete, declined, cancelled) is in no group above and appears only under All.
 
 - **R-WEB-4: Panel routes.**
-  - `#issue=<consumer>/<n>[&run=<id>]`: the title, status, controls, the latest Run's facts, earlier Runs, the Action timeline and the live log. It follows a newly started Run.
+  - `#issue=<consumer>/<n>[&run=<id>]`: the title, status, controls, the latest Run's facts, earlier Runs, the Action timeline and the live log. It follows a newly started Run. The issue number links to the GitHub issue and the Consumer name to its GitHub repo.
   - `#consumer=<name>`:
     - the conditions, Pause / Resume and Retry prepare;
     - the facts: Prepared revision, tip, spindrift release, and Footprint;

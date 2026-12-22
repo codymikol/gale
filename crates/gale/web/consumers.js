@@ -1,7 +1,8 @@
 /**
  * Consumers in the web app (R-CON-1, R-CON-7, R-WEB-2, R-WEB-4): the Add
- * form's repo check, a header's first condition, the Action timeline's
- * words, two-step Remove, and the calls behind them.
+ * form's repo check, the GitHub repo and issue links, a header's first
+ * condition, the Action timeline's words, two-step Remove, and the calls
+ * behind them.
  */
 
 const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
@@ -19,6 +20,18 @@ export function parseRepo(text) {
   const [owner, name] = parts;
   if (!OWNER.test(owner) || !NAME.test(name) || name === '.' || name === '..') return null;
   return `${owner}/${name}`;
+}
+
+/** The GitHub page of `owner/name`, or `null` when it is not a repo. */
+export function repoUrl(repo) {
+  const slug = parseRepo(repo);
+  return slug ? `https://github.com/${slug}` : null;
+}
+
+/** The GitHub page of issue `number` of `owner/name`, or `null`. */
+export function issueUrl(repo, number) {
+  const base = repoUrl(repo);
+  return base && `${base}/issues/${number}`;
 }
 
 /** Conditions that need the Operator, shown in the attention colour. */
