@@ -117,23 +117,7 @@ impl Runs {
             issue: run.issue,
             remove,
         };
-        let row = swap.clone();
-        let kept = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO label_swaps (run, consumer, issue, remove) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        row.run,
-                        row.consumer,
-                        row.issue as i64,
-                        serde_json::to_string(&row.remove).expect("strings serialize")
-                    ],
-                )
-            })
-            .await;
+        let kept = self.inner.repo.add_label_swap(&swap).await;
         if let Err(err) = kept {
             tracing::error!(run = %run.id, %err, "could not record a label swap");
         }
@@ -142,32 +126,12 @@ impl Runs {
 
     /// The label swaps GitHub has not taken yet, oldest first.
     pub async fn pending_label_swaps(&self) -> Result<Vec<LabelSwap>, StoreError> {
-        self.inner
-            .store
-            .call(|conn| {
-                conn.prepare("SELECT run, consumer, issue, remove FROM label_swaps ORDER BY run")?
-                    .query_map([], |r| {
-                        let remove: String = r.get(3)?;
-                        Ok(LabelSwap {
-                            run: r.get(0)?,
-                            consumer: r.get(1)?,
-                            issue: r.get::<_, i64>(2)? as u64,
-                            remove: serde_json::from_str(&remove).unwrap_or_default(),
-                        })
-                    })?
-                    .collect()
-            })
-            .await
+        self.inner.repo.label_swaps().await
     }
 
     /// Forgets a label swap: GitHub took it, or it can no longer be done.
     pub async fn label_swap_done(&self, run: &str) -> Result<(), StoreError> {
-        let run = run.to_owned();
-        self.inner
-            .store
-            .call(move |conn| conn.execute("DELETE FROM label_swaps WHERE run = ?1", [run]))
-            .await?;
-        Ok(())
+        self.inner.repo.delete_label_swap(run).await
     }
 
     /// The automatic recovers (Actor gale) of the issue as an `agent-failed`
@@ -176,26 +140,7 @@ impl Runs {
     /// theirs, Retry, Recover or Run next) or a dispatch Run of it settled.
     /// Derived from `runs` and `actions`, so it survives restarts.
     pub async fn auto_recovers(&self, consumer: &str, issue: u64) -> Result<u32, StoreError> {
-        let (consumer, issue) = (consumer.to_owned(), issue as i64);
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                     AND kind = 'recover' AND actor = 'gale' AND failed_recover = 1 \
-                     AND created_at > COALESCE(( \
-                       SELECT MAX(at) FROM ( \
-                         SELECT created_at AS at FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                           AND (actor = 'operator' OR (kind = 'dispatch' AND state = 'settled')) \
-                         UNION ALL \
-                         SELECT at FROM actions WHERE consumer = ?1 AND issue = ?2 \
-                           AND actor = 'operator' AND what IN ('retry', 'recover', 'run_next') \
-                       )), '')",
-                    params![consumer, issue],
-                    |r| r.get::<_, u32>(0),
-                )
-            })
-            .await
+        self.inner.repo.auto_recovers(consumer, issue).await
     }
 
     /// Every label swap a Startup failure asks for, as it happens; each is

@@ -141,18 +141,7 @@ impl Runs {
             run.refresh_status();
             run.clone()
         };
-        let rid = id.to_owned();
-        let cleared = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE runs SET pid = NULL, pid_start = NULL, wrapper_pid = NULL, \
-                     wrapper_start = NULL WHERE id = ?1",
-                    [rid],
-                )
-            })
-            .await;
+        let cleared = self.inner.repo.clear_pids(id).await;
         if let Err(err) = cleared {
             tracing::error!(run = %id, %err, "could not record a Run");
         }

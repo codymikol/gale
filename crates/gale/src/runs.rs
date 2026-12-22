@@ -107,6 +107,7 @@ use crate::store::{Store, StoreError};
 
 mod controls;
 mod image;
+pub mod repo;
 mod secrets;
 mod startup;
 
@@ -603,6 +604,7 @@ pub const UNHEALTHY_AFTER: u32 = 2;
 struct Inner {
     label_swaps: broadcast::Sender<LabelSwap>,
     store: Store,
+    repo: repo::RunsRepo,
     events: Events,
     host: Arc<dyn Host>,
     secrets: Secrets,
@@ -650,6 +652,7 @@ impl Runs {
         Runs {
             inner: Arc::new(Inner {
                 label_swaps: broadcast::channel(256).0,
+                repo: repo::RunsRepo::new(store.clone()),
                 store,
                 events,
                 host,
@@ -682,34 +685,11 @@ impl Runs {
     /// Supervises every live Run again (adoption, ADR 0006). A Run that
     /// never got as far as a process is Lost.
     pub async fn start(&self) -> Result<(), StoreError> {
-        let ended: Vec<Run> = self
-            .inner
-            .store
-            .call(|conn| {
-                conn.prepare(&format!(
-                    "SELECT {COLUMNS} FROM runs r WHERE state NOT IN ('starting', 'running', \
-                     'gating') AND id = (SELECT MAX(id) FROM runs r2 \
-                     WHERE r2.consumer = r.consumer AND r2.issue = r.issue) ORDER BY id"
-                ))?
-                .query_map([], from_row)?
-                .collect()
-            })
-            .await?;
+        let ended = self.inner.repo.latest_ended().await?;
         for run in ended {
             self.keep_ended(run);
         }
-        let live: Vec<Run> = self
-            .inner
-            .store
-            .call(|conn| {
-                conn.prepare(&format!(
-                    "SELECT {COLUMNS} FROM runs WHERE state IN ('starting', 'running', 'gating') \
-                     ORDER BY id"
-                ))?
-                .query_map([], from_row)?
-                .collect()
-            })
-            .await?;
+        let live = self.inner.repo.live().await?;
         for run in live {
             self.inner
                 .live
@@ -831,59 +811,13 @@ impl Runs {
         if let Some(run) = self.inner.live.lock().unwrap().get(id) {
             return Ok(run.clone());
         }
-        let id = id.to_owned();
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.query_row(
-                    &format!("SELECT {COLUMNS} FROM runs WHERE id = ?1"),
-                    [id],
-                    from_row,
-                )
-                .optional()
-            })
-            .await?
-            .ok_or(RunsError::NotFound)
+        self.inner.repo.get(id).await?.ok_or(RunsError::NotFound)
     }
 
     /// Runs matching `filter`, newest first.
     pub async fn list(&self, filter: Filter) -> Result<Vec<Run>, RunsError> {
         let limit = filter.limit.clamp(1, MAX_PAGE);
-        let runs = self
-            .inner
-            .store
-            .call(move |conn| {
-                let mut sql = format!("SELECT {COLUMNS} FROM runs WHERE 1 = 1");
-                let mut args: Vec<String> = Vec::new();
-                if let Some(c) = filter.consumer {
-                    args.push(c);
-                    sql.push_str(&format!(" AND consumer = ?{}", args.len()));
-                }
-                if let Some(n) = filter.issue {
-                    args.push(n.to_string());
-                    sql.push_str(&format!(" AND issue = CAST(?{} AS INTEGER)", args.len()));
-                }
-                if let Some(s) = filter.state {
-                    args.push(s);
-                    sql.push_str(&format!(
-                        " AND (state = ?{n} OR (state = 'settled' AND outcome = ?{n}))",
-                        n = args.len()
-                    ));
-                }
-                if let Some(k) = filter.kind {
-                    args.push(k);
-                    sql.push_str(&format!(" AND kind = ?{}", args.len()));
-                }
-                if let Some(b) = filter.before {
-                    args.push(b);
-                    sql.push_str(&format!(" AND id < ?{}", args.len()));
-                }
-                sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
-                conn.prepare(&sql)?
-                    .query_map(rusqlite::params_from_iter(args), from_row)?
-                    .collect::<rusqlite::Result<Vec<Run>>>()
-            })
-            .await?;
+        let runs = self.inner.repo.list(filter, limit).await?;
         // A live Run's freshest state is in memory.
         let live = self.inner.live.lock().unwrap();
         Ok(runs
@@ -894,33 +828,12 @@ impl Runs {
 
     /// Every Run that ended at or after `at` (RFC 3339), oldest first.
     pub async fn ended_since(&self, at: &str) -> Result<Vec<Run>, StoreError> {
-        let at = at.to_owned();
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.prepare(&format!(
-                    "SELECT {COLUMNS} FROM runs WHERE ended_at IS NOT NULL \
-                     AND julianday(ended_at) >= julianday(?1) ORDER BY id"
-                ))?
-                .query_map([at], from_row)?
-                .collect()
-            })
-            .await
+        self.inner.repo.ended_since(at).await
     }
 
     /// Marks an ended Run's logs pruned (R-PKG-4) and publishes it.
     pub async fn mark_logs_pruned(&self, id: &str) -> Result<(), RunsError> {
-        let rid = id.to_owned();
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE runs SET logs_pruned = 1, \
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-                    [rid],
-                )
-            })
-            .await?;
+        self.inner.repo.mark_logs_pruned(id).await?;
         let run = self.get(id).await?;
         self.publish(&run);
         Ok(())
@@ -934,36 +847,7 @@ impl Runs {
         let (env, unset, names, refresh) = self.resolve(&launch.consumer, &launch.prepared).await?;
         let id = ulid();
         let host = self.inner.host.name();
-        let row = {
-            let l = launch.clone();
-            let id = id.clone();
-            self.inner
-                .store
-                .call(move |conn| {
-                    conn.query_row(
-                        &format!(
-                            "INSERT INTO runs (id, consumer, host, kind, issue, title, sha, actor, \
-                             footprint_bytes, state, failed_recover) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10) \
-                             RETURNING {COLUMNS}"
-                        ),
-                        params![
-                            id,
-                            l.consumer,
-                            host,
-                            l.kind.as_str(),
-                            l.issue as i64,
-                            l.title,
-                            l.prepared.sha,
-                            l.actor.as_str(),
-                            l.footprint_bytes as i64,
-                            l.failed_recover
-                        ],
-                        from_row,
-                    )
-                })
-                .await?
-        };
+        let row = self.inner.repo.insert(&id, host, &launch).await?;
         self.inner
             .live
             .lock()
@@ -1038,19 +922,7 @@ impl Runs {
         };
         match self.inner.host.launch(spec).await {
             Ok(process) => {
-                let p = process.clone();
-                let rid = id.clone();
-                self.inner
-                    .store
-                    .call(move |conn| {
-                        conn.execute(
-                            "UPDATE runs SET pid = ?1, pid_start = ?2, wrapper_pid = ?3, \
-                             wrapper_start = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-                             WHERE id = ?5",
-                            params![p.pid, p.pid_start, p.wrapper_pid, p.wrapper_start, rid],
-                        )
-                    })
-                    .await?;
+                self.inner.repo.set_process(&id, &process).await?;
                 if let Some(run) = self.inner.live.lock().unwrap().get_mut(&id) {
                     run.process = Some(process.clone());
                 }
@@ -1466,19 +1338,7 @@ impl Runs {
             }
             Some(Counted::AlreadyUnhealthy) | None => {}
         }
-        let rid = run.id.clone();
-        let ended_at = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.query_row(
-                    "UPDATE runs SET ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-                     WHERE id = ?1 RETURNING ended_at",
-                    [rid],
-                    |r| r.get::<_, String>(0),
-                )
-            })
-            .await;
+        let ended_at = self.inner.repo.mark_ended(&run.id).await;
         match ended_at {
             Ok(at) => run.ended_at = Some(at),
             Err(err) => tracing::error!(run = %id, %err, "could not record a Run's end"),
@@ -1540,36 +1400,7 @@ impl Runs {
     }
 
     async fn save(&self, run: &Run) -> Result<(), StoreError> {
-        let r = run.clone();
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE runs SET state = ?1, phase = ?2, outcome = ?3, reason = ?4, \
-                     pr_url = ?5, record_id = ?6, boxed = ?7, report_offset = ?8, exit_code = ?9, \
-                     overlay = ?11, overlay_ms = ?12, force_killed = ?13, salvage = ?14, reprepared = ?15, \
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?10",
-                    params![
-                        r.state.as_str(),
-                        r.phase,
-                        r.outcome.map(SettledState::as_str),
-                        r.reason,
-                        r.pr_url,
-                        r.record_id,
-                        r.boxed,
-                        r.report_offset as i64,
-                        r.exit_code,
-                        r.id,
-                        r.overlay.map(Overlay::as_str),
-                        r.overlay_ms,
-                        r.force_killed,
-                        r.salvage,
-                        r.reprepared
-                    ],
-                )
-            })
-            .await?;
-        Ok(())
+        self.inner.repo.save(run).await
     }
 
     /// Publishes the Run's snapshot; whether it changed.

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::host::Host;
 use crate::runs::Runs;
+use crate::runs::repo::RunsRepo;
 use crate::settings;
 use crate::store::Store;
 
@@ -29,13 +30,19 @@ pub const KEEP_NEWEST: u32 = 20;
 #[derive(Clone)]
 pub struct Retention {
     store: Store,
+    repo: RunsRepo,
     runs: Runs,
     host: Arc<dyn Host>,
 }
 
 impl Retention {
     pub fn new(store: Store, runs: Runs, host: Arc<dyn Host>) -> Retention {
-        Retention { store, runs, host }
+        Retention {
+            repo: RunsRepo::new(store.clone()),
+            store,
+            runs,
+            host,
+        }
     }
 
     /// Prunes every [`PRUNE_EVERY`] (`every`), the first time right away.
@@ -54,27 +61,7 @@ impl Retention {
     /// Prunes once; returns the ids of the Runs whose directories went.
     pub async fn prune(&self) -> anyhow::Result<Vec<String>> {
         let days = settings::load(&self.store).await?.retention_days;
-        let due: Vec<String> = self
-            .store
-            .call(move |conn| {
-                conn.prepare(
-                    "SELECT id FROM ( \
-                       SELECT id, state, ended_at, logs_pruned, \
-                         ROW_NUMBER() OVER (PARTITION BY consumer ORDER BY id DESC) AS newest \
-                       FROM runs) \
-                     WHERE newest > ?1 AND logs_pruned = 0 \
-                       AND state NOT IN ('starting', 'running', 'gating') \
-                       AND ended_at IS NOT NULL \
-                       AND ended_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) \
-                     ORDER BY id",
-                )?
-                .query_map(
-                    rusqlite::params![KEEP_NEWEST, format!("-{days} days")],
-                    |r| r.get(0),
-                )?
-                .collect()
-            })
-            .await?;
+        let due = self.repo.prune_candidates(KEEP_NEWEST, days).await?;
         // A Run the scheduler still supervises is never pruned, whatever
         // its row says.
         let live: Vec<String> = self.runs.live().into_iter().map(|r| r.id).collect();
