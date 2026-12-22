@@ -96,6 +96,19 @@
               name = "bot";
               email = "hi@codymikol.com";
             };
+
+            agents.drivers.claude.models = {
+              default = "claude-sonnet-5-6";
+              # Deprecated per-agent knobs, kept in step so the input document
+              # never carries a stale 5.5 REVIEW_MODEL/WORKER_MODEL.
+              review = "claude-opus-5-6";
+              worker = "claude-sonnet-5-6";
+              byName = {
+                worker.model = "claude-sonnet-5-6";
+                reviewer.model = "claude-opus-5-6";
+                review-axis.model = "claude-opus-5-6";
+              };
+            };
           };
 
           packages.default = gale;
