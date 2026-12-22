@@ -46,12 +46,13 @@
           gale = pkgs.rustPlatform.buildRustPackage {
             pname = "gale";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-            # Only the Rust sources, so editing the Nix modules or docs doesn't rebuild gale.
+            # Only the Rust sources and LICENSE, so editing the Nix modules or docs doesn't rebuild gale.
             src = nixpkgs.lib.fileset.toSource {
               root = ./.;
               fileset = nixpkgs.lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
+                ./LICENSE
                 ./crates
               ];
             };
@@ -65,7 +66,14 @@
               pkgs.nodejs
               pkgs.git
             ];
-            meta.mainProgram = "gale";
+            postInstall = ''
+              install -Dm644 LICENSE $out/share/licenses/gale/LICENSE
+            '';
+            meta = {
+              mainProgram = "gale";
+              # ofl covers the web fonts embedded in the binary.
+              license = with pkgs.lib.licenses; [ mit ofl ];
+            };
           };
         in
         {
