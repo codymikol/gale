@@ -107,6 +107,7 @@ use crate::store::{Store, StoreError};
 
 mod controls;
 mod image;
+pub mod repo;
 mod secrets;
 mod startup;
 
@@ -603,6 +604,7 @@ pub const UNHEALTHY_AFTER: u32 = 2;
 struct Inner {
     label_swaps: broadcast::Sender<LabelSwap>,
     store: Store,
+    repo: repo::RunsRepo,
     events: Events,
     host: Arc<dyn Host>,
     secrets: Secrets,
@@ -650,6 +652,7 @@ impl Runs {
         Runs {
             inner: Arc::new(Inner {
                 label_swaps: broadcast::channel(256).0,
+                repo: repo::RunsRepo::new(store.clone()),
                 store,
                 events,
                 host,

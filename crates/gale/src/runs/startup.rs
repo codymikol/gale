@@ -117,23 +117,7 @@ impl Runs {
             issue: run.issue,
             remove,
         };
-        let row = swap.clone();
-        let kept = self
-            .inner
-            .store
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO label_swaps (run, consumer, issue, remove) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        row.run,
-                        row.consumer,
-                        row.issue as i64,
-                        serde_json::to_string(&row.remove).expect("strings serialize")
-                    ],
-                )
-            })
-            .await;
+        let kept = self.inner.repo.add_label_swap(&swap).await;
         if let Err(err) = kept {
             tracing::error!(run = %run.id, %err, "could not record a label swap");
         }
@@ -142,32 +126,12 @@ impl Runs {
 
     /// The label swaps GitHub has not taken yet, oldest first.
     pub async fn pending_label_swaps(&self) -> Result<Vec<LabelSwap>, StoreError> {
-        self.inner
-            .store
-            .call(|conn| {
-                conn.prepare("SELECT run, consumer, issue, remove FROM label_swaps ORDER BY run")?
-                    .query_map([], |r| {
-                        let remove: String = r.get(3)?;
-                        Ok(LabelSwap {
-                            run: r.get(0)?,
-                            consumer: r.get(1)?,
-                            issue: r.get::<_, i64>(2)? as u64,
-                            remove: serde_json::from_str(&remove).unwrap_or_default(),
-                        })
-                    })?
-                    .collect()
-            })
-            .await
+        self.inner.repo.label_swaps().await
     }
 
     /// Forgets a label swap: GitHub took it, or it can no longer be done.
     pub async fn label_swap_done(&self, run: &str) -> Result<(), StoreError> {
-        let run = run.to_owned();
-        self.inner
-            .store
-            .call(move |conn| conn.execute("DELETE FROM label_swaps WHERE run = ?1", [run]))
-            .await?;
-        Ok(())
+        self.inner.repo.delete_label_swap(run).await
     }
 
     /// The automatic recovers (Actor gale) of the issue as an `agent-failed`
