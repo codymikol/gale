@@ -27,11 +27,9 @@ class GaleConsumerDetail extends GaleElement {
     ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
     .cond { color: var(--cond-quiet); }
     .cond.add_failed, .cond.tip_failed, .cond.secrets_unavailable, .cond.unreachable, .cond.unhealthy { color: var(--attention); }
-    .cond.untested_spindrift { color: var(--attention); }
     dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 16px 0 0; }
     dt { color: var(--muted); }
     dd { margin: 0; }
-    .warn { color: var(--attention); margin-left: 6px; }
     .retry { margin-top: 12px; }
     .at { color: var(--muted); font-size: 12px; display: block; }
     .remove { margin-top: 30px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -99,7 +97,7 @@ class GaleConsumerDetail extends GaleElement {
     }
     const clone = c.clone ?? {};
     const facts = clone.state === 'cloned'
-      ? `<dl>${prepareFacts(c).map((f) => `<dt>${esc(f.label)}</dt><dd><code>${esc(f.value)}</code>${f.warning ? `<span class="warn">${esc(f.warning)}</span>` : ''}</dd>`).join('')}</dl>
+      ? `<dl>${prepareFacts(c).map((f) => `<dt>${esc(f.label)}</dt><dd><code>${esc(f.value)}</code></dd>`).join('')}</dl>
          <p class="muted">Cloned on ${esc(clone.host)}: ${esc(clone.default_branch)}.</p>`
       : '';
     const retry = canRetryPrepare(c)

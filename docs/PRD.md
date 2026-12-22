@@ -154,7 +154,7 @@ One **Operator**: a developer running spindrift for several repos (their own, th
   - the root flake is missing;
   - spindrift falls back to building inside a container.
 
-  A release newer than the tested range Prepares, with an "untested spindrift" warning.
+  A release newer than the tested range Prepares, with no warning.
 - **R-PRE-6:** Prepare records the Box image tag (OCI) or the generation (bwrap) from spindrift's `==> image '<tag>'` output. When `nixInBox` is off, it also records the closure paths from the run input document.
 - **R-PRE-7: Host preconditions.** gale checks that the Host can build Linux derivations by realizing a trivial derivation at startup, every 5 minutes and before each Prepare. On a miss the Host is **No Linux builder**: nothing Prepares or launches, queued Prepares wait without spending retries, and live Runs are untouched. It clears on its own.
 
@@ -307,7 +307,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
   - `#issue=<consumer>/<n>[&run=<id>]`: the title, status, controls, the latest Run's facts, earlier Runs, the Action timeline and the live log. It follows a newly started Run.
   - `#consumer=<name>`:
     - the conditions, Pause / Resume and Retry prepare;
-    - the facts: Prepared revision, tip, spindrift release with an untested warning, and Footprint;
+    - the facts: Prepared revision, tip, spindrift release, and Footprint;
     - **Settings:** Most Runs at once;
     - **Secrets:** each name it uses, with Edit for its own and Override for inherited ones;
     - **GitHub:** its Forge credential;

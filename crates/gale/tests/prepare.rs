@@ -188,7 +188,7 @@ async fn a_repo_locking_spindrift_below_the_floor_fails_prepare_and_the_add_with
 }
 
 #[tokio::test]
-async fn a_release_newer_than_tested_prepares_with_an_untested_warning() {
+async fn a_release_newer_than_tested_prepares_without_a_warning() {
     let gale = TestGale::start().await;
     gale.forge
         .spindrift_repo("acme/api", &Spindrift::release("0.41.0"));
@@ -196,7 +196,7 @@ async fn a_release_newer_than_tested_prepares_with_an_untested_warning() {
     let c = prepared(&gale, "api").await;
     assert_eq!(c["prepared"]["release"], "v0.41.0");
     assert_eq!(c["prepared"]["untested"], true);
-    assert_eq!(c["conditions"][0]["code"], "untested_spindrift", "{c:#}");
+    assert_eq!(c["conditions"], json!([]), "{c:#}");
 }
 
 #[tokio::test]

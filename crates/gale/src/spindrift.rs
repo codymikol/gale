@@ -32,8 +32,7 @@ pub struct Release(pub u64, pub u64, pub u64);
 /// to a breaking spindrift change.
 pub const FLOOR: Release = Release(0, 39, 1);
 
-/// The newest release gale was tested with. Newer ones Prepare, with an
-/// "untested spindrift" warning.
+/// The newest release gale was tested with. Newer ones still Prepare.
 pub const TESTED: Release = Release(0, 39, 1);
 
 /// Where a release sits against gale's supported range.
