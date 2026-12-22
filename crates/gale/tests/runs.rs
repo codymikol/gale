@@ -388,7 +388,7 @@ exit 0
 /// Rows are issues (R-WEB-3): an issue whose latest Run ended and that no
 /// Queue list holds any more shows that Run's status, so failed and lost
 /// issues are under Needs attention (with their controls) and complete
-/// ones under Done, also after a restart. An issue the poll lists again
+/// ones under All, also after a restart. An issue the poll lists again
 /// shows as polled: labels win.
 #[tokio::test]
 async fn an_issue_whose_run_ended_is_a_row_with_the_runs_status() {

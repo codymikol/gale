@@ -10,7 +10,8 @@
 //! Blockers: native open-blocker counts come with the poll; native
 //! blockers are named, and body-declared ones resolved, with one `Refs`
 //! query per 100 issues. Closed body refs are remembered, as closed is
-//! final enough.
+//! final enough. Ended Runs' issues the poll did not read have their state
+//! asked with a `Refs` query per Consumer, and only a closed one is hidden.
 //!
 //! Touch-sets (R-RUN-2): each poll asks, with `Touches` queries, for the
 //! body and open-PR changed files of every touch-gated item (dispatch and
@@ -159,6 +160,10 @@ pub struct Item {
     /// The controls its ended Run allows (R-RUN-6): Retry, Recover.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
+    /// The issue is closed on the forge, so only its ended Run keeps it in
+    /// the Queue; the web hides it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// The `queue` snapshot (R-API-1): one Consumer's whole Queue.
@@ -195,7 +200,7 @@ impl Queue {
     /// that no list holds now, with that Run's status (R-WEB-3: rows are
     /// issues). An issue listed by a poll after its Run ended shows as
     /// polled (labels win); a poll from before then is out of date for it.
-    fn with_runs(mut self, live: &[Run], ended: &[Run]) -> Queue {
+    fn with_runs(mut self, live: &[Run], ended: &[Run], closed: &HashSet<Key>) -> Queue {
         for run in ended.iter().filter(|r| r.consumer == self.consumer) {
             if live.iter().any(|l| l.issue == run.issue) {
                 continue;
@@ -236,6 +241,7 @@ impl Queue {
                 touches: Vec::new(),
                 failed_recover: false,
                 controls: run.controls.clone(),
+                closed: closed.contains(&(self.consumer.clone(), run.issue)),
             });
         }
         for run in live.iter().filter(|r| r.consumer == self.consumer) {
@@ -264,6 +270,7 @@ impl Queue {
                         touches: Vec::new(),
                         failed_recover: false,
                         controls: Vec::new(),
+                        closed: false,
                     });
                     self.items.last_mut().expect("just pushed")
                 }
@@ -326,6 +333,9 @@ struct Memory {
     health: Health,
     /// Body-declared blockers known to be closed.
     closed: HashSet<IssueRef>,
+    /// Consumer issues showing only as an ended Run that are closed on the
+    /// forge.
+    ended_closed: HashSet<Key>,
     /// When Unreachable Consumers are next checked; `None` for now.
     next_recheck: Option<Instant>,
     /// Queues published so far, numbering each one's poll.
@@ -394,6 +404,7 @@ impl Poller {
                         polled_at: None,
                     },
                     closed: HashSet::new(),
+                    ended_closed: HashSet::new(),
                     next_recheck: None,
                     polls: 0,
                     walk: HashMap::new(),
@@ -433,19 +444,20 @@ impl Poller {
     /// The Consumer's Queue as last polled, with its live Runs and the
     /// last admission walk shown.
     pub fn queue(&self, consumer: &str) -> Queue {
-        let (polled, walk) = {
+        let (polled, walk, ended_closed) = {
             let m = self.inner.memory.lock().unwrap();
             let polled = m
                 .queues
                 .get(consumer)
                 .cloned()
                 .unwrap_or_else(|| Queue::empty(consumer));
-            (polled, m.walk.clone())
+            (polled, m.walk.clone(), m.ended_closed.clone())
         };
         polled
             .with_runs(
                 &self.inner.runs.live_for(consumer),
                 &self.inner.runs.ended_for(consumer),
+                &ended_closed,
             )
             .with_walk(&walk)
     }
@@ -536,6 +548,8 @@ impl Poller {
             let names: HashSet<&str> = consumers.iter().map(|c| c.name.as_str()).collect();
             let mut m = self.inner.memory.lock().unwrap();
             m.queues.retain(|name, _| names.contains(name.as_str()));
+            m.ended_closed
+                .retain(|(name, _)| names.contains(name.as_str()));
         }
         let cloned: Vec<Snapshot> = consumers
             .into_iter()
@@ -885,7 +899,7 @@ impl Poller {
                 }
             }
         };
-        for ((c, _), plan) in seen.iter().zip(plans) {
+        for ((c, repo), plan) in seen.iter().zip(plans) {
             let closed = self.inner.memory.lock().unwrap().closed.clone();
             let items: Vec<Item> = plan
                 .into_iter()
@@ -916,6 +930,59 @@ impl Poller {
                         let mut set = t.body.as_deref().map(touches::parse).unwrap_or_default();
                         add_all(&mut set, &t.pr_files);
                         m.touches.insert((c.name.clone(), n), set);
+                    }
+                }
+            }
+            // Ended Runs' issues the poll did not read: only the forge says
+            // whether they are closed.
+            // Every list, not `items`: an open issue may have no row.
+            let read: HashSet<u64> = [
+                &repo.recover,
+                &repo.research,
+                &repo.dispatch,
+                &repo.failed,
+                &repo.in_progress,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|i| i.number)
+            .collect();
+            let unlisted: Vec<IssueRef> = self
+                .inner
+                .runs
+                .ended_for(&c.name)
+                .iter()
+                .filter(|r| !read.contains(&r.issue))
+                .map(|r| (c.repo.clone(), r.issue))
+                .collect();
+            // Cleared before asking: a listed issue is open even when the
+            // query below fails, and a leftover flag would hide its next Run.
+            self.inner
+                .memory
+                .lock()
+                .unwrap()
+                .ended_closed
+                .retain(|(name, n)| name != &c.name || unlisted.iter().any(|(_, u)| u == n));
+            if !unlisted.is_empty() {
+                match self
+                    .ask(&mut token, |t| {
+                        let unlisted = &unlisted;
+                        async move { github.resolve(&t, unlisted, &[]).await }
+                    })
+                    .await
+                {
+                    Outcome::Answer(r) => {
+                        let mut m = self.inner.memory.lock().unwrap();
+                        m.ended_closed.retain(|(name, _)| name != &c.name);
+                        for ((_, n), state) in unlisted.iter().zip(r.states) {
+                            if state == Some(false) {
+                                m.ended_closed.insert((c.name.clone(), *n));
+                            }
+                        }
+                    }
+                    Outcome::Stopped(why) => return Outcome::Stopped(why),
+                    Outcome::Failed(why) => {
+                        tracing::warn!(reason = %why, "resolving ended Runs' issues failed");
                     }
                 }
             }
@@ -1057,7 +1124,10 @@ impl Poller {
         let live = self.inner.runs.live_for(&queue.consumer);
         let walk = self.inner.memory.lock().unwrap().walk.clone();
         let ended = self.inner.runs.ended_for(&queue.consumer);
-        let shown = queue.with_runs(&live, &ended).with_walk(&walk);
+        let ended_closed = self.inner.memory.lock().unwrap().ended_closed.clone();
+        let shown = queue
+            .with_runs(&live, &ended, &ended_closed)
+            .with_walk(&walk);
         self.inner
             .events
             .publish(Kind::Queue, &shown.consumer, &shown);
@@ -1358,6 +1428,7 @@ impl Planned {
             touches: touches::parse(&self.polled.body),
             failed_recover: matches!(self.found, Some(Found::Recover(_))),
             controls: Vec::new(),
+            closed: false,
         }
     }
 }

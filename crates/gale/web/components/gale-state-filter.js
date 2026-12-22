@@ -3,8 +3,8 @@ import { store } from '../store.js';
 import { GROUPS, counts, filters } from '../queue.js';
 
 /**
- * The state filter (R-WEB-1): one choice of All, Needs attention, Live,
- * Queued, Waiting or Done, each with the count the text filter leaves.
+ * The state filter (R-WEB-1): one choice of All, Needs attention, Running,
+ * Queued or Blocked, each with the count the text filter leaves.
  */
 class GaleStateFilter extends GaleElement {
   static styles = sheet(`
@@ -38,10 +38,9 @@ class GaleStateFilter extends GaleElement {
     this.hidden = consumers.length === 0;
     const queues = new Map(store.all('queue').map((q) => [q.consumer, q]));
     const n = counts(consumers, queues, filters.text);
-    const mark = { attention: 'attention', live: 'live', queued: 'queued', waiting: 'waiting', done: 'done' };
     this.shadowRoot.innerHTML = `<div role="radiogroup" aria-label="Show">${GROUPS.map(
       ([id, label]) => `<button type="button" role="radio" data-group="${id}" aria-checked="${filters.group === id}">
-        ${mark[id] ? `<span class="mark ${mark[id]}"></span>` : ''}${label} <span class="n">${n[id]}</span>
+        ${id !== 'all' ? `<span class="mark ${id}"></span>` : ''}${label} <span class="n">${n[id]}</span>
       </button>`,
     ).join('')}</div>`;
     for (const b of this.shadowRoot.querySelectorAll('[data-group]')) {

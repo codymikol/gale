@@ -75,6 +75,12 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 async fn ready(gale: &TestGale, name: &str) {
     let repo = format!("acme/{name}");
     gale.forge.consumer_repo(&repo);
+    added(gale, name).await;
+}
+
+/// Adds the Consumer whose forge repo already exists and waits for Prepare.
+async fn added(gale: &TestGale, name: &str) {
+    let repo = format!("acme/{name}");
     gale.github.repo(&repo);
     let res = gale
         .send_authed(request_json(
@@ -405,6 +411,20 @@ async fn ended_with(gale: &TestGale, n: u64, script: &str) -> Value {
     until_run(gale, n, "ended", |r| r["live"] == false).await
 }
 
+/// Waits for `count` Runs of issue `n` to have ended.
+async fn until_ended_runs(gale: &TestGale, n: u64, count: usize) {
+    until(gale, "/api/runs", "the Runs ended", |page| {
+        page["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["issue"] == n && r["live"] == false)
+            .count()
+            == count
+    })
+    .await;
+}
+
 async fn until_labels(gale: &TestGale, n: u64, want: &[&str]) {
     for _ in 0..400 {
         let mut labels = gale.github.labels_of("acme/api", n);
@@ -715,4 +735,136 @@ fn box_name(cwd: &Path, n: u64) -> String {
     let real = std::fs::canonicalize(cwd).unwrap();
     let hash = hex::encode(Sha256::digest(real.as_os_str().as_encoded_bytes()));
     format!("agent-{}-issue-{n}", &hash[..12])
+}
+
+#[tokio::test]
+async fn an_ended_runs_issue_closed_on_the_forge_is_flagged_closed() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    ended_with(&gale, 31, FAILS).await;
+
+    // Open and unlisted: the ended Run's row shows, not closed.
+    issue(&gale, 31, &[]);
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_ne!(item(&q, 31)["closed"], true, "{q:#}");
+
+    gale.github.issue(
+        "acme/api",
+        support::github::FakeIssue::new(31, "Issue 31").closed(),
+    );
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["closed"], true, "{q:#}");
+}
+
+#[tokio::test]
+async fn a_reopened_issue_is_no_longer_flagged_closed() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    ended_with(&gale, 31, FAILS).await;
+    gale.github.issue(
+        "acme/api",
+        support::github::FakeIssue::new(31, "Issue 31").closed(),
+    );
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["closed"], true, "{q:#}");
+
+    // Reopened and listed again: the poll's unlisted set is empty. The
+    // polled row is never flagged, so end another Run to show the Run's row
+    // before the next poll.
+    issue(&gale, 31, &[DISPATCH]);
+    poll_and_pass(&gale).await;
+    until_ended_runs(&gale, 31, 2).await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["status"], "failed", "{q:#}");
+    assert_ne!(item(&q, 31)["closed"], true, "{q:#}");
+}
+
+#[tokio::test]
+async fn a_listed_issue_is_unflagged_even_when_resolving_fails() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    for n in [31, 40] {
+        ended_with(&gale, n, FAILS).await;
+        gale.github.issue(
+            "acme/api",
+            support::github::FakeIssue::new(n, &format!("Issue {n}")).closed(),
+        );
+    }
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["closed"], true, "{q:#}");
+
+    issue(&gale, 31, &[DISPATCH]);
+    gale.github.fail_refs(true);
+    poll_and_pass(&gale).await;
+    until_ended_runs(&gale, 31, 2).await;
+
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["status"], "failed", "{q:#}");
+    assert_ne!(item(&q, 31)["closed"], true, "{q:#}");
+    assert_eq!(item(&q, 40)["closed"], true, "{q:#}");
+}
+
+#[tokio::test]
+async fn an_open_issue_without_a_queue_row_is_unflagged_even_when_resolving_fails() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    for n in [31, 40] {
+        ended_with(&gale, n, FAILS).await;
+        gale.github.issue(
+            "acme/api",
+            support::github::FakeIssue::new(n, &format!("Issue {n}")).closed(),
+        );
+    }
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["closed"], true, "{q:#}");
+
+    // No trace says why it failed, so the poll reads it but queues nothing.
+    issue(&gale, 31, &["agent-failed"]);
+    gale.github.fail_refs(true);
+    gale.app.state().poller.poll_now().await;
+
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_ne!(item(&q, 31)["closed"], true, "{q:#}");
+    assert_eq!(item(&q, 40)["closed"], true, "{q:#}");
+}
+
+#[tokio::test]
+async fn an_off_route_issue_is_unflagged_even_when_resolving_fails() {
+    let gale = TestGale::start().await;
+    let mut doc: Value =
+        serde_json::from_str(&support::nix::Spindrift::default().run_input.unwrap()).unwrap();
+    doc["settings"]["ISSUE_ROUTE"] = "label=team-b".into();
+    let spindrift = support::nix::Spindrift {
+        run_input: Some(doc.to_string()),
+        ..support::nix::Spindrift::default()
+    };
+    gale.forge.spindrift_repo("acme/api", &spindrift);
+    added(&gale, "api").await;
+    set_dispatch(&gale.bin, FAILS);
+    for n in [31, 40] {
+        issue(&gale, n, &[DISPATCH, "team-b"]);
+        poll_and_pass(&gale).await;
+        until_run(&gale, n, "ended", |r| r["live"] == false).await;
+        gale.github.issue(
+            "acme/api",
+            support::github::FakeIssue::new(n, &format!("Issue {n}")).closed(),
+        );
+    }
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["closed"], true, "{q:#}");
+
+    // Reopened off the route, so the poll reads it but queues nothing.
+    issue(&gale, 31, &[DISPATCH]);
+    gale.github.fail_refs(true);
+    gale.app.state().poller.poll_now().await;
+
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_ne!(item(&q, 31)["closed"], true, "{q:#}");
+    assert_eq!(item(&q, 40)["closed"], true, "{q:#}");
 }

@@ -1,30 +1,36 @@
 /**
  * The Queue in the web app (R-WEB-1, R-WEB-3): which group each status is
  * in, the state filter's counts, the text filter, and a row's words. Pure,
- * apart from the shared `filters`.
+ * apart from the shared `filters`. Items for issues closed on the forge
+ * (`closed`) are in no count and no list.
  */
 
 /** The state filter's choices, in order: [id, label]. */
 export const GROUPS = [
   ['all', 'All'],
   ['attention', 'Needs attention'],
-  ['live', 'Live'],
+  ['running', 'Running'],
   ['queued', 'Queued'],
-  ['waiting', 'Waiting'],
-  ['done', 'Done'],
+  ['blocked', 'Blocked'],
 ];
 
-/** Each status's group (R-WEB-3). */
+/**
+ * Each status's group (R-WEB-3). Ended statuses are in no narrower group, so
+ * only All shows them; an unlisted status falls back to queued.
+ */
 const GROUP_OF = {
   stranded: 'attention', 'startup-failed': 'attention', startup_failed: 'attention', failed: 'attention',
   ambiguous: 'attention', recoverable: 'attention', lost: 'attention',
-  starting: 'live', running: 'live', gating: 'live', stopping: 'live', cancelling: 'live',
+  starting: 'running', running: 'running', gating: 'running', stopping: 'running', cancelling: 'running',
   eligible: 'queued', recover: 'queued',
-  'touch-gated': 'waiting', touch_gated: 'waiting', blocked: 'waiting',
-  complete: 'done', declined: 'done', cancelled: 'done',
+  'touch-gated': 'blocked', touch_gated: 'blocked', blocked: 'blocked',
+  complete: null, declined: null, cancelled: null,
 };
 
-export const groupOf = (status) => GROUP_OF[status] ?? 'queued';
+export const groupOf = (status) => (Object.hasOwn(GROUP_OF, status) ? GROUP_OF[status] : 'queued');
+
+/** The status's mark class: its group, or `done` for an ended Run. */
+export const markOf = (status) => groupOf(status) ?? 'done';
 
 /** The status as a word. */
 const STATUS_WORDS = {
@@ -66,9 +72,10 @@ export function counts(consumers, queues, text) {
   const out = Object.fromEntries(GROUPS.map(([id]) => [id, 0]));
   for (const c of consumers) {
     for (const item of queues.get(c.name)?.items ?? []) {
-      if (!matches(item, c, text)) continue;
+      if (item.closed === true || !matches(item, c, text)) continue;
       out.all++;
-      out[groupOf(item.status)]++;
+      const group = groupOf(item.status);
+      if (group) out[group]++;
     }
   }
   return out;
@@ -77,7 +84,7 @@ export function counts(consumers, queues, text) {
 /** The consumer's rows both filters keep, by number. */
 export function visible(consumer, queue, group, text) {
   return (queue?.items ?? [])
-    .filter((i) => (group === 'all' || groupOf(i.status) === group) && matches(i, consumer, text))
+    .filter((i) => i.closed !== true && (group === 'all' || groupOf(i.status) === group) && matches(i, consumer, text))
     .sort((a, b) => a.number - b.number);
 }
 

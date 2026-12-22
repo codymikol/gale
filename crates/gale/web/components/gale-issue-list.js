@@ -1,13 +1,10 @@
 import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import { firstCondition, runsLine, setPaused } from '../consumers.js';
-import { age, filters, groupOf, rowLine, visible } from '../queue.js';
+import { age, filters, markOf, rowLine, visible } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor } from '../runs.js';
 
 import { esc } from '../html.js';
-
-/** The dot class for a group. */
-const MARK = { attention: 'attention', live: 'live', queued: 'queued', waiting: 'waiting', done: 'done' };
 
 /**
  * The issue list (R-WEB-1, R-WEB-2, R-WEB-3), grouped under Consumer
@@ -137,7 +134,7 @@ class GaleIssueList extends GaleElement {
       .map((c) => `<button type="button" data-control="${c}" data-consumer="${esc(consumer.name)}" data-issue="${item.number}" data-kind="${esc(item.kind)}"${item.run ? ` data-run="${esc(item.run)}"` : ''}>${CONTROL_LABELS[c]}</button>`)
       .join('');
     return `<li><a href="${href}">
-      <span class="mark ${MARK[groupOf(item.status)]}"></span>
+      <span class="mark ${markOf(item.status)}"></span>
       <span class="title"><span class="num">#${item.number}</span>${esc(item.title)}</span>
       <span class="side">${buttons}<span>${esc(item.kind)}</span><time datetime="${esc(item.updated_at)}">${age(item.updated_at)}</time></span>
       <span class="why">${esc(rowLine(item))}</span>
