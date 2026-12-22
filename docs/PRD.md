@@ -98,7 +98,7 @@ One **Operator**: a developer running spindrift for several repos (their own, th
   - the open issues in the three label-filtered lists: dispatch (the configured label plus route labels), research and the recover trigger;
   - each issue's `number`, `updatedAt`, `body` and `issueDependenciesSummary { blockedBy totalBlockedBy }`;
   - the default branch `target.oid`.
-- **R-POL-3:** Native open-blocker counts come from the same payload. For issues with no native links, `depends on #N` / `blocked by #N` / `## Blocked by` references in the body are resolved by one aliased `issue(number:){state}` query per 100 refs.
+- **R-POL-3:** Native open-blocker counts come from the same payload. For issues with no native links, `depends on #N` / `blocked by #N` / `## Blocked by` references in the body are resolved by one aliased `issue(number:){state}` query per 100 refs. Ended Runs' issues the poll did not read have their state asked with the same query per Consumer, and only a closed one is hidden.
 - **R-POL-4:** The poll is a scheduling hint: spindrift still re-reads and claims the issue. Poll results are not persisted.
 - **R-POL-5:** A Consumer that the gale credential cannot see is **Unreachable**: it is not polled, and the condition clears on its own. If the gale credential itself fails, polling stops for all of gale, and `status` says why.
 

@@ -716,3 +716,24 @@ fn box_name(cwd: &Path, n: u64) -> String {
     let hash = hex::encode(Sha256::digest(real.as_os_str().as_encoded_bytes()));
     format!("agent-{}-issue-{n}", &hash[..12])
 }
+
+#[tokio::test]
+async fn an_ended_runs_issue_closed_on_the_forge_is_flagged_closed() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    ended_with(&gale, 31, FAILS).await;
+
+    // Open and unlisted: the ended Run's row shows, not closed.
+    issue(&gale, 31, &[]);
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_ne!(item(&q, 31)["closed"], true, "{q:#}");
+
+    gale.github.issue(
+        "acme/api",
+        support::github::FakeIssue::new(31, "Issue 31").closed(),
+    );
+    gale.app.state().poller.poll_now().await;
+    let q = get(&gale, "/api/consumers/api/queue").await;
+    assert_eq!(item(&q, 31)["closed"], true, "{q:#}");
+}
