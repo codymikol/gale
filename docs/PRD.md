@@ -26,7 +26,7 @@ One **Operator**: a developer running spindrift for several repos (their own, th
 ### 2.2 Goals
 
 1. **Fill the host safely.** Launch as many Runs as declared memory allows, never more ([ADR 0003](adr/0003-greedy-launch-within-capacity.md)).
-2. **One screen** shows every Consumer's issues, what is live, what is waiting and why, and what needs the Operator.
+2. **One screen** shows every Consumer's issues, what is running, what is blocked and why, and what needs the Operator.
 3. **Control from the browser:** Run next, Stop, Cancel, Force kill, Retry, Recover, Pause and Resume.
 4. **Never harm a Run by accident.** Restarting or upgrading gale never kills a Run ([ADR 0006](adr/0006-gale-supervises-runs-through-files.md), [ADR 0012](adr/0012-gale-runs-as-a-user-service-that-never-kills-its-runs.md)), and gale writes only one label ([ADR 0002](adr/0002-gale-owned-terminal-label.md)).
 5. **Keep secrets secret.** No Secret value ever reaches the browser, a log or gale's database ([ADR 0005](adr/0005-gale-resolves-secrets-and-holds-them-in-memory.md)).
@@ -63,7 +63,7 @@ One **Operator**: a developer running spindrift for several repos (their own, th
 | US-2 | open the printed login URL and land in the app | I don't manage passwords on a loopback service |
 | US-3 | give gale a GitHub credential (a Token, or an App I created) | it can poll my repos and Runs can push |
 | US-4 | add a Consumer by typing `owner/name` | gale clones it, checks it, Prepares it and starts working it |
-| US-5 | see every Consumer's issues grouped and filtered by state group | I can tell at a glance what's live, queued, waiting, done or needs me |
+| US-5 | see every Consumer's issues grouped and filtered by state group | I can tell at a glance what's running, queued, blocked or needs me |
 | US-6 | see in words why an issue isn't running | "Touch-gated: touches src/api/** overlap #403" or "waits for Capacity" explains itself |
 | US-7 | open an issue and watch its Run's live log | I can follow an agent without a terminal |
 | US-8 | Stop, Cancel, Force kill, Retry or Recover a Run | I can steer work from the browser |
@@ -286,7 +286,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
 
 - **R-WEB-1: One screen, no pages.**
   - **Header:** the wordmark; Capacity as a sentence ("4 Runs are using 20 of 31 GiB.") with a hairline bar; a text filter; **Settings**; **Add Consumer**.
-  - **State filter:** one choice of All, Needs attention, Live, Queued, Waiting or Done, each with a count.
+  - **State filter:** one choice of All, Needs attention, Running, Queued or Blocked, each with a count. Issues closed on the forge are hidden everywhere, All included, and are in no count, except that one with a live Run still shows under Running and All, so it can be stopped.
   - **Issue list:** grouped under Consumer headers.
   - **Right-hand panel:** addressed in the URL hash.
 - **R-WEB-2: Consumer headers.** Each shows the name in display type, the repo, live Runs against the cap, the Footprint, the first condition as a sentence, and Pause / Resume. A Consumer with no matching issues stays visible.
@@ -298,10 +298,11 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
   | Group | Statuses |
   |---|---|
   | Needs attention | stranded, startup-failed, failed, ambiguous, recoverable, lost |
-  | Live | starting, running, gating, stopping, cancelling |
+  | Running | starting, running, gating, stopping, cancelling |
   | Queued | eligible, recover |
-  | Waiting | touch-gated, blocked |
-  | Done | complete, declined, cancelled |
+  | Blocked | touch-gated, blocked |
+
+  An open issue whose Run has ended (complete, declined, cancelled) is in no group above and appears only under All.
 
 - **R-WEB-4: Panel routes.**
   - `#issue=<consumer>/<n>[&run=<id>]`: the title, status, controls, the latest Run's facts, earlier Runs, the Action timeline and the live log. It follows a newly started Run.
@@ -329,7 +330,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
 - **R-WEB-6: Logs.** The live log is on a quieter surface. Each source has its own colour and a toggle. The view sticks to the bottom unless the Operator has scrolled up. At most one log stream is open at a time.
 - **R-WEB-7: Look.** Variant H, "ledger":
   - Bricolage Grotesque for display text and Geist for everything else, both embedded and never fetched from a CDN, with tabular figures.
-  - Status is the only colour, as 8 px dots, hollow for Queued and Waiting.
+  - Status is the only colour, as 8 px dots, hollow for Queued and Blocked.
   - The Light palette is H and the Dark palette is L, "dim", all colours as tokens on the app root. System follows `prefers-color-scheme` live.
 - **R-WEB-8: Structure.**
   - Components: `gale-app`, `gale-capacity`, `gale-state-filter`, `gale-issue-list`, `gale-panel`, `gale-issue-detail`, `gale-consumer-detail`, `gale-capacity-detail`, `gale-settings`, `gale-add-consumer` and `gale-log`.

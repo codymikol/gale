@@ -55,9 +55,9 @@ const css = `
 
   /* Status is the only colour: 8px dots, hollow for Queued and Waiting. */
   .mark { width: 8px; height: 8px; border-radius: 50%; background: var(--c); display: inline-block; }
-  .mark.queued, .mark.waiting { background: none; box-shadow: inset 0 0 0 1.5px var(--c); }
-  .mark.attention { --c: var(--attention); } .mark.live { --c: var(--live); }
-  .mark.queued { --c: var(--queued); } .mark.waiting { --c: var(--waiting); } .mark.done { --c: var(--done); }
+  .mark.queued, .mark.blocked { background: none; box-shadow: inset 0 0 0 1.5px var(--c); }
+  .mark.attention { --c: var(--attention); } .mark.running { --c: var(--live); }
+  .mark.queued { --c: var(--queued); } .mark.blocked { --c: var(--waiting); } .mark.done { --c: var(--done); }
 `;
 
 export const tokens = new CSSStyleSheet();

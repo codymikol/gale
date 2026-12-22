@@ -1,7 +1,7 @@
 import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
 import { actionLine } from '../consumers.js';
-import { groupOf, statusWord } from '../queue.js';
+import { markOf, statusWord } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor, issueActivity, issueRuns, pickRun, runFacts } from '../runs.js';
 
 import { esc } from '../html.js';
@@ -148,7 +148,7 @@ class GaleIssueDetail extends GaleElement {
     this.shadowRoot.querySelector('.top').innerHTML = `
       <h2><span class="num">#${this.issue}</span>${esc(title)}</h2>
       <p class="muted">${esc(this.consumer)}</p>
-      ${status ? `<p class="status"><span class="mark ${groupOf(status)}"></span><span>${esc(statusWord(status))}${reason ? ` · ${esc(reason)}` : ''}</span></p>` : ''}
+      ${status ? `<p class="status"><span class="mark ${markOf(status)}"></span><span>${esc(statusWord(status))}${reason ? ` · ${esc(reason)}` : ''}</span></p>` : ''}
       ${controls ? `<p class="controls">${controls}</p>` : ''}
       <h3>${shown && shown.id !== runs[0]?.id ? 'Earlier Run' : 'Latest Run'}</h3>
       ${facts}
