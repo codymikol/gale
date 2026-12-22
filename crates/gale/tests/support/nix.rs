@@ -1,5 +1,6 @@
-//! A fake `nix` standing in for the Consumer flake's evals and
-//! `spindrift build`, so Prepare runs without Nix or a container runtime.
+//! A fake `nix` standing in for the Consumer flake's eval, its spindrift
+//! package build and `spindrift build`, so Prepare runs without Nix or a
+//! container runtime.
 //!
 //! It answers from files committed in the revision it is asked about
 //! (`rev=<sha>` in the flakeref), under `.fake/` (see [`Spindrift`]), read
@@ -17,6 +18,9 @@
 //! ```
 //!
 //! The Linux builder check fails while `<bin>/no-linux-builder` exists.
+//!
+//! The package build's wrapper script names the run input document it
+//! wrote; `.fake/wrapper` replaces the script, and an empty one omits it.
 //!
 //! `spindrift build` leaves `<bin>/image-<sha>` behind, standing in for the
 //! Box image it loads; a launched Run's script sees the sha as `$FAKE_REV`.
@@ -61,7 +65,7 @@ case "$*" in
 esac
 case "$*" in
   *" eval "*release-please-manifest*) what=release ;;
-  *" eval "*launcher-run-input*) what=input ;;
+  *" build "*'#packages.'*'.spindrift'*) what=input ;;
   *" run "*"-- build"*) what=build ;;
   *) echo "fake nix: unexpected: $*" >&2; exit 2 ;;
 esac
@@ -76,7 +80,21 @@ case $what in
   release)
     if out=$(show release); then printf '"%s"\n' "$out"; else echo "error: no release manifest" >&2; code=1; fi ;;
   input)
-    show run-input.json || { echo "error: attribute 'spindrift' missing" >&2; code=1; } ;;
+    if doc=$(show run-input.json); then
+      hash=$(printf '%.32s' "$rev")
+      out="$bin/store/$hash-spindrift"
+      json="$bin/store/$hash-launcher-run-input.json"
+      mkdir -p "$out/bin"
+      printf '%s\n' "$doc" > "$json"
+      if wrapper=$(show wrapper); then
+        if [ -n "$wrapper" ]; then printf '%s\n' "$wrapper" > "$out/bin/spindrift"; fi
+      else
+        printf 'exec launcher --input %s "$@"\n' "$json" > "$out/bin/spindrift"
+      fi
+      printf '%s\n' "$out"
+    else
+      echo "error: attribute 'spindrift' missing" >&2; code=1
+    fi ;;
   build)
     show build.out
     if [ -n "$(show hang)" ]; then while :; do sleep 0.02; done; fi
@@ -149,7 +167,7 @@ fn fixture(name: &str) -> String {
 pub struct Spindrift {
     /// The locked spindrift's release.
     pub release: String,
-    /// The run input document `{settings, artifacts}`; `None` fails the eval.
+    /// The run input document `{settings, artifacts}`; `None` fails the package build.
     pub run_input: Option<String>,
     /// What `spindrift build` prints.
     pub build_out: String,

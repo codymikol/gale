@@ -245,7 +245,7 @@ fn the_flakeref_pins_the_clone_at_a_rev_with_all_refs() {
 
 #[test]
 fn the_run_input_a_real_v0_39_1_consumer_evaluates_to_parses() {
-    // Captured with `run_input_expr` from a template-shaped Consumer flake
+    // The `settings` and `artifacts` of a template-shaped Consumer flake
     // on spindrift v0.39.1 (x86_64-linux, OCI on podman).
     let input = run_input("run-input-v0.39.1.json");
     assert_eq!(input.memory_limit, Some(5 * GIB));
@@ -339,4 +339,44 @@ fn a_driver_names_the_secrets_its_credential_may_be_in() {
         ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
     );
     assert!(spindrift::driver_credentials("something-new").is_empty());
+}
+
+#[test]
+fn the_installable_names_the_spindrift_package_for_the_system() {
+    assert_eq!(
+        spindrift::run_input_installable("git+file:///clone?rev=abc", "x86_64-linux"),
+        "git+file:///clone?rev=abc#packages.x86_64-linux.spindrift"
+    );
+}
+
+#[test]
+fn the_wrapper_script_names_the_run_input_in_the_given_store() {
+    let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+    let script = format!(
+        "#!/tmp/store/{hash}-bash-5/bin/bash\n\
+         exec run --input /tmp/store/{hash}-launcher-run-input.json \"$@\"\n"
+    );
+    assert_eq!(
+        spindrift::run_input_path(&script, Path::new("/tmp/store")),
+        Some(Path::new("/tmp/store").join(format!("{hash}-launcher-run-input.json")))
+    );
+}
+
+#[test]
+fn a_wrapper_script_naming_no_run_input_in_the_store_gives_no_path() {
+    let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+    for script in [
+        "exec run \"$@\"\n".to_string(),
+        format!("/nix/store/{hash}-launcher-run-input.json"),
+        "/tmp/store/0123-launcher-run-input.json".to_string(),
+        format!("/tmp/store/{hash}-other.json"),
+        format!("/tmp/store/{}-launcher-run-input.json", hash.to_uppercase()),
+        format!("/tmp/store/{}..-launcher-run-input.json", &hash[2..]),
+    ] {
+        assert_eq!(
+            spindrift::run_input_path(&script, Path::new("/tmp/store")),
+            None,
+            "{script}"
+        );
+    }
 }

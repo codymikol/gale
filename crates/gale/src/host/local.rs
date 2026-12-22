@@ -34,7 +34,7 @@ mod traces;
 
 pub use run::process_start;
 
-/// How long one `nix eval` of Prepare may take.
+/// How long one `nix eval` or `nix build` of Prepare's reads may take.
 const EVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The variable the askpass script reads the token from.
@@ -185,15 +185,15 @@ impl LocalHost {
         cmd
     }
 
-    /// Runs `nix eval --json --expr <expr>` and parses what it prints.
-    async fn nix_eval(
+    /// Runs `nix <args>` and returns what it prints on stdout.
+    async fn nix_output(
         &self,
         dir: &Path,
-        expr: &str,
+        args: &[&str],
         what: &str,
-    ) -> Result<serde_json::Value, PrepareFailure> {
+    ) -> Result<Vec<u8>, PrepareFailure> {
         let mut cmd = self.nix(dir);
-        cmd.args(["eval", "--json", "--expr", expr]);
+        cmd.args(args);
         let child = cmd
             .spawn()
             .map_err(|e| PrepareFailure::transient(format!("could not run nix: {e}")))?;
@@ -213,9 +213,50 @@ impl LocalHost {
                 last_error(&stderr)
             )));
         }
-        serde_json::from_slice(&out.stdout).map_err(|_| {
+        Ok(out.stdout)
+    }
+
+    /// Runs `nix eval --json --expr <expr>` and parses what it prints.
+    async fn nix_eval(
+        &self,
+        dir: &Path,
+        expr: &str,
+        what: &str,
+    ) -> Result<serde_json::Value, PrepareFailure> {
+        let out = self
+            .nix_output(dir, &["eval", "--json", "--expr", expr], what)
+            .await?;
+        serde_json::from_slice(&out).map_err(|_| {
             PrepareFailure::transient(format!("{what} printed something that is not JSON."))
         })
+    }
+
+    async fn evaluate_now(&self, spec: &PrepareSpec) -> Result<serde_json::Value, PrepareFailure> {
+        const WHAT: &str = "Evaluating the Consumer flake";
+        let failed = |why: String| PrepareFailure::transient(format!("{WHAT} failed: {why}"));
+        let dir = self.clone_dir(&spec.consumer);
+        let installable = spindrift::run_input_installable(
+            &spindrift::flakeref(&dir, &spec.sha),
+            &spindrift::system(),
+        );
+        let out = self
+            .nix_output(
+                &dir,
+                &["build", "--no-link", "--print-out-paths", &installable],
+                WHAT,
+            )
+            .await?;
+        let out = PathBuf::from(String::from_utf8_lossy(&out).trim());
+        let script = std::fs::read_to_string(out.join("bin/spindrift"))
+            .map_err(|e| failed(format!("could not read the spindrift wrapper: {e}")))?;
+        let path = out
+            .parent()
+            .and_then(|store| spindrift::run_input_path(&script, store))
+            .ok_or_else(|| failed("the spindrift wrapper names no run input document.".into()))?;
+        let doc = std::fs::read(&path)
+            .map_err(|e| failed(format!("could not read the run input document: {e}")))?;
+        serde_json::from_slice(&doc)
+            .map_err(|e| failed(format!("the run input document is not JSON: {e}")))
     }
 
     async fn inspect_now(&self, spec: &PrepareSpec) -> Result<Inspected, PrepareFailure> {
@@ -440,15 +481,7 @@ impl Host for LocalHost {
         &self,
         spec: PrepareSpec,
     ) -> HostFuture<'_, Result<serde_json::Value, PrepareFailure>> {
-        Box::pin(async move {
-            let dir = self.clone_dir(&spec.consumer);
-            let expr = spindrift::run_input_expr(
-                &spindrift::flakeref(&dir, &spec.sha),
-                &spindrift::system(),
-            );
-            self.nix_eval(&dir, &expr, "Evaluating the Consumer flake")
-                .await
-        })
+        Box::pin(async move { self.evaluate_now(&spec).await })
     }
 
     fn build(
