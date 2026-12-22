@@ -16,6 +16,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Dozens of test binaries linking in parallel get ld OOM-killed (137) on the runner.
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   test:

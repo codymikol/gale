@@ -784,8 +784,9 @@ pub(crate) async fn run_command(
 /// lingers holding the pipe.
 async fn kill_group(pgid: u32) {
     // The shell's own `kill`: a service's PATH may have no kill binary.
+    // No `--`: dash rejects it, and the failure goes unseen.
     let _ = tokio::process::Command::new(SH)
-        .args(["-c", &format!("kill -KILL -- -{pgid}")])
+        .args(["-c", &format!("kill -KILL -{pgid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
