@@ -3,99 +3,137 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-parts.url = "github:hercules-ci/flake-parts";
     # Only the module tests use home-manager; the module itself doesn't.
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # gale is its own Consumer: it works its own issues.
+    spindrift.url = "github:jordansmall/spindrift";
   };
 
   outputs =
-    {
+    inputs@{
       self,
       nixpkgs,
+      flake-parts,
       home-manager,
+      spindrift,
     }:
-    let
+    flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
         "aarch64-linux"
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-    in
-    {
-      packages = forAllSystems (pkgs: {
-        default = pkgs.rustPlatform.buildRustPackage {
-          pname = "gale";
-          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-          # Only the Rust sources, so editing the Nix modules or docs doesn't rebuild gale.
-          src = nixpkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = nixpkgs.lib.fileset.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./crates
+
+      # Makes this flake a spindrift Consumer. It claims apps.default for the
+      # spindrift CLI, which gale's Prepare and launch run as `nix run <clone>#`,
+      # so gale's own binary is apps.gale.
+      imports = [ spindrift.flakeModules.default ];
+
+      flake = {
+        # One `services.gale` option set behind two modules (R-PKG-1, ADR 0012).
+        nixosModules.default = import ./nix/nixos-module.nix self;
+        homeManagerModules.default = import ./nix/home-manager-module.nix self;
+      };
+
+      perSystem =
+        { config, pkgs, ... }:
+        let
+          gale = pkgs.rustPlatform.buildRustPackage {
+            pname = "gale";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+            # Only the Rust sources, so editing the Nix modules or docs doesn't rebuild gale.
+            src = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            # nixpkgs links rusqlite's libsqlite3-sys against the system SQLite.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+            # The web app's JavaScript tests run under Node (tests/web_js.rs);
+            # the Consumer tests clone from a fake forge with git.
+            nativeCheckInputs = [
+              pkgs.nodejs
+              pkgs.git
+            ];
+            meta.mainProgram = "gale";
+          };
+        in
+        {
+          spindrift = {
+            # `p` is the Box image's Linux nixpkgs: what an agent needs to
+            # build, test and lint gale.
+            infra.image = {
+              packages = p: [
+                p.cargo
+                p.rustc
+                p.clippy
+                p.rustfmt
+                p.gcc
+                p.pkg-config
+                p.sqlite
+                p.nodejs
+                p.git
+              ];
+              prefetch = "cargo fetch || true";
+            };
+
+            forge = {
+              backend = "github";
+              repoSlug = "codymikol/gale";
+            };
+
+            git.user = {
+              name = "bot";
+              email = "hi@codymikol.com";
+            };
+          };
+
+          packages.default = gale;
+
+          apps.gale = {
+            type = "app";
+            program = nixpkgs.lib.getExe gale;
+          };
+
+          devShells.default = pkgs.mkShell {
+            inputsFrom = [ gale ];
+            packages = with pkgs; [
+              clippy
+              git
+              nodejs
+              rustfmt
+              rust-analyzer
+              config.packages.spindrift
             ];
           };
-          cargoLock.lockFile = ./Cargo.lock;
-          # nixpkgs links rusqlite's libsqlite3-sys against the system SQLite.
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.sqlite ];
-          # The web app's JavaScript tests run under Node (tests/web_js.rs);
-          # the Consumer tests clone from a fake forge with git.
-          nativeCheckInputs = [
-            pkgs.nodejs
-            pkgs.git
-          ];
-          meta.mainProgram = "gale";
-        };
-      });
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = nixpkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        };
-      });
-
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
-          packages = with pkgs; [
-            clippy
-            git
-            nodejs
-            rustfmt
-            rust-analyzer
-          ];
-        };
-      });
-
-      # One `services.gale` option set behind two modules (R-PKG-1, ADR 0012).
-      nixosModules.default = import ./nix/nixos-module.nix self;
-      homeManagerModules.default = import ./nix/home-manager-module.nix self;
-
-      checks = forAllSystems (
-        pkgs:
-        {
-          gale = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          nixos-service = import ./nix/tests/nixos-service.nix { inherit self pkgs; };
-          home-manager-service = import ./nix/tests/home-manager-service.nix {
-            inherit self home-manager pkgs;
+          checks = {
+            inherit gale;
+          }
+          // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            nixos-service = import ./nix/tests/nixos-service.nix { inherit self pkgs; };
+            home-manager-service = import ./nix/tests/home-manager-service.nix {
+              inherit self home-manager pkgs;
+            };
+            launchd-agent = import ./nix/tests/launchd-agent.nix {
+              inherit
+                self
+                home-manager
+                nixpkgs
+                pkgs
+                ;
+            };
           };
-          launchd-agent = import ./nix/tests/launchd-agent.nix {
-            inherit
-              self
-              home-manager
-              nixpkgs
-              pkgs
-              ;
-          };
-        }
-      );
+        };
     };
 }
