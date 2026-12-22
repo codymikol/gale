@@ -140,26 +140,7 @@ impl Runs {
     /// theirs, Retry, Recover or Run next) or a dispatch Run of it settled.
     /// Derived from `runs` and `actions`, so it survives restarts.
     pub async fn auto_recovers(&self, consumer: &str, issue: u64) -> Result<u32, StoreError> {
-        let (consumer, issue) = (consumer.to_owned(), issue as i64);
-        self.inner
-            .store
-            .call(move |conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                     AND kind = 'recover' AND actor = 'gale' AND failed_recover = 1 \
-                     AND created_at > COALESCE(( \
-                       SELECT MAX(at) FROM ( \
-                         SELECT created_at AS at FROM runs WHERE consumer = ?1 AND issue = ?2 \
-                           AND (actor = 'operator' OR (kind = 'dispatch' AND state = 'settled')) \
-                         UNION ALL \
-                         SELECT at FROM actions WHERE consumer = ?1 AND issue = ?2 \
-                           AND actor = 'operator' AND what IN ('retry', 'recover', 'run_next') \
-                       )), '')",
-                    params![consumer, issue],
-                    |r| r.get::<_, u32>(0),
-                )
-            })
-            .await
+        self.inner.repo.auto_recovers(consumer, issue).await
     }
 
     /// Every label swap a Startup failure asks for, as it happens; each is

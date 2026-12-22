@@ -71,6 +71,7 @@ async fn clearing_pids_forgets_only_that_runs_processes() {
 
     repo.clear_pids("r1").await.unwrap();
 
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(
         String,
         Option<i64>,
@@ -100,4 +101,133 @@ async fn clearing_pids_forgets_only_that_runs_processes() {
             Some("b".into())
         )
     );
+}
+
+async fn seed(store: &Store, id: &str, consumer: &str, issue: u32, state: &str) {
+    let (id, consumer, state) = (id.to_owned(), consumer.to_owned(), state.to_owned());
+    store
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO runs (id, consumer, host, kind, issue, sha, actor, footprint_bytes, \
+                 state) VALUES (?1, ?2, 'local', 'dispatch', ?3, 'abc', 'gale', 1, ?4)",
+                rusqlite::params![id, consumer, issue, state],
+            )
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_ended_runs_are_each_issues_latest_when_it_is_not_live() {
+    let (repo, store, _dir) = repo().await;
+    seed(&store, "01", "acme", 1, "failed").await;
+    seed(&store, "02", "acme", 1, "succeeded").await;
+    seed(&store, "03", "acme", 2, "failed").await;
+    seed(&store, "04", "acme", 2, "running").await;
+    seed(&store, "05", "other", 1, "failed").await;
+
+    let ids: Vec<String> = repo
+        .latest_ended()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+
+    assert_eq!(ids, vec!["02", "05"]);
+}
+
+#[tokio::test]
+async fn each_consumers_last_launch_is_its_newest_created_at() {
+    let (repo, store, _dir) = repo().await;
+    seed(&store, "01", "acme", 1, "failed").await;
+    seed(&store, "02", "acme", 2, "failed").await;
+    seed(&store, "03", "other", 1, "failed").await;
+    store
+        .call(|conn| {
+            conn.execute_batch(
+                "UPDATE runs SET created_at = '2026-01-01T00:00:00.000Z' WHERE id = '01'; \
+                 UPDATE runs SET created_at = '2026-01-03T00:00:00.000Z' WHERE id = '02'; \
+                 UPDATE runs SET created_at = '2026-01-02T00:00:00.000Z' WHERE id = '03';",
+            )
+        })
+        .await
+        .unwrap();
+
+    let last = repo.last_launched().await.unwrap();
+
+    assert_eq!(last.len(), 2);
+    assert_eq!(last["acme"], "2026-01-03T00:00:00.000Z");
+    assert_eq!(last["other"], "2026-01-02T00:00:00.000Z");
+}
+
+#[tokio::test]
+async fn prune_candidates_are_old_ended_runs_beyond_each_consumers_newest() {
+    let (repo, store, _dir) = repo().await;
+    for (id, consumer, state) in [
+        ("01", "acme", "failed"),
+        ("02", "acme", "failed"),
+        ("03", "acme", "failed"),
+        ("04", "acme", "failed"),
+        ("05", "acme", "running"),
+        ("06", "other", "failed"),
+    ] {
+        seed(&store, id, consumer, 1, state).await;
+    }
+    store
+        .call(|conn| {
+            conn.execute_batch(
+                "UPDATE runs SET ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-10 days') \
+                   WHERE id IN ('01', '02', '04', '06'); \
+                 UPDATE runs SET ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                   WHERE id = '03'; \
+                 UPDATE runs SET logs_pruned = 1 WHERE id = '02';",
+            )
+        })
+        .await
+        .unwrap();
+
+    // Keeping the newest 2 of acme's five (05, 04): 03 is too recent, 02
+    // is already pruned, 06 is its Consumer's only Run.
+    let due = repo.prune_candidates(2, 7).await.unwrap();
+
+    assert_eq!(due, vec!["01"]);
+}
+
+#[tokio::test]
+async fn reads_and_stamps_a_run_by_id() {
+    let (repo, store, _dir) = repo().await;
+    store
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO runs (id, consumer, host, kind, issue, sha, actor, \
+                 footprint_bytes, state) VALUES \
+                 ('r1', 'acme', 'h', 'dispatch', 1, 's', 'gale', 0, 'running'), \
+                 ('r2', 'acme', 'h', 'recover', 1, 's', 'gale', 0, 'settled'); \
+                 UPDATE runs SET failed_recover = 1 WHERE id = 'r2';",
+            )
+        })
+        .await
+        .unwrap();
+
+    assert!(repo.get("nope").await.unwrap().is_none());
+    assert_eq!(
+        repo.get("r1").await.unwrap().unwrap().state.as_str(),
+        "running"
+    );
+    let live: Vec<String> = repo
+        .live()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(live, vec!["r1"]);
+
+    assert!(!repo.mark_ended("r2").await.unwrap().is_empty());
+    repo.mark_logs_pruned("r2").await.unwrap();
+    assert!(repo.get("r2").await.unwrap().unwrap().logs_pruned);
+
+    assert_eq!(repo.auto_recovers("acme", 1).await.unwrap(), 1);
+    assert_eq!(repo.auto_recovers("acme", 2).await.unwrap(), 0);
 }

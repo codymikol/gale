@@ -34,7 +34,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::params;
 use tokio::sync::{Notify, watch};
 
 use crate::actor::Actor;
@@ -43,6 +42,7 @@ use crate::consumers::{CloneState, Consumers};
 use crate::linux_builder::LinuxBuilder;
 use crate::poll::{ItemStatus, Poller, QueueKind};
 use crate::prepare::{PreparedRevision, Prepares};
+use crate::runs::repo::RunsRepo;
 use crate::runs::{self, Launch, Runs, RunsError};
 use crate::settings;
 use crate::store::Store;
@@ -50,6 +50,7 @@ use walk::{Candidate, Code, ConsumerState, HostState, Key, Waits, Walk, secrets_
 
 struct Inner {
     store: Store,
+    repo: RunsRepo,
     meter: Meter,
     consumers: Consumers,
     poller: Poller,
@@ -86,6 +87,7 @@ impl Admission {
     ) -> Admission {
         Admission {
             inner: Arc::new(Inner {
+                repo: RunsRepo::new(store.clone()),
                 store,
                 meter,
                 consumers,
@@ -209,7 +211,7 @@ impl Admission {
                 return;
             }
         };
-        let last_launched = match self.last_launched().await {
+        let last_launched = match self.inner.repo.last_launched().await {
             Ok(l) => l,
             Err(err) => {
                 tracing::error!(%err, "could not read when Consumers last launched");
@@ -374,17 +376,5 @@ impl Admission {
         inner.poller.set_walk(&walk);
         *inner.last.lock().unwrap() = walk;
         inner.changed.send_modify(|n| *n += 1);
-    }
-
-    /// When each Consumer last launched a Run.
-    async fn last_launched(&self) -> Result<HashMap<String, String>, crate::store::StoreError> {
-        self.inner
-            .store
-            .call(|conn| {
-                conn.prepare_cached("SELECT consumer, MAX(created_at) FROM runs GROUP BY consumer")?
-                    .query_map(params![], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect()
-            })
-            .await
     }
 }
