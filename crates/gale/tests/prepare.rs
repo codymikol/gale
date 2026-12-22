@@ -188,6 +188,87 @@ async fn a_repo_locking_spindrift_below_the_floor_fails_prepare_and_the_add_with
 }
 
 #[tokio::test]
+async fn a_run_input_gale_cannot_read_fails_prepare_with_why_after_retries() {
+    let gale = TestGale::start().await;
+    let unwritten = format!(
+        "exec launcher --input {}/store/{}-launcher-run-input.json",
+        gale.bin.display(),
+        "0".repeat(32)
+    );
+    let wrapper = |script: &str| Spindrift {
+        extra: vec![(".fake/wrapper".into(), script.into())],
+        ..Spindrift::default()
+    };
+    let document = |run_input: Option<&str>| Spindrift {
+        run_input: run_input.map(str::to_owned),
+        ..Spindrift::default()
+    };
+    for (name, spindrift, why) in [
+        (
+            "build-fails",
+            document(None),
+            "error: attribute 'spindrift' missing",
+        ),
+        (
+            "no-input",
+            wrapper("exec launcher"),
+            "the spindrift wrapper names no run input document.",
+        ),
+        (
+            "no-wrapper",
+            wrapper(""),
+            "could not read the spindrift wrapper: ",
+        ),
+        (
+            "no-document",
+            wrapper(&unwritten),
+            "could not read the run input document: ",
+        ),
+        (
+            "not-json",
+            document(Some("not json")),
+            "the run input document is not JSON: ",
+        ),
+    ] {
+        let repo = format!("acme/{name}");
+        gale.forge.spindrift_repo(&repo, &spindrift);
+        add(&gale, &repo).await;
+        let c = until(&gale, name, "a failed Prepare", |c| {
+            c["prepare"]["state"] == "failed"
+        })
+        .await;
+        let reason = c["prepare"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("Evaluating the Consumer flake failed: {why}")),
+            "{name}: {reason}"
+        );
+        assert_eq!(c["prepare"]["attempts"], 4, "{name}: {c:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_input_without_settings_fails_prepare_without_retries() {
+    let gale = TestGale::start().await;
+    let spindrift = Spindrift {
+        run_input: Some("{}".into()),
+        ..Spindrift::default()
+    };
+    gale.forge.spindrift_repo("acme/api", &spindrift);
+    add(&gale, "acme/api").await;
+
+    let c = until(&gale, "api", "a failed Prepare", |c| {
+        c["prepare"]["state"] == "failed"
+    })
+    .await;
+    let reason = c["prepare"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Its run input document has no settings."),
+        "{reason}"
+    );
+    assert_eq!(c["prepare"]["attempts"], 1, "{c:#}");
+}
+
+#[tokio::test]
 async fn a_release_newer_than_tested_prepares_without_a_warning() {
     let gale = TestGale::start().await;
     gale.forge

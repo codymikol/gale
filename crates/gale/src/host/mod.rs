@@ -272,8 +272,8 @@ pub trait Host: Send + Sync + 'static {
     /// and reads its release with `nix eval`.
     fn inspect(&self, spec: PrepareSpec) -> HostFuture<'_, Result<Inspected, PrepareFailure>>;
 
-    /// Reads the run input document (`settings` and `artifacts`) with
-    /// `nix eval`.
+    /// Reads the run input document (`settings` and `artifacts`) from disk,
+    /// after `nix build` of the `spindrift` package.
     fn evaluate(
         &self,
         spec: PrepareSpec,

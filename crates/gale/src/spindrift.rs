@@ -17,7 +17,7 @@
 //!   removing a Lost Run's Box (R-REC-3).
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -149,35 +149,29 @@ pub fn release_expr(flakeref: &str, input: &str) -> String {
     )
 }
 
-/// The `nix eval --json --expr` that reads the run input document's
-/// `settings` and `artifacts` for `system`.
+/// The package gale builds to read the run input document from disk: Lix
+/// refuses a pure eval a path that is only in the closure of what it built
+/// (#72).
 ///
-/// The document is a `writeText` whose store path the CLI wrapper script
-/// passes as `--input`. `packages.<system>.spindrift` is a `symlinkJoin`
-/// whose first path is that wrapper. The expression builds the wrapper
-/// (import from derivation), reads the document's path out of its script and
-/// reads the document, which is in the wrapper's closure.
-///
-/// Pure eval only lets it read store paths a build in this eval produced,
-/// and their closures: the wrapper's `.drv` is neither, so it cannot be read
-/// (#54). The build is a host build, so a darwin Host needs no Linux builder
-/// for it, and `spindrift build` builds the same wrapper right after.
-/// Checked against a `v0.39.1` Consumer.
-pub fn run_input_expr(flakeref: &str, system: &str) -> String {
-    format!(
-        r#"let
-  f = builtins.getFlake {flake};
-  pkg = f.packages.${{{system}}}.spindrift;
-  bin = builtins.head pkg.paths;
-  script = builtins.readFile "${{bin}}/bin/spindrift";
-  path = builtins.head (builtins.head (builtins.filter builtins.isList
-    (builtins.split "(/nix/store/[a-z0-9]{{32}}-launcher-run-input\\.json)" script)));
-  doc = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile path));
-in
-{{ inherit (doc) settings artifacts; }}"#,
-        flake = nix_string(flakeref),
-        system = nix_string(system),
-    )
+/// The document is a `writeText` whose store path the package's CLI wrapper
+/// script passes as `--input`. The build is a host build, so a darwin Host
+/// needs no Linux builder for it, and `spindrift build` builds the same
+/// wrapper right after.
+pub fn run_input_installable(flakeref: &str, system: &str) -> String {
+    format!("{flakeref}#packages.{system}.spindrift")
+}
+
+/// The run input document's path, as the wrapper `script` names it inside `store`.
+pub fn run_input_path(script: &str, store: &Path) -> Option<PathBuf> {
+    const SUFFIX: &str = "-launcher-run-input.json";
+    let prefix = format!("{}/", store.display());
+    script.match_indices(&prefix).find_map(|(at, _)| {
+        let (hash, tail) = script[at + prefix.len()..].split_at_checked(32)?;
+        let hashed = hash
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        (hashed && tail.starts_with(SUFFIX)).then(|| store.join(format!("{hash}{SUFFIX}")))
+    })
 }
 
 /// The Nix system gale runs on, such as `x86_64-linux`.
