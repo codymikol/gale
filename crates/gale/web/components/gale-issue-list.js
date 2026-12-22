@@ -6,8 +6,6 @@ import { CONTROL_LABELS, control, controlsFor } from '../runs.js';
 
 import { esc } from '../html.js';
 
-/** The dot class for a group. */
-
 /**
  * The issue list (R-WEB-1, R-WEB-2, R-WEB-3), grouped under Consumer
  * headers: the name in display type, the repo, live Runs against the cap,

@@ -53,7 +53,7 @@ const css = `
   button:focus-visible { outline: 2px solid var(--live); outline-offset: 2px; }
   button.primary { background: var(--ink); color: var(--on-ink); border-color: var(--ink); }
 
-  /* Status is the only colour: 8px dots, hollow for Queued and Waiting. */
+  /* Status is the only colour: 8px dots, hollow for Queued and Blocked. */
   .mark { width: 8px; height: 8px; border-radius: 50%; background: var(--c); display: inline-block; }
   .mark.queued, .mark.blocked { background: none; box-shadow: inset 0 0 0 1.5px var(--c); }
   .mark.attention { --c: var(--attention); } .mark.running { --c: var(--live); }

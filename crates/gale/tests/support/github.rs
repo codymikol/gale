@@ -145,6 +145,8 @@ struct Inner {
     writes: Vec<String>,
     /// Whether REST writes fail (502), as when GitHub is down.
     failing_writes: bool,
+    /// Whether `Refs` queries fail (502).
+    failing_refs: bool,
 }
 
 #[derive(Clone)]
@@ -303,6 +305,11 @@ impl FakeGitHub {
     /// Makes every REST write fail with 502 (or work again).
     pub fn fail_writes(&self, failing: bool) {
         self.inner.lock().unwrap().failing_writes = failing;
+    }
+
+    /// Makes every `Refs` query fail with 502 (or work again).
+    pub fn fail_refs(&self, failing: bool) {
+        self.inner.lock().unwrap().failing_refs = failing;
     }
 
     /// Makes minting installation tokens fail (or work again).
@@ -508,6 +515,9 @@ async fn graphql(
         op: op.clone(),
         variables: vars.clone(),
     });
+    if inner.failing_refs && op == "Refs" {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let mut data = serde_json::Map::new();
     let mut errors = Vec::new();
     let s = |k: String| vars.get(&k).and_then(Value::as_str).map(str::to_owned);

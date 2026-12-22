@@ -899,7 +899,7 @@ impl Poller {
                 }
             }
         };
-        for ((c, _), plan) in seen.iter().zip(plans) {
+        for ((c, repo), plan) in seen.iter().zip(plans) {
             let closed = self.inner.memory.lock().unwrap().closed.clone();
             let items: Vec<Item> = plan
                 .into_iter()
@@ -933,16 +933,36 @@ impl Poller {
                     }
                 }
             }
-            // Ended Runs' issues the poll did not list: only the forge says
+            // Ended Runs' issues the poll did not read: only the forge says
             // whether they are closed.
+            // Every list, not `items`: an open issue may have no row.
+            let read: HashSet<u64> = [
+                &repo.recover,
+                &repo.research,
+                &repo.dispatch,
+                &repo.failed,
+                &repo.in_progress,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|i| i.number)
+            .collect();
             let unlisted: Vec<IssueRef> = self
                 .inner
                 .runs
                 .ended_for(&c.name)
                 .iter()
-                .filter(|r| !items.iter().any(|i| i.number == r.issue))
+                .filter(|r| !read.contains(&r.issue))
                 .map(|r| (c.repo.clone(), r.issue))
                 .collect();
+            // Cleared before asking: a listed issue is open even when the
+            // query below fails, and a leftover flag would hide its next Run.
+            self.inner
+                .memory
+                .lock()
+                .unwrap()
+                .ended_closed
+                .retain(|(name, n)| name != &c.name || unlisted.iter().any(|(_, u)| u == n));
             if !unlisted.is_empty() {
                 match self
                     .ask(&mut token, |t| {
