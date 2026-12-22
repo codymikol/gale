@@ -1,6 +1,6 @@
 import { GaleElement, sheet } from './base.js';
 import { store } from '../store.js';
-import { actionLine } from '../consumers.js';
+import { actionLine, issueUrl, repoUrl } from '../consumers.js';
 import { markOf, statusWord } from '../queue.js';
 import { CONTROL_LABELS, control, controlsFor, issueActivity, issueRuns, pickRun, runFacts } from '../runs.js';
 
@@ -11,14 +11,16 @@ import { esc } from '../html.js';
  * status, the shown Run's facts (the route's Run, else the latest), the
  * earlier Runs, the Action timeline and the live log. When a new Run of
  * the issue starts, the panel follows it. It shows the Run
- * controls its status allows (R-RUN-6).
+ * controls its status allows (R-RUN-6). The issue number links to the
+ * GitHub issue and the Consumer name to its GitHub repo.
  * Attributes: `consumer`, `issue`, and `run` when the route names one.
  */
 class GaleIssueDetail extends GaleElement {
   static styles = sheet(`
     :host { display: block; }
     h2 { font: 700 22px/1.2 var(--display); letter-spacing: -.03em; margin: 0; }
-    .num { color: var(--muted); margin-right: 6px; }
+    .num { color: var(--muted); margin-right: 6px; text-decoration: none; }
+    a.num:hover { text-decoration: underline; }
     .status { display: flex; gap: 8px; align-items: baseline; margin: 8px 0 0; }
     .mark { align-self: center; }
     h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 8px; }
@@ -40,6 +42,8 @@ class GaleIssueDetail extends GaleElement {
   /** The Run the route pinned; dropped when a new Run starts. */
   #pinned = null;
   #log = null;
+  /** The repo the header was last rendered with. */
+  #repo;
 
   get consumer() {
     return this.getAttribute('consumer') ?? '';
@@ -66,6 +70,10 @@ class GaleIssueDetail extends GaleElement {
   }
 
   subscribe() {
+    this.listen('consumer', (c) => {
+      // A rebuild drops keyboard focus from the header's links.
+      if (c.name === this.consumer && store.get('consumer', c.name)?.repo !== this.#repo) this.render();
+    });
     this.listen('run', (run) => this.#onRun(run));
     this.listen('queue', (q) => {
       if (q.consumer === this.consumer) this.render();
@@ -121,6 +129,16 @@ class GaleIssueDetail extends GaleElement {
     const title = item?.title ?? shown?.title ?? '';
     const status = item?.status ?? shown?.status;
     const reason = item?.reason ?? shown?.reason ?? '';
+    const repo = store.get('consumer', this.consumer)?.repo;
+    this.#repo = repo;
+    const issueHref = issueUrl(repo, this.issue);
+    const number = issueHref
+      ? `<a class="num" href="${esc(issueHref)}" target="_blank" rel="noopener">#${this.issue}</a>`
+      : `<span class="num">#${this.issue}</span>`;
+    const repoHref = repoUrl(repo);
+    const name = repoHref
+      ? `<a href="${esc(repoHref)}" target="_blank" rel="noopener">${esc(this.consumer)}</a>`
+      : esc(this.consumer);
     const facts = shown
       ? `<dl>${runFacts(shown).map((f) => `<dt>${esc(f.label)}</dt><dd>${f.label === 'PR' ? `<a href="${esc(f.value)}" target="_blank" rel="noopener">${esc(f.value)}</a>` : esc(f.value)}</dd>`).join('')}</dl>`
       : `<p class="muted">${this.#runs === null ? 'Loading…' : 'No Run yet.'}</p>`;
@@ -146,8 +164,8 @@ class GaleIssueDetail extends GaleElement {
       if (this.#log) this.shadowRoot.querySelector('.log').append(this.#log);
     }
     this.shadowRoot.querySelector('.top').innerHTML = `
-      <h2><span class="num">#${this.issue}</span>${esc(title)}</h2>
-      <p class="muted">${esc(this.consumer)}</p>
+      <h2>${number}${esc(title)}</h2>
+      <p class="muted">${name}</p>
       ${status ? `<p class="status"><span class="mark ${markOf(status)}"></span><span>${esc(statusWord(status))}${reason ? ` · ${esc(reason)}` : ''}</span></p>` : ''}
       ${controls ? `<p class="controls">${controls}</p>` : ''}
       <h3>${shown && shown.id !== runs[0]?.id ? 'Earlier Run' : 'Latest Run'}</h3>

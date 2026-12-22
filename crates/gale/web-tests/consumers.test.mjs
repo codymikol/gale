@@ -11,8 +11,18 @@ class FakeEventSource extends EventTarget {
 }
 globalThis.EventSource = FakeEventSource;
 
-const { parseRepo, firstCondition, actionLine, removeStep } = await import('../web/consumers.js');
+const { parseRepo, repoUrl, issueUrl, firstCondition, actionLine, removeStep } = await import('../web/consumers.js');
 const { Store } = await import('../web/store.js');
+
+test('a repo links to its GitHub page, and a missing one to nothing', () => {
+  assert.equal(repoUrl('acme/api'), 'https://github.com/acme/api');
+  assert.equal(repoUrl(undefined), null);
+});
+
+test('an issue links to its GitHub page under the repo', () => {
+  assert.equal(issueUrl('acme/api', 70), 'https://github.com/acme/api/issues/70');
+  assert.equal(issueUrl(undefined, 70), null);
+});
 
 test('the Add form takes owner/name, or a GitHub URL, and nothing else', () => {
   assert.equal(parseRepo('acme/api'), 'acme/api');
