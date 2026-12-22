@@ -39,8 +39,7 @@ const PREPARE_STATE = {
 
 /**
  * The Consumer panel's facts (R-WEB-4): the Prepared revision, the tip,
- * the spindrift release (with an untested warning) and the Footprint, as
- * `{label, value, warning?}`.
+ * the spindrift release and the Footprint, as `{label, value}`.
  */
 export function prepareFacts(consumer) {
   const prepared = consumer?.prepared;
@@ -53,7 +52,6 @@ export function prepareFacts(consumer) {
   }
   if (prepared) {
     const release = { label: 'spindrift', value: prepared.release };
-    if (prepared.untested) release.warning = 'untested spindrift';
     facts.push(release);
     const limit = `${gib(prepared.memory_limit_bytes)} GiB ${prepared.memory_limit_assumed ? 'assumed ' : ''}memory limit`;
     facts.push({

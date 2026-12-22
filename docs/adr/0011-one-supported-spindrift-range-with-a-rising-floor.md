@@ -12,7 +12,7 @@ gale reads the version once per revision, during **Prepare**:
 gale compares that release with the range and keeps the rev for display.
 
 - **Below the floor:** Prepare fails with a reason ("spindrift X is older than the minimum Y"). Add Consumer fails as a result, and a later tip falls back to the last **Prepared revision** with the usual flag (ADR 0004).
-- **Newer than tested:** Prepare succeeds, and the web app marks the revision "untested spindrift".
+- **Newer than tested:** Prepare succeeds, with no warning.
 
 ## Considered Options
 

@@ -86,7 +86,7 @@ test('the panel facts name the Prepared revision, tip, spindrift release and Foo
   assert.deepEqual(prepareFacts(consumer), [
     { label: 'Prepared revision', value: 'aaaaaaaaaaaa' },
     { label: 'Tip', value: 'bbbbbbbbbbbb, failed Prepare' },
-    { label: 'spindrift', value: 'v0.41.0', warning: 'untested spindrift' },
+    { label: 'spindrift', value: 'v0.41.0' },
     { label: 'Footprint', value: '6 GiB: 5 GiB assumed memory limit plus the per-Run overhead' },
   ]);
   assert.equal(canRetryPrepare(consumer), true);

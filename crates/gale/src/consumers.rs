@@ -29,7 +29,7 @@ use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
 use crate::revision::short;
 use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
 use crate::settings;
-use crate::spindrift::{Labels, TESTED};
+use crate::spindrift::Labels;
 use crate::status::Condition;
 use crate::store::{Store, StoreError};
 
@@ -1169,15 +1169,6 @@ fn conditions(s: &Snapshot) -> Vec<Condition> {
         out.push(Condition {
             code: "paused",
             sentence: "Paused: gale launches nothing for it until you Resume it.".into(),
-        });
-    }
-    if let Some(r) = s.prepared.as_ref().filter(|r| r.untested) {
-        out.push(Condition {
-            code: "untested_spindrift",
-            sentence: format!(
-                "Untested spindrift: {} is newer than {}, the newest release gale was tested with.",
-                r.release, TESTED
-            ),
         });
     }
     out
