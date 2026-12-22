@@ -368,8 +368,9 @@ impl Drop for Group {
     fn drop(&mut self) {
         if let Some(pgid) = self.0.take() {
             // The shell's own `kill`: a service's PATH may have no kill binary.
+            // No `--`: dash rejects it, and the failure goes unseen.
             let _ = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("kill -KILL -- -{pgid} 2>/dev/null")])
+                .args(["-c", &format!("kill -KILL -{pgid} 2>/dev/null")])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
