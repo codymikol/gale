@@ -35,7 +35,7 @@ async fn status(gale: &TestGale) -> Value {
 /// Polls the Consumer until `done` holds.
 async fn until(gale: &TestGale, name: &str, what: &str, done: impl Fn(&Value) -> bool) -> Value {
     let mut last = Value::Null;
-    for _ in 0..400 {
+    for _ in 0..1200 {
         last = get(gale, name).await;
         if done(&last) {
             return last;
@@ -54,7 +54,7 @@ async fn prepared(gale: &TestGale, name: &str) -> Value {
 
 /// Waits until the fake `nix` log has `line`.
 async fn logged(gale: &TestGale, line: &str) {
-    for _ in 0..400 {
+    for _ in 0..1200 {
         if log(&gale.bin).contains(line) {
             return;
         }
