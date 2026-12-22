@@ -361,7 +361,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
   - **home-manager:** a systemd user unit, or a launchd agent on macOS.
   - **NixOS:** `systemd.user.services.gale` with `ConditionUser` and lingering.
   - The unit sets `KillMode=process`, and the launchd agent sets `AbandonProcessGroup=true`.
-  - The binary also runs on its own with `nix run`.
+  - The binary also runs on its own with `nix run .#gale`. `apps.default` is the spindrift CLI, because gale is its own **Consumer** and R-SUP-1 launches the flake's default app.
 - **R-PKG-2: Bootstrap flags** are `--data-dir` (default `~/.gale`), `--port` and `--log-level`, each with a `GALE_*` env equivalent. There is no config file. The first start creates the data dir with mode `0700`.
 - **R-PKG-3: Upgrades.** gale copies the DB to `gale.db.bak-<version>` before migrating. It refuses to start on a DB written by a newer gale. Runs survive through adoption.
 - **R-PKG-4: Retention.** Every hour, gale prunes ended Run directories older than the retention age (default 30 days, gale-wide, stored in the DB), always keeping each Consumer's newest 20. A pruned Run's row is marked logs pruned. Live Runs are never pruned. Run rows, Actions and Notices are kept forever.
