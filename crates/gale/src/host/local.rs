@@ -291,6 +291,9 @@ impl LocalHost {
         while let Some(line) = lines.recv().await {
             if spindrift::is_container_fallback(&line) {
                 drop(group);
+                // The group kill goes through a shell and can fail unseen;
+                // without this, `wait` would block on a surviving `nix`.
+                let _ = child.start_kill();
                 let _ = child.wait().await;
                 return Err(PrepareFailure::transient(
                     "spindrift fell back to building the image inside a container, from the \
