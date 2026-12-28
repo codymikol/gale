@@ -8,6 +8,10 @@ gale orchestrates spindrift across many projects from one place: it schedules an
 A GitHub repo gale monitors that carries its own spindrift Consumer flake. gale works it from a **Clone** it owns.
 _Avoid_: project, repo, job
 
+**Forge**:
+Where a **Consumer**'s issues and code both live: GitHub, or one Forgejo instance named by its base URL. Each **Consumer** is on exactly one Forge.
+_Avoid_: host (that is **Host**), provider, tracker, remote
+
 **Clone**:
 gale's own clean checkout of a **Consumer** on one **Host**, kept apart from any working copy the **Operator** has.
 _Avoid_: checkout, workspace, mirror
@@ -64,23 +68,23 @@ The memory gale may give to **Runs** on one **Host**. Each **Host** has its own.
 _Avoid_: budget (spindrift's Start budget), slots (the daemon's fixed count), headroom
 
 **Secret**:
-A credential a **Run** needs, such as a forge token or the agent's credential. It is set gale-wide or for one **Consumer**, and the **Consumer**'s own entry wins.
+A credential a **Run** needs, such as a forge token or the agent's credential. It is set gale-wide or for one **Consumer**, and the **Consumer**'s own entry wins. A forge token is never gale-wide: it is set on its **Forge**, or for one **Consumer** on that **Forge**.
 _Avoid_: env, token (alone), harness.env
 
 **gale credential**:
-The one GitHub credential gale itself holds, either a personal token or a GitHub App. gale always polls with it. When it is an App, it also gives each **Run** whose **Consumer** it covers a short-lived token of its own. It is never a **Secret**.
+The credential gale itself holds for one **Forge**; each **Forge** has exactly one. For GitHub it is a personal token or a GitHub App, and for a Forgejo instance it is always a personal token. gale always polls with it. Only a GitHub App also gives **Runs** tokens, a short-lived one for each **Run** whose **Consumer** it covers. It is never a **Secret**.
 _Avoid_: read token, polling secret
 
 **Forge credential**:
-Where a **Run**'s GitHub access comes from: the **Consumer**'s own token **Secret**, else the **gale credential**'s App, else the gale-wide token **Secret**. The **Consumer**'s Clone fetches use the same one.
-_Avoid_: GH_TOKEN (alone), run token
+Where a **Run**'s access to its **Forge** comes from: the **Consumer**'s own token **Secret**, else, on GitHub, the **gale credential**'s App, else its **Forge**'s token **Secret**. The **Consumer**'s Clone fetches use the same one.
+_Avoid_: GH_TOKEN or FORGEJO_TOKEN (alone), run token
 
 **Secrets unavailable**:
 A **Consumer** whose **Secrets** gale cannot currently resolve. gale skips it without touching any issue, and it clears on its own once they resolve.
 _Avoid_: unhealthy (that is **Unhealthy**), auth failure
 
 **Unreachable**:
-A **Consumer** whose repo the **gale credential** cannot see, though it still works for the other **Consumers**. gale cannot poll its **Queue**, and it clears on its own once access returns.
+A **Consumer** whose repo its **Forge**'s **gale credential** cannot see, though it still works for the other **Consumers**. gale cannot poll its **Queue**, and it clears on its own once access returns.
 _Avoid_: unhealthy, secrets unavailable, offline
 
 **Operator**:

@@ -1,5 +1,7 @@
 # gale resolves secrets itself and holds them in memory
 
+Amended by ADR 0013: one gale credential per Forge, and forge-token Secrets scoped to their Forge.
+
 spindrift can run a secret's fetch command itself (`<SECRET>_CMD`, `SECRET_CMD`) at every launch. gale does not use that. Before it launches a Run, gale resolves each **Secret** the Run needs: the Consumer's `GH_TOKEN` plus the active Driver's credential, from the Consumer's entry or else the gale-wide one. When the gale credential is an App that covers the Consumer's owner and the Consumer has no `GH_TOKEN` entry of its own, the forge token comes from the App instead (ADR 0010). It keeps each resolved value in memory only and passes it to the child as a plain environment variable. A Value entry needs no resolving. A Command entry is run once and its output is cached.
 
 A cached value is dropped only when gale restarts, the Operator edits, deletes, tests or refreshes that entry, or a Run of that Consumer ends in a way that looks like an auth failure. There is no time-based expiry.
