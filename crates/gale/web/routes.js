@@ -37,6 +37,8 @@ export function parseRoute(hash) {
     }
     case 'consumer':
       return value ? { name: 'consumer', consumer: value } : null;
+    case 'forge': // PROTOTYPE (prototype/forges-web), variant C
+      return value ? { name: 'forge', forge: value } : null;
     case 'capacity':
     case 'add':
       return { name: first };

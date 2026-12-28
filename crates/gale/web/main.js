@@ -14,4 +14,7 @@ import './components/gale-issue-detail.js';
 import './components/gale-capacity-detail.js';
 import './components/gale-settings.js';
 import './components/gale-panel.js';
+// PROTOTYPE (prototype/forges-web): Forge UI variants and their switcher.
+import './components/prototype-forges.js';
+import './components/prototype-switcher.js';
 import './components/gale-app.js';
