@@ -27,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # tests/web_js.rs runs the web app's JavaScript tests under Node;
-      # the Consumer tests clone from a fake forge with git (both on the runner).
+      # the Consumer tests clone from a fake git host with git (both on the runner).
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*

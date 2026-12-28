@@ -97,7 +97,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 /// revision; returns its sha.
 async fn ready(gale: &TestGale, name: &str, spindrift: &Spindrift) -> String {
     let repo = format!("acme/{name}");
-    gale.forge.spindrift_repo(&repo, spindrift);
+    gale.git.spindrift_repo(&repo, spindrift);
     gale.github.repo(&repo);
     let res = gale
         .send_authed(request_json(

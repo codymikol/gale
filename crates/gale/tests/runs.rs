@@ -44,7 +44,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 /// Adds `acme/<name>` and waits for its Prepared revision; returns its sha.
 async fn ready(gale: &TestGale, name: &str) -> String {
     let repo = format!("acme/{name}");
-    gale.forge.consumer_repo(&repo);
+    gale.git.consumer_repo(&repo);
     gale.github.repo(&repo);
     let res = gale
         .send_authed(request_json(

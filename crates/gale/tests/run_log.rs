@@ -47,7 +47,7 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
 /// A gale with `acme/api` Prepared, launching on its own.
 async fn ready() -> TestGale {
     let gale = TestGale::start_tuned(|_, options| options.admit = true).await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     gale.github.repo("acme/api");
     let res = gale
         .send_authed(request_json(

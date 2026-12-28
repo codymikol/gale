@@ -34,7 +34,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use super::forge::CONSUMER_FLAKE;
+use super::git::CONSUMER_FLAKE;
 
 const SCRIPT: &str = r#"#!/bin/sh
 bin=$(dirname "$0")

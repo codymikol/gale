@@ -80,7 +80,7 @@ async fn adding_a_valid_consumer_goes_preparing_then_prepared_with_its_spindrift
         hold_build: Some("build-gate".into()),
         ..Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &held);
+    gale.git.spindrift_repo("acme/api", &held);
     let gate = gate(&gale, "build-gate");
     add(&gale, "acme/api").await;
 
@@ -129,7 +129,7 @@ async fn adding_a_valid_consumer_goes_preparing_then_prepared_with_its_spindrift
 #[tokio::test]
 async fn every_child_runs_from_the_clone_root_on_the_pinned_flakeref_and_eval_comes_first() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     let c = prepared(&gale, "api").await;
     let tip = c["clone"]["tip"].as_str().unwrap();
@@ -162,7 +162,7 @@ async fn every_child_runs_from_the_clone_root_on_the_pinned_flakeref_and_eval_co
 #[tokio::test]
 async fn a_repo_locking_spindrift_below_the_floor_fails_prepare_and_the_add_with_that_reason() {
     let gale = TestGale::start().await;
-    gale.forge
+    gale.git
         .spindrift_repo("acme/api", &Spindrift::release("0.38.2"));
     add(&gale, "acme/api").await;
 
@@ -231,7 +231,7 @@ async fn a_run_input_gale_cannot_read_fails_prepare_with_why_after_retries() {
         ),
     ] {
         let repo = format!("acme/{name}");
-        gale.forge.spindrift_repo(&repo, &spindrift);
+        gale.git.spindrift_repo(&repo, &spindrift);
         add(&gale, &repo).await;
         let c = until(&gale, name, "a failed Prepare", |c| {
             c["prepare"]["state"] == "failed"
@@ -253,7 +253,7 @@ async fn a_run_input_without_settings_fails_prepare_without_retries() {
         run_input: Some("{}".into()),
         ..Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &spindrift);
+    gale.git.spindrift_repo("acme/api", &spindrift);
     add(&gale, "acme/api").await;
 
     let c = until(&gale, "api", "a failed Prepare", |c| {
@@ -271,7 +271,7 @@ async fn a_run_input_without_settings_fails_prepare_without_retries() {
 #[tokio::test]
 async fn a_release_newer_than_tested_prepares_without_a_warning() {
     let gale = TestGale::start().await;
-    gale.forge
+    gale.git
         .spindrift_repo("acme/api", &Spindrift::release("0.41.0"));
     add(&gale, "acme/api").await;
     let c = prepared(&gale, "api").await;
@@ -287,7 +287,7 @@ async fn a_harness_env_at_the_clone_root_fails_prepare() {
         extra: vec![("harness.claude.env".into(), "X=1\n".into())],
         ..Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &s);
+    gale.git.spindrift_repo("acme/api", &s);
     add(&gale, "acme/api").await;
     let c = until(&gale, "api", "a failed Prepare", |c| {
         c["prepare"]["state"] == "failed"
@@ -305,7 +305,7 @@ async fn a_harness_env_at_the_clone_root_fails_prepare() {
 #[tokio::test]
 async fn a_tip_without_a_root_flake_fails_prepare() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     prepared(&gale, "api").await;
 
@@ -334,7 +334,7 @@ async fn a_tip_without_a_root_flake_fails_prepare() {
 #[tokio::test]
 async fn a_tip_that_fails_prepare_keeps_the_previous_revision_and_offers_retry_prepare() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     let first = prepared(&gale, "api").await["prepared"]["sha"]
         .as_str()
@@ -414,8 +414,8 @@ async fn only_one_prepare_runs_per_host_and_it_holds_the_reservation() {
         hold_build: Some("api-gate".into()),
         ..Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &held);
-    gale.forge.consumer_repo("acme/web");
+    gale.git.spindrift_repo("acme/api", &held);
+    gale.git.consumer_repo("acme/web");
     let gate = gate(&gale, "api-gate");
     add(&gale, "acme/api").await;
     until(&gale, "api", "a building Prepare", |c| {
@@ -452,7 +452,7 @@ async fn only_one_prepare_runs_per_host_and_it_holds_the_reservation() {
 #[tokio::test]
 async fn a_newer_tip_replaces_an_evaluating_prepare() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     prepared(&gale, "api").await;
     let clone = clone_dir(&gale, "api");
@@ -489,7 +489,7 @@ async fn a_newer_tip_replaces_an_evaluating_prepare() {
 #[tokio::test]
 async fn a_started_build_is_never_cancelled_and_the_newer_tip_waits_behind_it() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     prepared(&gale, "api").await;
     let clone = clone_dir(&gale, "api");
@@ -542,7 +542,7 @@ async fn a_container_build_fallback_is_killed_and_fails_prepare() {
         hang: true,
         ..Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &s);
+    gale.git.spindrift_repo("acme/api", &s);
     add(&gale, "acme/api").await;
     let c = until(&gale, "api", "a failed Prepare", |c| {
         c["prepare"]["state"] == "failed"
@@ -559,7 +559,7 @@ async fn a_container_build_fallback_is_killed_and_fails_prepare() {
 #[tokio::test]
 async fn a_bwrap_revision_records_its_generation_and_closure_paths() {
     let gale = TestGale::start().await;
-    gale.forge.spindrift_repo("acme/api", &Spindrift::bwrap());
+    gale.git.spindrift_repo("acme/api", &Spindrift::bwrap());
     add(&gale, "acme/api").await;
     let c = prepared(&gale, "api").await;
     let p = &c["prepared"];
@@ -589,7 +589,7 @@ async fn a_bwrap_revision_records_its_generation_and_closure_paths() {
 #[tokio::test]
 async fn removing_a_consumer_forgets_its_revisions() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     prepared(&gale, "api").await;
     let res = gale
@@ -610,7 +610,7 @@ async fn removing_a_consumer_forgets_its_revisions() {
 #[tokio::test]
 async fn a_restart_keeps_the_prepared_revision_and_prepares_nothing_again() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     let before = prepared(&gale, "api").await;
     let gale = gale.restart().await;

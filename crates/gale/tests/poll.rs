@@ -1,5 +1,5 @@
 //! Polling GitHub and the Queue (US-5; R-POL-1 to R-POL-5, R-CON-4,
-//! R-RUN-1), against a fake GitHub and a fake forge.
+//! R-RUN-1), against a fake GitHub and a fake git host.
 
 mod support;
 
@@ -13,7 +13,7 @@ use support::github::{FakeGitHub, FakeIssue, TOKEN};
 use support::{TestGale, body_json, request, request_json};
 
 async fn add(gale: &TestGale, repo: &str) {
-    gale.forge.consumer_repo(repo);
+    gale.git.consumer_repo(repo);
     gale.github.repo(repo);
     let res = gale
         .send_authed(request_json(
@@ -35,7 +35,7 @@ async fn a_dispatch_issue_off_the_consumers_issue_route_is_not_in_its_queue() {
         run_input: Some(doc.to_string()),
         ..support::nix::Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &spindrift);
+    gale.git.spindrift_repo("acme/api", &spindrift);
     gale.github.repo("acme/api");
     let res = gale
         .send_authed(request_json(
@@ -266,7 +266,7 @@ async fn pushing_to_the_default_branch_fetches_and_prepares_the_new_tip() {
         first
     );
 
-    let next = gale.forge.push("acme/api", "CHANGELOG", "more\n");
+    let next = gale.git.push("acme/api", "CHANGELOG", "more\n");
     gale.github.set_oid("acme/api", &next);
     poll(&gale).await;
 

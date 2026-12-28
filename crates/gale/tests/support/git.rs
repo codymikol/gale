@@ -1,4 +1,4 @@
-//! A fake git forge on a loopback port: bare repos served over git's dumb
+//! A fake git host on a loopback port: bare repos served over git's dumb
 //! HTTP protocol behind Basic auth, standing in for `https://github.com`.
 //!
 //! Every request must carry Basic auth whose password is an accepted token
@@ -28,15 +28,15 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct FakeForge {
+pub struct FakeGitHost {
     /// What gale should use in place of `https://github.com`.
     pub url: String,
     inner: Arc<Mutex<Inner>>,
     _dir: Arc<tempfile::TempDir>,
 }
 
-impl FakeForge {
-    pub async fn start() -> FakeForge {
+impl FakeGitHost {
+    pub async fn start() -> FakeGitHost {
         let dir = tempfile::tempdir().unwrap();
         let inner = Arc::new(Mutex::new(Inner {
             root: dir.path().to_owned(),
@@ -50,7 +50,7 @@ impl FakeForge {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        FakeForge {
+        FakeGitHost {
             url,
             inner,
             _dir: Arc::new(dir),
@@ -212,7 +212,7 @@ async fn serve(
         if !ok {
             return (
                 StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Basic realm=\"forge\"")],
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"git\"")],
                 "",
             )
                 .into_response();

@@ -36,7 +36,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 
 async fn ready(gale: &TestGale, name: &str) {
     let repo = format!("acme/{name}");
-    gale.forge.consumer_repo(&repo);
+    gale.git.consumer_repo(&repo);
     gale.github.repo(&repo);
     let res = gale
         .send_authed(request_json(
