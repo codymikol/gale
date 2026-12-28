@@ -103,7 +103,7 @@ async fn no_secret_value_or_command_output_leaks_anywhere() {
         .await;
     assert_eq!(v.unwrap().unwrap().expose(), STDOUT);
 
-    gale.assert_never_leaked(&[VALUE, STDOUT, STDERR, FAILING_STDOUT])
+    gale.assert_never_leaked(&[VALUE, FORGE_VALUE, STDOUT, STDERR, FAILING_STDOUT])
         .await;
 }
 
