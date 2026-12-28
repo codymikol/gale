@@ -85,7 +85,11 @@ _Avoid_: unhealthy (that is **Unhealthy**), auth failure
 
 **Unreachable**:
 A **Consumer** whose repo its **Forge**'s **gale credential** cannot see, though it still works for the other **Consumers**. gale cannot poll its **Queue**, and it clears on its own once access returns.
-_Avoid_: unhealthy, secrets unavailable, offline
+_Avoid_: unhealthy, secrets unavailable, offline, down (that is **Down**)
+
+**Down**:
+A **Forge** gale cannot get answers from at all, whatever the repo: it does not respond, or it answers only with errors. This is unlike a **gale credential** that the Forge refuses, and unlike a single **Unreachable** **Consumer**. No new **Runs** start for its **Consumers** while it is Down, and it clears on its own once the Forge answers again.
+_Avoid_: unreachable (that is one **Consumer**), offline, outage
 
 **Operator**:
 The person who drives gale through its web app. v1 has exactly one.
