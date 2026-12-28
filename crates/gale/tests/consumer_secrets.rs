@@ -52,7 +52,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 /// Adds `acme/<name>` and waits for its Prepared revision.
 async fn ready(gale: &TestGale, name: &str) {
     let repo = format!("acme/{name}");
-    gale.forge.consumer_repo(&repo);
+    gale.git.consumer_repo(&repo);
     gale.github.repo(&repo);
     let (status, body) = call(
         gale,
@@ -276,7 +276,7 @@ async fn a_consumer_gh_token_is_used_for_its_runs_and_fetches() {
     let gale = TestGale::start_tuned(|_, o| o.admit = true).await;
     ready(&gale, "api").await;
     let own = "gho_consumer-own-token";
-    gale.forge.accept(own);
+    gale.git.accept(own);
     put(&gale, "api", "GH_TOKEN", json!({ "value": own })).await;
     set_dispatch(
         &gale.bin,
@@ -287,12 +287,12 @@ async fn a_consumer_gh_token_is_used_for_its_runs_and_fetches() {
     );
 
     // A fetch: the default branch moves.
-    let tip = gale.forge.push("acme/api", "README.md", "moved");
+    let tip = gale.git.push("acme/api", "README.md", "moved");
     gale.github.set_oid("acme/api", &tip);
     eligible(&gale, "api", 8);
-    let seen_before = gale.forge.seen().len();
+    let seen_before = gale.git.seen().len();
     gale.app.state().poller.poll_now().await;
-    let seen: Vec<String> = gale.forge.seen()[seen_before..].to_vec();
+    let seen: Vec<String> = gale.git.seen()[seen_before..].to_vec();
     assert!(!seen.is_empty(), "no fetch happened");
     assert!(seen.iter().all(|p| p == own), "{seen:?}");
 
@@ -324,7 +324,7 @@ async fn no_consumer_secret_value_or_output_leaks_anywhere() {
     ready(&gale, "api").await;
     ready(&gale, "web").await;
     eligible(&gale, "api", 5);
-    gale.forge.accept(STDOUT);
+    gale.git.accept(STDOUT);
     put(&gale, "api", "GH_TOKEN", printing(STDOUT, "true")).await;
     put(&gale, "api", "ANTHROPIC_API_KEY", json!({ "value": VALUE })).await;
     put(&gale, "web", "GH_TOKEN", printing(FAILING, "exit 1")).await;
@@ -399,13 +399,13 @@ async fn a_failing_own_gh_token_stops_fetches_and_says_so() {
     let gale = TestGale::start().await;
     ready(&gale, "api").await;
     put(&gale, "api", "GH_TOKEN", json!({ "command": "exit 3" })).await;
-    let tip = gale.forge.push("acme/api", "README.md", "moved");
+    let tip = gale.git.push("acme/api", "README.md", "moved");
     gale.github.set_oid("acme/api", &tip);
-    let seen_before = gale.forge.seen().len();
+    let seen_before = gale.git.seen().len();
 
     gale.app.state().poller.poll_now().await;
 
-    assert_eq!(gale.forge.seen().len(), seen_before, "it fetched");
+    assert_eq!(gale.git.seen().len(), seen_before, "it fetched");
     let api = get(&gale, "/api/consumers/api").await;
     assert_eq!(codes(&api)[0], "secrets_unavailable", "{api}");
     let sentence = api["conditions"][0]["sentence"].as_str().unwrap();

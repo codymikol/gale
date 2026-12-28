@@ -118,7 +118,7 @@ async fn without_a_linux_builder_nothing_prepares_and_restoring_it_resumes() {
         o.builder_recheck = Duration::from_millis(100);
     })
     .await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     let c = until(&gale, "api", "a queued Prepare", |c| {
         c["prepare"]["state"] == "queued"
@@ -153,7 +153,7 @@ async fn gale_checks_before_each_prepare() {
     let gale = TestGale::start().await;
     until_status(&gale, "a first check", |_| checks(&gale.bin) > 0).await;
     builder_missing(&gale.bin);
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     until_status(&gale, "No Linux builder", |s| no_linux_builder(s).is_some()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -170,7 +170,7 @@ async fn a_failed_attempt_waiting_to_retry_keeps_its_count_while_the_builder_is_
         hold_build: Some("build-gate".into()),
         ..Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &failing);
+    gale.git.spindrift_repo("acme/api", &failing);
     let gate = gale.bin.join("build-gate");
     std::fs::write(&gate, "").unwrap();
     add(&gale, "acme/api").await;

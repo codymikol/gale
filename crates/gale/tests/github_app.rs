@@ -99,7 +99,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 
 /// Adds `repo` as a Consumer and waits for its Prepared revision.
 async fn add(gale: &TestGale, repo: &str) {
-    gale.forge.consumer_repo(repo);
+    gale.git.consumer_repo(repo);
     gale.github.repo(repo);
     let (status, body) = call(
         gale,
@@ -131,15 +131,15 @@ fn codes(consumer: &Value) -> Vec<String> {
 #[tokio::test]
 async fn polling_uses_each_installation_and_an_owner_with_none_is_unreachable() {
     let (gale, _) = app_gale(|_, _| {}).await;
-    gale.forge.accept_installation_tokens();
+    gale.git.accept_installation_tokens();
     add(&gale, "acme/api").await;
     add(&gale, "other/web").await;
     // The acme Clone came with the installation's token; other has none,
     // so its Clone used the gale-wide GH_TOKEN.
     assert!(
-        gale.forge.seen().iter().any(|p| p.starts_with("ghs_fake-")),
+        gale.git.seen().iter().any(|p| p.starts_with("ghs_fake-")),
         "{:?}",
-        gale.forge.seen()
+        gale.git.seen()
     );
 
     gale.github.clear_queries();
@@ -164,7 +164,7 @@ async fn polling_uses_each_installation_and_an_owner_with_none_is_unreachable() 
 #[tokio::test]
 async fn neither_the_private_key_nor_an_installation_token_leaks() {
     let (gale, installation) = app_gale(|_, _| {}).await;
-    gale.forge.accept_installation_tokens();
+    gale.git.accept_installation_tokens();
     add(&gale, "acme/api").await;
     gale.app.state().poller.poll_now().await;
     // The key again, from a Command this time.
@@ -274,7 +274,7 @@ async fn refresh_finds_a_new_installation_and_clears_unreachable() {
     gale.github.install("acme");
     use_app(&gale).await;
     ok(&gale, "POST", "/api/credential/refresh", None).await;
-    gale.forge.accept_installation_tokens();
+    gale.git.accept_installation_tokens();
     add(&gale, "other/web").await;
     gale.app.state().poller.poll_now().await;
     assert_eq!(
@@ -322,7 +322,7 @@ async fn an_app_backed_run_pushes_with_the_installation_token_and_a_re_minted_re
         o.remint_after = Duration::ZERO;
     })
     .await;
-    gale.forge.accept_installation_tokens();
+    gale.git.accept_installation_tokens();
     add(&gale, "acme/api").await;
     set_dispatch(
         &gale.bin,

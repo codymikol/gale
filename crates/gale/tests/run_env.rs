@@ -38,7 +38,7 @@ async fn knobs_and_cmd_names_in_gales_environment_are_unset_for_spindrift() {
         std::env::set_var("GH_TOKEN_CMD", "echo nope");
     }
     let gale = TestGale::start_tuned(|_, options| options.admit = true).await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     gale.github.repo("acme/api");
     let res = gale
         .send_authed(request_json(

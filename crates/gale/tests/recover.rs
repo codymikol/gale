@@ -50,7 +50,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 /// A gale with `acme/api` Prepared.
 async fn ready() -> TestGale {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     gale.github.repo("acme/api");
     let res = gale
         .send_authed(request_json(

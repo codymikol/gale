@@ -28,7 +28,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 #[tokio::test]
 async fn runs_can_be_listed_for_one_issue() {
     let gale = TestGale::start_tuned(|_, options| options.admit = true).await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     gale.github.repo("acme/api");
     let res = gale
         .send_authed(request_json(

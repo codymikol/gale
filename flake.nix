@@ -61,7 +61,7 @@
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite ];
             # The web app's JavaScript tests run under Node (tests/web_js.rs);
-            # the Consumer tests clone from a fake forge with git.
+            # the Consumer tests clone from a fake git host with git.
             nativeCheckInputs = [
               pkgs.nodejs
               pkgs.git

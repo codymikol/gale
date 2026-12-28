@@ -74,11 +74,11 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 
 async fn ready(gale: &TestGale, name: &str) {
     let repo = format!("acme/{name}");
-    gale.forge.consumer_repo(&repo);
+    gale.git.consumer_repo(&repo);
     added(gale, name).await;
 }
 
-/// Adds the Consumer whose forge repo already exists and waits for Prepare.
+/// Adds the Consumer whose repo already exists on the git host and waits for Prepare.
 async fn added(gale: &TestGale, name: &str) {
     let repo = format!("acme/{name}");
     gale.github.repo(&repo);
@@ -843,7 +843,7 @@ async fn an_off_route_issue_is_unflagged_even_when_resolving_fails() {
         run_input: Some(doc.to_string()),
         ..support::nix::Spindrift::default()
     };
-    gale.forge.spindrift_repo("acme/api", &spindrift);
+    gale.git.spindrift_repo("acme/api", &spindrift);
     added(&gale, "api").await;
     set_dispatch(&gale.bin, FAILS);
     for n in [31, 40] {

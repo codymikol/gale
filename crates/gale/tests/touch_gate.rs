@@ -38,7 +38,7 @@ async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) ->
 /// Adds `acme/api`, waits for it to be Prepared, and leaves room for many
 /// Runs.
 async fn ready(gale: &TestGale) {
-    gale.forge.spindrift_repo("acme/api", &Default::default());
+    gale.git.spindrift_repo("acme/api", &Default::default());
     gale.github.repo("acme/api");
     let res = gale
         .send_authed(request_json(

@@ -48,7 +48,7 @@ async fn ready(gale: &TestGale, name: &str) {
 
 async fn ready_with(gale: &TestGale, name: &str, spindrift: &Spindrift) {
     let repo = format!("acme/{name}");
-    gale.forge.spindrift_repo(&repo, spindrift);
+    gale.git.spindrift_repo(&repo, spindrift);
     gale.github.repo(&repo);
     let res = gale
         .send_authed(request_json(

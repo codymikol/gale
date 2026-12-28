@@ -58,7 +58,7 @@ async fn activity(gale: &TestGale, consumer: &str) -> Vec<Value> {
 #[tokio::test]
 async fn adding_a_repo_with_a_root_consumer_flake_clones_it() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
 
     let (status, consumer) = add(&gale, "acme/api").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{consumer}");
@@ -82,34 +82,31 @@ async fn adding_a_repo_with_a_root_consumer_flake_clones_it() {
 #[tokio::test]
 async fn the_forge_credential_authenticates_the_clone_but_is_never_written_down() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
 
     add(&gale, "acme/api").await;
     let consumer = settled(&gale, "api").await;
     assert_eq!(consumer["clone"]["state"], "cloned", "{consumer}");
 
     assert!(
-        gale.forge
-            .seen()
-            .iter()
-            .any(|p| p == support::github::TOKEN),
+        gale.git.seen().iter().any(|p| p == support::github::TOKEN),
         "git sent the gale-wide GH_TOKEN"
     );
     let dir = clone_dir(&gale, "api");
     let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
     assert!(!config.contains(support::github::TOKEN), "{config}");
     assert!(
-        config.contains(&format!("url = {}/acme/api.git", gale.forge.url)),
+        config.contains(&format!("url = {}/acme/api.git", gale.git.url)),
         "{config}"
     );
     gale.assert_never_leaked(&[support::github::TOKEN]).await;
 }
 
 #[tokio::test]
-async fn a_clone_the_forge_refuses_fails_the_add_and_leaves_no_clone() {
+async fn a_clone_the_git_host_refuses_fails_the_add_and_leaves_no_clone() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
-    gale.forge.reject(support::github::TOKEN);
+    gale.git.consumer_repo("acme/api");
+    gale.git.reject(support::github::TOKEN);
 
     add(&gale, "acme/api").await;
     let consumer = settled(&gale, "api").await;
@@ -121,9 +118,9 @@ async fn a_clone_the_forge_refuses_fails_the_add_and_leaves_no_clone() {
 #[tokio::test]
 async fn adding_a_repo_with_no_root_flake_fails_with_that_reason_and_leaves_no_clone() {
     let gale = TestGale::start().await;
-    gale.forge.repo(
+    gale.git.repo(
         "acme/web",
-        &[("nix/flake.nix", support::forge::CONSUMER_FLAKE)],
+        &[("nix/flake.nix", support::git::CONSUMER_FLAKE)],
     );
 
     let (status, _) = add(&gale, "acme/web").await;
@@ -141,7 +138,7 @@ async fn adding_a_repo_with_no_root_flake_fails_with_that_reason_and_leaves_no_c
 #[tokio::test]
 async fn a_root_flake_that_does_not_use_spindrift_fails_the_add() {
     let gale = TestGale::start().await;
-    gale.forge
+    gale.git
         .repo("acme/lib", &[("flake.nix", "{ outputs = _: { }; }\n")]);
 
     add(&gale, "acme/lib").await;
@@ -167,8 +164,8 @@ async fn a_bad_repo_is_refused() {
 #[tokio::test]
 async fn adding_the_same_repo_twice_conflicts_and_a_name_clash_takes_the_owner() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
-    gale.forge.consumer_repo("other/api");
+    gale.git.consumer_repo("acme/api");
+    gale.git.consumer_repo("other/api");
 
     add(&gale, "acme/api").await;
     let (status, body) = add(&gale, "acme/api").await;
@@ -194,7 +191,7 @@ async fn adding_the_same_repo_twice_conflicts_and_a_name_clash_takes_the_owner()
 #[tokio::test]
 async fn removing_deletes_the_clone_and_keeps_the_actions() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     settled(&gale, "api").await;
     assert!(clone_dir(&gale, "api").exists());
@@ -230,7 +227,7 @@ async fn removing_deletes_the_clone_and_keeps_the_actions() {
 #[tokio::test]
 async fn removing_a_consumer_mid_clone_leaves_nothing_behind() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     let res = gale
         .send_authed(request("DELETE", "/api/consumers/api"))
@@ -253,7 +250,7 @@ async fn removing_an_unknown_consumer_is_not_found() {
 #[tokio::test]
 async fn the_cap_can_be_set_and_cleared() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     let patch = |body: Value| request_json("PATCH", "/api/consumers/api", body);
 
@@ -278,7 +275,7 @@ async fn the_cap_can_be_set_and_cleared() {
 #[tokio::test]
 async fn a_clone_cut_short_by_a_restart_starts_again() {
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     settled(&gale, "api").await;
     // As a crash mid-clone leaves it: still cloning, with a partial Clone.
@@ -299,7 +296,7 @@ async fn the_state_stream_carries_consumers_and_forgets_removed_ones() {
     use gale::events::Item;
 
     let gale = TestGale::start().await;
-    gale.forge.consumer_repo("acme/api");
+    gale.git.consumer_repo("acme/api");
     add(&gale, "acme/api").await;
     settled(&gale, "api").await;
     let events = gale.app.state().events.clone();

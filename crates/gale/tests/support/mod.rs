@@ -17,13 +17,13 @@ use gale::app::{App, Options};
 use gale::capacity::{FixedProbe, GIB, Measurement, MemoryProbe, Runtime};
 use gale::config::Config;
 
-pub mod forge;
+pub mod git;
 pub mod github;
 pub mod leaks;
 pub mod nix;
 pub mod sse;
 
-use forge::FakeForge;
+use git::FakeGitHost;
 use github::FakeGitHub;
 
 pub const PORT: u16 = 7314;
@@ -36,8 +36,8 @@ pub struct TestGale {
     pub responses: leaks::Responses,
     /// The GitHub this gale talks to.
     pub github: FakeGitHub,
-    /// The git forge Clones come from, in place of `https://github.com`.
-    pub forge: FakeForge,
+    /// The git host Clones come from, in place of `https://github.com`.
+    pub git: FakeGitHost,
     /// Searched first for Commands; holds a fake `gh` (see
     /// [`github::fake_gh`]) whose `gh auth token` prints [`github::TOKEN`],
     /// and a fake `nix` (see [`nix`]).
@@ -62,7 +62,7 @@ impl TestGale {
             data_dir,
             leaks::Responses::default(),
             FakeGitHub::start().await,
-            FakeForge::start().await,
+            FakeGitHost::start().await,
             podman_32_gib(),
         )
         .await
@@ -78,7 +78,7 @@ impl TestGale {
             data_dir,
             leaks::Responses::default(),
             FakeGitHub::start().await,
-            FakeForge::start().await,
+            FakeGitHost::start().await,
             podman_32_gib(),
             tune,
         )
@@ -93,7 +93,7 @@ impl TestGale {
             data_dir,
             leaks::Responses::default(),
             FakeGitHub::start().await,
-            FakeForge::start().await,
+            FakeGitHost::start().await,
             probe,
         )
         .await
@@ -116,11 +116,11 @@ impl TestGale {
             data_dir,
             responses,
             github,
-            forge,
+            git,
             ..
         } = self;
         drop(app);
-        TestGale::start_on_tuned(data_dir, responses, github, forge, podman_32_gib(), tune).await
+        TestGale::start_on_tuned(data_dir, responses, github, git, podman_32_gib(), tune).await
     }
 
     /// [`TestGale::restart`], calling `while_down` with gale's data dir
@@ -132,30 +132,30 @@ impl TestGale {
             data_dir,
             responses,
             github,
-            forge,
+            git,
             ..
         } = self;
         let root = app.data_dir().root().to_owned();
         drop(app);
         while_down(&root).await;
-        TestGale::start_on(data_dir, responses, github, forge, podman_32_gib()).await
+        TestGale::start_on(data_dir, responses, github, git, podman_32_gib()).await
     }
 
     async fn start_on(
         data_dir: tempfile::TempDir,
         responses: leaks::Responses,
         github: FakeGitHub,
-        forge: FakeForge,
+        git: FakeGitHost,
         probe: Arc<dyn MemoryProbe>,
     ) -> TestGale {
-        TestGale::start_on_tuned(data_dir, responses, github, forge, probe, |_, _| {}).await
+        TestGale::start_on_tuned(data_dir, responses, github, git, probe, |_, _| {}).await
     }
 
     async fn start_on_tuned(
         data_dir: tempfile::TempDir,
         responses: leaks::Responses,
         github: FakeGitHub,
-        forge: FakeForge,
+        git: FakeGitHost,
         probe: Arc<dyn MemoryProbe>,
         tune: impl FnOnce(&std::path::Path, &mut Options),
     ) -> TestGale {
@@ -167,7 +167,7 @@ impl TestGale {
             probe,
             github_api: github.url.clone(),
             command_path_prefix: Some(bin.clone()),
-            git_url: forge.url.clone(),
+            git_url: git.url.clone(),
             prepare_backoff: std::time::Duration::from_millis(20),
             poll_every: None,
             observe_every: std::time::Duration::from_millis(20),
@@ -191,7 +191,7 @@ impl TestGale {
             data_dir,
             responses,
             github,
-            forge,
+            git,
             bin,
         }
     }
