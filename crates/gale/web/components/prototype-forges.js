@@ -264,6 +264,44 @@ class ProtoSecrets extends GaleElement {
 customElements.define('proto-secrets', ProtoSecrets);
 TAB_ELEMENTS.secrets = 'proto-secrets';
 
+// ------------------------------------------------- shared: Add Consumer
+
+// Every variant: a Forge picker plus owner/name (gale#80). Only C adds the
+// Forge inline; A and B send you to their own Add Forge.
+const ADD_FORGE_HREF = { A: '#settings=add-forge', B: '#settings=forges' };
+
+customElements.define('proto-add-consumer', class extends GaleElement {
+  static styles = sheet(`${sharedStyles}
+    h2 { font: 700 22px/1.2 var(--display); letter-spacing: -.03em; margin: 0 0 6px; }
+    .forges { display: flex; gap: 6px; flex-wrap: wrap; }
+    .forges label { border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+    .forges label:has(input:checked) { border-color: var(--ink); background: var(--sel); }
+    .forges input { position: absolute; opacity: 0; pointer-events: none; }
+    .newforge { border: 1px dashed var(--line); border-radius: 10px; padding: 14px; }
+  `);
+  #forge = 'github';
+  render() {
+    const opts = [...FORGES.map((f) => [f.name, f]), ['__new', null]];
+    this.shadowRoot.innerHTML = `<h2>Add Consumer</h2>
+      <p class="muted">A repo with a spindrift Consumer flake at its root, on GitHub or a Forgejo instance.</p>
+      <form novalidate style="margin-top:18px">
+        <div class="field" style="display:grid;gap:6px"><strong>Forge</strong><div class="forges">${opts.map(([n, f]) => `<label>
+          <input type="radio" name="forge" value="${n}" ${n === this.#forge ? 'checked' : ''}>
+          ${f ? `<span class="mark ${HEALTH[f.health].mark}"></span>${esc(n)}` : '+ New Forgejo instance…'}</label>`).join('')}</div>
+      ${this.#forge === '__new' && variant !== 'C' ? `<p class="hint" style="margin:0">Add the instance first: <a href="${ADD_FORGE_HREF[variant]}">Add Forge</a>, then come back here.</p>` : ''}</div>
+        ${this.#forge === '__new' && variant === 'C' ? `<div class="newforge">${addForgeForm({ compact: true }).replace(/<form[^>]*>|<\/form>/g, '').replace('Add Forge</button>', 'Add Forge</button>')}</div>` : ''}
+        <label class="field">Repo<input type="text" placeholder="owner/name, or paste its URL" autocomplete="off" spellcheck="false">
+          <span class="hint">A pasted https URL picks its Forge by base URL.</span></label>
+        <div class="row"><button type="submit" class="primary">Add Consumer</button></div>
+      </form>`;
+    for (const r of this.shadowRoot.querySelectorAll('input[name="forge"]')) {
+      r.addEventListener('change', () => { this.#forge = r.value; this.render(); });
+    }
+    this.shadowRoot.querySelector('form').addEventListener('submit', (e) => e.preventDefault());
+  }
+});
+PANELS.add = () => document.createElement('proto-add-consumer');
+
 // ------------------------------------------------- A: one tab per Forge
 
 function installA() {
@@ -388,37 +426,6 @@ function installC() {
     return el;
   };
 
-  // Add Consumer gets a Forge picker with "New Forgejo instance…".
-  customElements.define('proto-add-consumer', class extends GaleElement {
-    static styles = sheet(`${sharedStyles}
-      h2 { font: 700 22px/1.2 var(--display); letter-spacing: -.03em; margin: 0 0 6px; }
-      .forges { display: flex; gap: 6px; flex-wrap: wrap; }
-      .forges label { border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
-      .forges label:has(input:checked) { border-color: var(--ink); background: var(--sel); }
-      .forges input { position: absolute; opacity: 0; pointer-events: none; }
-      .newforge { border: 1px dashed var(--line); border-radius: 10px; padding: 14px; }
-    `);
-    #forge = 'github';
-    render() {
-      const opts = [...FORGES.map((f) => [f.name, f]), ['__new', null]];
-      this.shadowRoot.innerHTML = `<h2>Add Consumer</h2>
-        <p class="muted">A repo with a spindrift Consumer flake at its root, on GitHub or a Forgejo instance.</p>
-        <form novalidate style="margin-top:18px">
-          <div class="field" style="display:grid;gap:6px"><strong>Forge</strong><div class="forges">${opts.map(([n, f]) => `<label>
-            <input type="radio" name="forge" value="${n}" ${n === this.#forge ? 'checked' : ''}>
-            ${f ? `<span class="mark ${HEALTH[f.health].mark}"></span>${esc(n)}` : '+ New Forgejo instance…'}</label>`).join('')}</div></div>
-          ${this.#forge === '__new' ? `<div class="newforge">${addForgeForm({ compact: true }).replace(/<form[^>]*>|<\/form>/g, '').replace('Add Forge</button>', 'Add Forge</button>')}</div>` : ''}
-          <label class="field">Repo<input type="text" placeholder="owner/name, or paste its URL" autocomplete="off" spellcheck="false">
-            <span class="hint">A pasted https URL picks its Forge by base URL.</span></label>
-          <div class="row"><button type="submit" class="primary">Add Consumer</button></div>
-        </form>`;
-      for (const r of this.shadowRoot.querySelectorAll('input[name="forge"]')) {
-        r.addEventListener('change', () => { this.#forge = r.value; this.render(); });
-      }
-      this.shadowRoot.querySelector('form').addEventListener('submit', (e) => e.preventDefault());
-    }
-  });
-  PANELS.add = () => document.createElement('proto-add-consumer');
 
   // The header strip, injected next to the capacity meter.
   customElements.define('proto-forge-strip', class extends GaleElement {
