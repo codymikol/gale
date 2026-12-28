@@ -1,5 +1,7 @@
 # One gale credential, either a token or a GitHub App that also serves Runs
 
+Amended by ADR 0013: one gale credential per Forge, and forge-token Secrets scoped to their Forge.
+
 gale holds one **gale credential** for GitHub, which is one of two kinds:
 
 - **Token:** a personal token (a classic PAT, or `gh auth token`), given as a Command or a Value.
