@@ -275,3 +275,24 @@ pub async fn body_json(res: Response<Body>) -> serde_json::Value {
 pub async fn body_text(res: Response<Body>) -> String {
     String::from_utf8(body_bytes(res).await).unwrap()
 }
+
+/// Sends an authorised request and returns its status and JSON body, `Null`
+/// when the body is not JSON.
+pub async fn call(
+    gale: &TestGale,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let req = match body {
+        Some(b) => request_json(method, uri, b),
+        None => request(method, uri),
+    };
+    let res = gale.send_authed(req).await;
+    let status = res.status();
+    let bytes = body_bytes(res).await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}

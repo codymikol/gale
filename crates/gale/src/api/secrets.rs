@@ -1,4 +1,4 @@
-//! Gale-wide and per-Consumer Secrets (R-SEC-1, R-SEC-4):
+//! Gale-wide, per-Forge and per-Consumer Secrets (R-SEC-1, R-SEC-4):
 //!
 //! ```text
 //! GET    /api/secrets                   the gale-wide snapshot
@@ -9,6 +9,8 @@
 //!
 //! GET|PUT|DELETE|POST /api/consumers/{name}/secrets[/{secret}[/test|/refresh]]
 //!                                       the same, for a Consumer's own entries
+//! GET|PUT|DELETE|POST /api/forges/{forge}/secrets[/{secret}[/test|/refresh]]
+//!                                       the same, for a Forge's token
 //! ```
 //!
 //! Every response is an [`Entry`] or a [`Snapshot`]: never a value, never a
@@ -22,6 +24,8 @@ use axum::routing::{get, post, put};
 use axum::{Extension, Router};
 use serde::Deserialize;
 
+use super::forges;
+
 use crate::actor::Actor;
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -33,6 +37,16 @@ pub fn router() -> Router<AppState> {
         .route("/secrets/{secret}", put(set).delete(delete))
         .route("/secrets/{secret}/test", post(test))
         .route("/secrets/{secret}/refresh", post(refresh))
+        .route("/forges/{forge}/secrets", get(forge_list))
+        .route(
+            "/forges/{forge}/secrets/{secret}",
+            put(forge_set).delete(forge_delete),
+        )
+        .route("/forges/{forge}/secrets/{secret}/test", post(forge_test))
+        .route(
+            "/forges/{forge}/secrets/{secret}/refresh",
+            post(forge_refresh),
+        )
         .route("/consumers/{name}/secrets", get(consumer_list))
         .route(
             "/consumers/{name}/secrets/{secret}",
@@ -54,6 +68,7 @@ impl From<SecretsError> for ApiError {
             SecretsError::NotFound => {
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such Secret.")
             }
+            SecretsError::Refused(why) => ApiError::new(StatusCode::BAD_REQUEST, "refused", why),
             other => ApiError::internal(other),
         }
     }
@@ -90,30 +105,40 @@ pub(crate) fn parse_body(body: &[u8]) -> Result<NewSecret, ApiError> {
     }
 }
 
-/// The scope a request names: gale-wide, or an existing Consumer's own.
-async fn scope(state: &AppState, consumer: Option<String>) -> Result<Scope, ApiError> {
-    match consumer {
-        None => Ok(Scope::Gale),
-        Some(name) => {
+/// The tier a request's path names.
+enum Tier {
+    Gale,
+    Forge(String),
+    Consumer(String),
+}
+
+async fn scope(state: &AppState, tier: Tier) -> Result<Scope, ApiError> {
+    match tier {
+        Tier::Gale => Ok(Scope::Gale),
+        Tier::Forge(name) => {
+            forges::known(&name)?;
+            Ok(Scope::Forge(name))
+        }
+        Tier::Consumer(name) => {
             state.consumers.get(&name).await?;
             Ok(Scope::Consumer(name))
         }
     }
 }
 
-async fn list_in(state: AppState, consumer: Option<String>) -> Result<Json<Snapshot>, ApiError> {
-    let scope = scope(&state, consumer).await?;
+async fn list_in(state: AppState, tier: Tier) -> Result<Json<Snapshot>, ApiError> {
+    let scope = scope(&state, tier).await?;
     Ok(Json(state.secrets.snapshot(&scope).await?))
 }
 
 async fn set_in(
     state: AppState,
     actor: Actor,
-    consumer: Option<String>,
+    tier: Tier,
     secret: String,
     body: Bytes,
 ) -> Result<Json<Entry>, ApiError> {
-    let scope = scope(&state, consumer).await?;
+    let scope = scope(&state, tier).await?;
     let name = name(&secret)?;
     let new = parse_body(&body)?;
     let entry = state.secrets.set(&scope, &name, new, actor).await?;
@@ -125,10 +150,10 @@ async fn set_in(
 async fn delete_in(
     state: AppState,
     actor: Actor,
-    consumer: Option<String>,
+    tier: Tier,
     secret: String,
 ) -> Result<StatusCode, ApiError> {
-    let scope = scope(&state, consumer).await?;
+    let scope = scope(&state, tier).await?;
     let name = name(&secret)?;
     state.secrets.delete(&scope, &name, actor).await?;
     state.admission.kick();
@@ -138,11 +163,11 @@ async fn delete_in(
 async fn check_in(
     state: AppState,
     actor: Actor,
-    consumer: Option<String>,
+    tier: Tier,
     secret: String,
     refresh: bool,
 ) -> Result<Json<Entry>, ApiError> {
-    let scope = scope(&state, consumer).await?;
+    let scope = scope(&state, tier).await?;
     let name = name(&secret)?;
     let entry = if refresh {
         state.secrets.refresh(&scope, &name, actor).await?
@@ -154,7 +179,7 @@ async fn check_in(
 }
 
 async fn list(State(state): State<AppState>) -> Result<Json<Snapshot>, ApiError> {
-    list_in(state, None).await
+    list_in(state, Tier::Gale).await
 }
 
 async fn set(
@@ -163,7 +188,7 @@ async fn set(
     Path(secret): Path<String>,
     body: Bytes,
 ) -> Result<Json<Entry>, ApiError> {
-    set_in(state, actor, None, secret, body).await
+    set_in(state, actor, Tier::Gale, secret, body).await
 }
 
 async fn delete(
@@ -171,7 +196,7 @@ async fn delete(
     Extension(actor): Extension<Actor>,
     Path(secret): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    delete_in(state, actor, None, secret).await
+    delete_in(state, actor, Tier::Gale, secret).await
 }
 
 async fn test(
@@ -179,7 +204,7 @@ async fn test(
     Extension(actor): Extension<Actor>,
     Path(secret): Path<String>,
 ) -> Result<Json<Entry>, ApiError> {
-    check_in(state, actor, None, secret, false).await
+    check_in(state, actor, Tier::Gale, secret, false).await
 }
 
 async fn refresh(
@@ -187,14 +212,14 @@ async fn refresh(
     Extension(actor): Extension<Actor>,
     Path(secret): Path<String>,
 ) -> Result<Json<Entry>, ApiError> {
-    check_in(state, actor, None, secret, true).await
+    check_in(state, actor, Tier::Gale, secret, true).await
 }
 
 async fn consumer_list(
     State(state): State<AppState>,
     Path(consumer): Path<String>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    list_in(state, Some(consumer)).await
+    list_in(state, Tier::Consumer(consumer)).await
 }
 
 async fn consumer_set(
@@ -203,7 +228,7 @@ async fn consumer_set(
     Path((consumer, secret)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Json<Entry>, ApiError> {
-    set_in(state, actor, Some(consumer), secret, body).await
+    set_in(state, actor, Tier::Consumer(consumer), secret, body).await
 }
 
 async fn consumer_delete(
@@ -211,7 +236,7 @@ async fn consumer_delete(
     Extension(actor): Extension<Actor>,
     Path((consumer, secret)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    delete_in(state, actor, Some(consumer), secret).await
+    delete_in(state, actor, Tier::Consumer(consumer), secret).await
 }
 
 async fn consumer_test(
@@ -219,7 +244,7 @@ async fn consumer_test(
     Extension(actor): Extension<Actor>,
     Path((consumer, secret)): Path<(String, String)>,
 ) -> Result<Json<Entry>, ApiError> {
-    check_in(state, actor, Some(consumer), secret, false).await
+    check_in(state, actor, Tier::Consumer(consumer), secret, false).await
 }
 
 async fn consumer_refresh(
@@ -227,5 +252,45 @@ async fn consumer_refresh(
     Extension(actor): Extension<Actor>,
     Path((consumer, secret)): Path<(String, String)>,
 ) -> Result<Json<Entry>, ApiError> {
-    check_in(state, actor, Some(consumer), secret, true).await
+    check_in(state, actor, Tier::Consumer(consumer), secret, true).await
+}
+
+async fn forge_list(
+    State(state): State<AppState>,
+    Path(forge): Path<String>,
+) -> Result<Json<Snapshot>, ApiError> {
+    list_in(state, Tier::Forge(forge)).await
+}
+
+async fn forge_set(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path((forge, secret)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Entry>, ApiError> {
+    set_in(state, actor, Tier::Forge(forge), secret, body).await
+}
+
+async fn forge_delete(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path((forge, secret)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    delete_in(state, actor, Tier::Forge(forge), secret).await
+}
+
+async fn forge_test(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path((forge, secret)): Path<(String, String)>,
+) -> Result<Json<Entry>, ApiError> {
+    check_in(state, actor, Tier::Forge(forge), secret, false).await
+}
+
+async fn forge_refresh(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path((forge, secret)): Path<(String, String)>,
+) -> Result<Json<Entry>, ApiError> {
+    check_in(state, actor, Tier::Forge(forge), secret, true).await
 }

@@ -1,7 +1,8 @@
 //! **Secrets** (R-SEC-1 to R-SEC-4, ADR 0005).
 //!
 //! A Secret is a spindrift secret name (`GH_TOKEN`, `ANTHROPIC_API_KEY`…)
-//! set for a [`Scope`]: gale-wide, or for one Consumer, whose entry wins. Each entry is
+//! set for a [`Scope`]: gale-wide, for one Forge (its token name only), or
+//! for one Consumer, whose entry wins. Each entry is
 //! a **Command**, stored in SQLite with the rest of the config, or a
 //! **Value**, kept only in a `0600` file under `<data-dir>/secrets/`.
 //!
@@ -30,26 +31,47 @@ use serde::Serialize;
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::events::{Events, Kind};
+use crate::spindrift::FORGE_SECRET;
 use crate::store::{Store, StoreError};
 
 /// How long a Command may run before gale gives up on it.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The one Forge so far.
+pub const GITHUB_FORGE: &str = "github";
+
+/// "the GitHub Forge's", or "the codeberg Forge's" for any other.
+pub(crate) fn forge_possessive(name: &str) -> String {
+    let name = if name == GITHUB_FORGE { "GitHub" } else { name };
+    format!("the {name} Forge's")
+}
+
+const FORGEJO_SECRET: &str = "FORGEJO_TOKEN";
 
 /// Whose Secrets these are.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Scope {
     /// The gale-wide entries.
     Gale,
-    /// One Consumer's own entries, which win over the gale-wide ones.
+    /// One Forge's entries: only its token name.
+    Forge(String),
+    /// One Consumer's own entries, which win over all others.
     Consumer(String),
 }
 
 impl Scope {
+    /// The built-in GitHub Forge.
+    pub fn github() -> Scope {
+        Scope::Forge(GITHUB_FORGE.to_owned())
+    }
+
     /// The scope's key: in SQLite, as the `secrets` snapshot's `scope`, and
-    /// as its key on the state stream. `gale`, or `consumer:<name>`.
+    /// as its key on the state stream. `gale`, `forge:<name>` or
+    /// `consumer:<name>`.
     pub fn key(&self) -> String {
         match self {
             Scope::Gale => "gale".to_owned(),
+            Scope::Forge(name) => format!("forge:{name}"),
             Scope::Consumer(name) => format!("consumer:{name}"),
         }
     }
@@ -58,6 +80,7 @@ impl Scope {
     fn dir(&self, root: &Path) -> PathBuf {
         match self {
             Scope::Gale => root.join("gale"),
+            Scope::Forge(name) => root.join("forges").join(name),
             Scope::Consumer(name) => root.join("consumers").join(name),
         }
     }
@@ -66,13 +89,14 @@ impl Scope {
     fn phrase(&self) -> String {
         match self {
             Scope::Gale => "the gale-wide Secret".to_owned(),
+            Scope::Forge(name) => format!("{} Secret", forge_possessive(name)),
             Scope::Consumer(name) => format!("{name}'s Secret"),
         }
     }
 
     fn consumer(&self) -> Option<String> {
         match self {
-            Scope::Gale => None,
+            Scope::Gale | Scope::Forge(_) => None,
             Scope::Consumer(name) => Some(name.clone()),
         }
     }
@@ -187,6 +211,9 @@ pub struct Entry {
     /// Why it failed, when `status` is `failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Failure>,
+    /// Set on a gale-wide forge token, which only Remove works on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_used: Option<&'static str>,
 }
 
 /// The `secrets` snapshot of one scope (R-API-1), and `GET /api/secrets`.
@@ -209,6 +236,8 @@ pub struct Resolved {
 pub enum SecretsError {
     #[error("no such Secret")]
     NotFound,
+    #[error("{0}")]
+    Refused(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("could not write a Value file: {0}")]
@@ -263,10 +292,12 @@ impl Secrets {
         }
     }
 
-    /// Publishes the snapshot of every scope that has one: the gale-wide
-    /// one always, even when empty, and each Consumer's with entries.
+    /// Publishes the snapshot of every scope that has one: the gale-wide and
+    /// GitHub Forge ones always, even when empty, and each Consumer's with
+    /// entries.
     pub async fn publish_all(&self) -> Result<(), SecretsError> {
         self.publish(&Scope::Gale).await?;
+        self.publish(&Scope::github()).await?;
         let keys: Vec<String> = self
             .store
             .call(|conn| {
@@ -284,11 +315,16 @@ impl Secrets {
     }
 
     /// The Consumer's value of `name` (R-SEC-1): its own entry when it has
-    /// one, which wins even when it fails, else the gale-wide entry.
-    /// `Err(SecretsError::NotFound)` when neither exists.
+    /// one, which wins even when it fails, else the GitHub Forge's, else the
+    /// gale-wide entry, which never serves a forge token.
+    /// `Err(SecretsError::NotFound)` when there is none.
     pub async fn resolve_for(&self, consumer: &str, name: &Name) -> Result<Resolved, SecretsError> {
         let own = Scope::Consumer(consumer.to_owned());
-        for scope in [own, Scope::Gale] {
+        let gale = (!is_forge_token(name)).then_some(Scope::Gale);
+        for scope in [Some(own), Some(Scope::github()), gale]
+            .into_iter()
+            .flatten()
+        {
             match self.resolve(&scope, name).await {
                 Ok(value) => return Ok(Resolved { scope, value }),
                 Err(SecretsError::NotFound) => continue,
@@ -352,6 +388,8 @@ impl Secrets {
                     } else {
                         EntryKind::Value
                     },
+                    not_used: (*scope == Scope::Gale && is_forge_token(&name))
+                        .then_some("Not used: a forge token lives on its Forge"),
                     name,
                     command,
                     value_set_at: set_at,
@@ -384,6 +422,9 @@ impl Secrets {
         new: NewSecret,
         actor: Actor,
     ) -> Result<Entry, SecretsError> {
+        if let Some(why) = refusal(scope, name) {
+            return Err(SecretsError::Refused(why));
+        }
         let _writing = self.writing.lock().await;
         let existed = self.stored(scope, name).await?.is_some();
         let file = self.value_path(scope, name);
@@ -521,6 +562,13 @@ impl Secrets {
         what: &str,
         verb: &str,
     ) -> Result<Entry, SecretsError> {
+        if let Some(why) = refusal(scope, name) {
+            // A gale-wide forge token can only be a leftover: with none, there is nothing to refuse.
+            if *scope == Scope::Gale && self.stored(scope, name).await?.is_none() {
+                return Err(SecretsError::NotFound);
+            }
+            return Err(SecretsError::Refused(why));
+        }
         self.forget(scope, name);
         let outcome = match self.resolve(scope, name).await? {
             Ok(_) => "ok".to_owned(),
@@ -672,6 +720,23 @@ impl Secrets {
     }
 }
 
+fn is_forge_token(name: &Name) -> bool {
+    [FORGE_SECRET, FORGEJO_SECRET].contains(&name.as_str())
+}
+
+/// Why `scope` may not hold an entry called `name` (R-SEC-1).
+fn refusal(scope: &Scope, name: &Name) -> Option<String> {
+    match scope {
+        Scope::Forge(_) if name.as_str() != FORGE_SECRET => Some(format!(
+            "The GitHub Forge holds only {FORGE_SECRET}, not {name}."
+        )),
+        Scope::Gale if is_forge_token(name) => Some(format!(
+            "{name} is a forge token: it lives on its Forge, not gale-wide."
+        )),
+        _ => None,
+    }
+}
+
 /// The store's clock, so timestamps match the Actions' format.
 pub(crate) async fn now(store: &Store) -> Result<String, StoreError> {
     store
@@ -792,4 +857,17 @@ async fn kill_group(pgid: u32) {
         .stderr(Stdio::null())
         .status()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forge_scope_is_phrased_with_its_name() {
+        let phrase = |name: &str| Scope::Forge(name.to_owned()).phrase();
+
+        assert_eq!(phrase("codeberg"), "the codeberg Forge's Secret");
+        assert_eq!(phrase(GITHUB_FORGE), "the GitHub Forge's Secret");
+    }
 }

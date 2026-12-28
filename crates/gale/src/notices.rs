@@ -534,7 +534,7 @@ fn status_triggers(data: &Value, now: i64) -> Vec<Trigger> {
             .is_some_and(|r| r.contains("rejected"))
     {
         out.push(Trigger {
-            key: "credential:rejected".into(),
+            key: "forge:github:credential:rejected".into(),
             subject: "settings=github".into(),
             text: format!(
                 "The gale credential stopped working: {}",
@@ -657,7 +657,10 @@ mod tests {
         let rejected = json!({"credential": {
             "status": "failed", "reason": "GitHub rejected the token (401)"
         }, "hosts": []});
-        assert_eq!(keys(Kind::Status, "", rejected, 0), ["credential:rejected"]);
+        assert_eq!(
+            keys(Kind::Status, "", rejected, 0),
+            ["forge:github:credential:rejected"]
+        );
         let missing = json!({"credential": {"status": "failed", "reason": "exit 1"}, "hosts": []});
         assert_eq!(keys(Kind::Status, "", missing, 0), Vec::<String>::new());
     }

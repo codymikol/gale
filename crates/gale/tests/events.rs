@@ -252,7 +252,7 @@ async fn an_id_from_before_a_restart_gets_reset() {
     // `secrets` (the Linux builder check finishing), so it is not always
     // first.
     let mut seen = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..3 {
         seen.push(stream.next_event().await.event.unwrap_or_default());
     }
     assert!(seen.iter().any(|e| e == "status"), "{seen:?}");

@@ -68,10 +68,10 @@ impl Runs {
 
     /// The Run's Secret env (R-SEC-2): the Driver's credential and
     /// `GH_TOKEN` (the Forge credential, R-SEC-6), each from the Consumer's
-    /// own entry or else the gale-wide one, and only if one is set; the
-    /// names to keep out of the environment (the knobs, every candidate
-    /// gale did not resolve, and every `<NAME>_CMD`, since gale never uses
-    /// spindrift's `_CMD`); and the entries resolved.
+    /// own entry, else the GitHub Forge's, else the gale-wide one, and only
+    /// if one is set; the names to keep out of the environment (the knobs,
+    /// every candidate gale did not resolve, and every `<NAME>_CMD`, since
+    /// gale never uses spindrift's `_CMD`); and the entries resolved.
     /// With an App installation as the Forge credential, `GH_TOKEN` is its
     /// token and the Run gets its refresh file.
     pub(super) async fn resolve(
@@ -121,6 +121,7 @@ pub(super) fn unavailable(
 ) -> RunsError {
     let whose = match scope {
         Scope::Gale => "the gale-wide Secret".to_owned(),
+        Scope::Forge(name) => format!("{} Secret", crate::secrets::forge_possessive(name)),
         Scope::Consumer(c) => format!("{c}'s own Secret"),
     };
     RunsError::SecretsUnavailable(format!("{whose} {wanted} did not resolve ({failure})"))

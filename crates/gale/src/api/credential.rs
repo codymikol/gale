@@ -1,23 +1,27 @@
-//! The gale credential (R-SEC-5, G-3):
+//! A Forge's gale credential (R-SEC-5, G-3, ADR 0013):
 //!
 //! ```text
-//! GET  /api/credential           the kind, the Command or when the Value was set, health
-//! PUT  /api/credential           {"kind": "token", "command": "..."} | {"kind": "token", "value": "..."}
-//!                                | {"kind": "app", "app_id": 123, "command"|"value": "<private key>"}
-//!                                  (an App with neither keeps the key it has)
-//! POST /api/credential/test      drop the token (or key), resolve it, ask GitHub, say how it went
-//! POST /api/credential/refresh   the same; an App re-lists installations and mints their tokens
+//! GET  /api/forges/{forge}/credential          the kind, the Command or when the Value was set, health
+//! PUT  /api/forges/{forge}/credential          {"kind": "token", "command": "..."} | {"kind": "token", "value": "..."}
+//!                                              | {"kind": "app", "app_id": 123, "command"|"value": "<private key>"}
+//!                                                (an App with neither keeps the key it has)
+//! POST /api/forges/{forge}/credential/test     drop the token (or key), resolve it, ask GitHub, say how it went
+//! POST /api/forges/{forge}/credential/refresh  the same; an App re-lists installations and mints their tokens
 //! ```
+//!
+//! The only Forge so far is `github`.
 //!
 //! Every response is a [`View`]: never a token or the key.
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::Deserialize;
+
+use super::forges;
 
 use crate::actor::Actor;
 use crate::app::AppState;
@@ -27,9 +31,9 @@ use crate::secrets::{NewSecret, Secret};
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/credential", get(view).put(set))
-        .route("/credential/test", post(test))
-        .route("/credential/refresh", post(refresh))
+        .route("/forges/{forge}/credential", get(view).put(set))
+        .route("/forges/{forge}/credential/test", post(test))
+        .route("/forges/{forge}/credential/refresh", post(refresh))
 }
 
 impl From<CredentialError> for ApiError {
@@ -43,7 +47,11 @@ impl From<CredentialError> for ApiError {
     }
 }
 
-async fn view(State(state): State<AppState>) -> Result<Json<View>, ApiError> {
+async fn view(
+    State(state): State<AppState>,
+    Path(forge): Path<String>,
+) -> Result<Json<View>, ApiError> {
+    forges::known(&forge)?;
     Ok(Json(
         state.credential.view().await.map_err(ApiError::internal)?,
     ))
@@ -85,9 +93,11 @@ fn parse_body(body: &[u8]) -> Result<NewCredential, ApiError> {
 
 async fn set(
     State(state): State<AppState>,
+    Path(forge): Path<String>,
     Extension(actor): Extension<Actor>,
     body: Bytes,
 ) -> Result<Json<View>, ApiError> {
+    forges::known(&forge)?;
     let new = parse_body(&body)?;
     let view = state.credential.set(new, actor).await?;
     state.poller.recheck_unreachable();
@@ -97,8 +107,10 @@ async fn set(
 
 async fn test(
     State(state): State<AppState>,
+    Path(forge): Path<String>,
     Extension(actor): Extension<Actor>,
 ) -> Result<Json<View>, ApiError> {
+    forges::known(&forge)?;
     let view = state.credential.test(actor).await?;
     state.poller.recheck_unreachable();
     state.refresh_status().await.map_err(ApiError::internal)?;
@@ -107,8 +119,10 @@ async fn test(
 
 async fn refresh(
     State(state): State<AppState>,
+    Path(forge): Path<String>,
     Extension(actor): Extension<Actor>,
 ) -> Result<Json<View>, ApiError> {
+    forges::known(&forge)?;
     let view = state.credential.refresh(actor).await?;
     state.poller.recheck_unreachable();
     state.refresh_status().await.map_err(ApiError::internal)?;
