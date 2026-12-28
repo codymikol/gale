@@ -5,11 +5,11 @@ gale orchestrates spindrift across many projects from one place: it schedules an
 ## Language
 
 **Consumer**:
-A GitHub repo gale monitors that carries its own spindrift Consumer flake. gale works it from a **Clone** it owns.
+A repo on one **Forge** that gale monitors and that carries its own spindrift Consumer flake. It is identified by its **Forge** and its `owner/name` there, and gale gives it a short name of its own, unique across every **Forge**. gale works it from a **Clone** it owns.
 _Avoid_: project, repo, job
 
 **Forge**:
-Where a **Consumer**'s issues and code both live: GitHub, or one Forgejo instance named by its base URL. Each **Consumer** is on exactly one Forge.
+Where a **Consumer**'s issues and code both live: GitHub, or one Forgejo instance identified by its base URL. Each Forge also has a short name the **Operator** picks, fixed once chosen; GitHub's is `github`. Each **Consumer** is on exactly one Forge.
 _Avoid_: host (that is **Host**), provider, tracker, remote
 
 **Clone**:
