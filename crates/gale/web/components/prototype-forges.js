@@ -10,7 +10,7 @@
 //
 //   A  One Settings tab per Forge, plus a "+ Add Forge" tab.
 //   B  One "Forges" tab: a ledger of every Forge, a Forge's detail below it,
-//      Add Forge as a short stepper.
+//      Add Forge as a modal stepper (also from Add Consumer's picker).
 //   C  Forge health lives in the header as a strip; each Forge opens its own
 //      `#forge=` panel; Add Forge happens inside Add Consumer.
 //
@@ -268,7 +268,11 @@ TAB_ELEMENTS.secrets = 'proto-secrets';
 
 // Every variant: a Forge picker plus owner/name (gale#80). Only C adds the
 // Forge inline; A and B send you to their own Add Forge.
-const ADD_FORGE_HREF = { A: '#settings=add-forge', B: '#settings=forges' };
+const ADD_FORGE_HREF = { A: '#settings=add-forge' };
+/** Set by B: opens Add Forge as a modal. */
+let openAddForge = null;
+/** The Forge the B modal just added, so the ledger selects it. */
+let PROTO_ADDED = null;
 
 customElements.define('proto-add-consumer', class extends GaleElement {
   static styles = sheet(`${sharedStyles}
@@ -288,14 +292,22 @@ customElements.define('proto-add-consumer', class extends GaleElement {
         <div class="field" style="display:grid;gap:6px"><strong>Forge</strong><div class="forges">${opts.map(([n, f]) => `<label>
           <input type="radio" name="forge" value="${n}" ${n === this.#forge ? 'checked' : ''}>
           ${f ? `<span class="mark ${HEALTH[f.health].mark}"></span>${esc(n)}` : '+ New Forgejo instance…'}</label>`).join('')}</div>
-      ${this.#forge === '__new' && variant !== 'C' ? `<p class="hint" style="margin:0">Add the instance first: <a href="${ADD_FORGE_HREF[variant]}">Add Forge</a>, then come back here.</p>` : ''}</div>
+      ${this.#forge === '__new' && variant === 'A' ? `<p class="hint" style="margin:0">Add the instance first: <a href="${ADD_FORGE_HREF[variant]}">Add Forge</a>, then come back here.</p>` : ''}</div>
         ${this.#forge === '__new' && variant === 'C' ? `<div class="newforge">${addForgeForm({ compact: true }).replace(/<form[^>]*>|<\/form>/g, '').replace('Add Forge</button>', 'Add Forge</button>')}</div>` : ''}
         <label class="field">Repo<input type="text" placeholder="owner/name, or paste its URL" autocomplete="off" spellcheck="false">
           <span class="hint">A pasted https URL picks its Forge by base URL.</span></label>
         <div class="row"><button type="submit" class="primary">Add Consumer</button></div>
       </form>`;
     for (const r of this.shadowRoot.querySelectorAll('input[name="forge"]')) {
-      r.addEventListener('change', () => { this.#forge = r.value; this.render(); });
+      r.addEventListener('change', () => {
+        if (r.value === '__new' && openAddForge) {
+          openAddForge((name) => { this.#forge = name; this.render(); });
+          this.render(); // keep the current Forge picked until the modal finishes
+          return;
+        }
+        this.#forge = r.value;
+        this.render();
+      });
     }
     this.shadowRoot.querySelector('form').addEventListener('submit', (e) => e.preventDefault());
   }
@@ -329,9 +341,108 @@ function installA() {
 
 // ------------------------------------------------- B: one Forges ledger tab
 
+/** B: Add Forge as a modal stepper over the whole app. `done(forge)` runs on finish. */
+function openAddForgeModal(done) {
+  const host = document.querySelector('gale-app')?.shadowRoot ?? document.body;
+  const el = document.createElement('proto-add-forge-modal');
+  el.done = done;
+  host.append(el); // inside gale-app so the colour tokens inherit
+}
+
 function installB() {
+  openAddForge = openAddForgeModal;
   const i = SETTINGS_TABS.findIndex(([id]) => id === 'github');
   SETTINGS_TABS.splice(i, 1, ['forges', 'Forges']);
+
+  customElements.define('proto-add-forge-modal', class extends GaleElement {
+    static styles = sheet(`${sharedStyles}
+      dialog { border: 1px solid var(--line); border-radius: 14px; padding: 22px 26px 24px; width: min(520px, 92vw);
+               background: var(--surface); color: var(--ink); box-shadow: 0 20px 60px var(--shadow); }
+      dialog::backdrop { background: rgba(10, 12, 16, .45); }
+      .top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+      h2 { font: 700 22px/1.1 var(--display); letter-spacing: -.03em; margin: 0; }
+      .close { border: none; background: none; color: var(--muted); }
+      .steps { display: flex; gap: 6px; margin-bottom: 16px; }
+      .steps span { font-size: 12px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+      .steps span.on { color: var(--ink); border-color: var(--ink); }
+      .body { display: grid; gap: 14px; }
+      .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+    `);
+    #step = 0;
+    #base = 'https://git.example.org';
+    #name = 'example';
+    render() {
+      const s = this.#step;
+      const steps = ['Where', 'Token', 'Checked'];
+      const host = this.#base.replace('https://', '');
+      const body = [
+        `<label class="field">Base URL<input name="base" type="url" value="${esc(this.#base)}" class="mono" autofocus>
+          <span class="hint">The instance's ROOT_URL, https, including any subpath. gale checks it is Forgejo and that it matches.</span></label>
+         <label class="field">Name<input name="name" type="text" value="${esc(this.#name)}" class="mono">
+          <span class="hint">Guessed from the host; short and fixed. <span class="mono">github</span> is taken.</span></label>
+         <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" type="button" data-step="1">Next</button></div>`,
+        `<p style="margin:0">Found <strong>Forgejo 13.0.2</strong> at ${esc(host)}. It publishes no rate limit, so gale polls every 60 s.</p>
+         <fieldset><legend>The token comes from</legend>
+          <label><input type="radio" name="from" checked>Command</label><label><input type="radio" name="from">Value</label></fieldset>
+         <label class="field">Command<input type="text" class="mono" placeholder="op read op://vault/${esc(this.#name)}/token">
+          <span class="hint">Needs issue, repository and pull-request write, plus read:organization. gale polls with it and gives it to Runs as <span class="mono">FORGEJO_TOKEN</span>.</span></label>
+         <div class="actions"><button type="button" data-step="0">Back</button><button class="primary" type="button" data-step="2">Add Forge</button></div>`,
+        `<dl class="facts">
+          <dt>Instance</dt><dd><span class="status"><span class="mark ok"></span>Forgejo 13.0.2, ROOT_URL matches</span></dd>
+          <dt>gale credential</dt><dd><span class="status"><span class="mark ok"></span>Works, as cody-gale</span></dd>
+          <dt>FORGEJO_TOKEN</dt><dd><span class="status"><span class="mark ok"></span>Works</span></dd></dl>
+         <p class="hint warn" style="margin:0">Polling and Runs share this token's rate-limit bucket. You can give Runs their own token on the Forge later.</p>
+         <div class="actions"><button type="button" data-close>Done</button><button class="primary" type="button" data-finish>Add a Consumer on ${esc(this.#name)}</button></div>`,
+      ][s];
+      this.shadowRoot.innerHTML = `<dialog aria-labelledby="t">
+        <div class="top"><h2 id="t">Add Forge</h2><span class="proto">prototype: nothing is saved</span></div>
+        <div class="steps">${steps.map((t, i) => `<span class="${i === s ? 'on' : ''}">${i + 1}. ${t}</span>`).join('')}</div>
+        <div class="body">${body}</div></dialog>`;
+      const dlg = this.shadowRoot.querySelector('dialog');
+      if (this.isConnected && !dlg.open) dlg.showModal();
+      // Re-rendering swaps the dialog out; only a real close (Esc, Cancel) removes the modal.
+      dlg.addEventListener('close', () => { if (dlg.isConnected) this.remove(); });
+      const keep = () => {
+        const b = dlg.querySelector('[name="base"]'), n = dlg.querySelector('[name="name"]');
+        if (b) this.#base = b.value;
+        if (n) this.#name = n.value;
+      };
+      dlg.querySelector('[name="base"]')?.addEventListener('input', (e) => {
+        try {
+          const parts = new URL(e.target.value).hostname.split('.');
+          dlg.querySelector('[name="name"]').value = parts.length > 1 ? parts[parts.length - 2] : parts[0];
+        } catch { /* not a URL yet */ }
+      });
+      for (const btn of dlg.querySelectorAll('[data-step]')) {
+        btn.addEventListener('click', () => {
+          keep();
+          this.#step = Number(btn.dataset.step);
+          if (this.#step === 2) this.#added();
+          this.render();
+        });
+      }
+      for (const btn of dlg.querySelectorAll('[data-close]')) btn.addEventListener('click', () => dlg.close());
+      dlg.querySelector('[data-finish]')?.addEventListener('click', () => {
+        dlg.close();
+        if (this.done) this.done(this.#name);
+        else location.hash = 'add';
+      });
+    }
+    /** Stub: the new Forge joins the list so the ledger and picker show it. */
+    #added() {
+      if (FORGES.some((f) => f.name === this.#name)) return;
+      FORGES.push({
+        name: this.#name, kind: 'forgejo', base: this.#base,
+        cred: { kind: 'Token', from: 'Command', command: `op read op://vault/${this.#name}/token`, status: 'ok', user: 'cody-gale' },
+        secret: { name: 'FORGEJO_TOKEN', from: 'Command', command: `op read op://vault/${this.#name}/token`, status: 'ok', same: true },
+        health: 'ok', interval: 60, policy: null, consumers: [], lastPoll: 'just now',
+      });
+      PROTO_ADDED = this.#name;
+      for (const l of document.querySelector('gale-app')?.shadowRoot?.querySelector('gale-panel')?.shadowRoot
+        ?.querySelectorAll('gale-settings') ?? []) l.render();
+    }
+  });
+
   customElements.define('proto-forges-ledger', class extends GaleElement {
     static styles = sheet(`${sharedStyles}
       tr.forge { cursor: pointer; }
@@ -339,57 +450,27 @@ function installB() {
       td:first-child { padding-left: 6px; }
       .detail { border-top: 2px solid var(--ink); margin-top: 18px; padding-top: 14px; }
       .detail h3.title { font: 700 18px/1.1 var(--display); letter-spacing: -.02em; margin: 0 0 12px; display: flex; gap: 10px; align-items: baseline; }
-      .steps { display: flex; gap: 6px; margin-bottom: 14px; }
-      .steps span { font-size: 12px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
-      .steps span.on { color: var(--ink); border-color: var(--ink); }
     `);
-    #sel = FORGES.find(isProblem)?.name ?? 'github';
-    #step = 0;
+    #sel = PROTO_ADDED ?? FORGES.find(isProblem)?.name ?? 'github';
     render() {
       const problems = FORGES.filter(isProblem);
-      const f = FORGES.find((x) => x.name === this.#sel);
+      const f = FORGES.find((x) => x.name === this.#sel) ?? FORGES[0];
       this.shadowRoot.innerHTML = `
-        ${problems.length ? `<p class="err" style="margin:0 0 12px">${problems.length} Forge${problems.length === 1 ? ' needs' : 's need'} attention.</p>` : ''}
+        <div class="row" style="justify-content:space-between;margin:0 0 12px">
+          ${problems.length ? `<span class="err">${problems.length} Forge${problems.length === 1 ? ' needs' : 's need'} attention.</span>` : '<span></span>'}
+          <button type="button" data-add>+ Add Forge</button></div>
         <table><thead><tr><th>Forge</th><th>Health</th><th>Poll</th><th>Consumers</th></tr></thead><tbody>
-        ${FORGES.map((x) => `<tr class="forge" data-name="${x.name}" aria-selected="${x.name === this.#sel}">
+        ${FORGES.map((x) => `<tr class="forge" data-name="${x.name}" aria-selected="${x.name === f.name}">
           <td><strong>${esc(x.name)}</strong><br><span class="hint mono">${esc(x.base.replace('https://', ''))}</span></td>
           <td><span class="status"><span class="mark ${HEALTH[x.health].mark}"></span>${esc(HEALTH[x.health].word)}</span>${x.health === 'down' ? `<br><span class="hint">${esc(x.downSince)}</span>` : ''}</td>
           <td class="${intervalWarn(x) ? 'warn' : ''}">${x.health === 'unused' ? '—' : esc(fmtInterval(x.interval))}${x.policy ? '<br><span class="hint">rate-limited</span>' : ''}</td>
           <td>${x.consumers.length}</td></tr>`).join('')}
-        <tr class="forge" data-name="__add"><td colspan="4"><button type="button">+ Add Forge</button></td></tr>
         </tbody></table>
-        <div class="detail">${this.#sel === '__add' ? this.#stepper() : `
-          <h3 class="title">${esc(f.name)} <span class="hint">${f.kind === 'github' ? 'GitHub' : 'Forgejo'}</span></h3>${forgeBody(f)}`}</div>`;
+        <div class="detail"><h3 class="title">${esc(f.name)} <span class="hint">${f.kind === 'github' ? 'GitHub' : 'Forgejo'}</span></h3>${forgeBody(f)}</div>`;
       for (const tr of this.shadowRoot.querySelectorAll('tr.forge')) {
-        tr.addEventListener('click', () => { this.#sel = tr.dataset.name; this.#step = 0; this.render(); });
+        tr.addEventListener('click', () => { this.#sel = tr.dataset.name; this.render(); });
       }
-      for (const b of this.shadowRoot.querySelectorAll('[data-step]')) {
-        b.addEventListener('click', () => { this.#step = Number(b.dataset.step); this.render(); });
-      }
-    }
-    #stepper() {
-      const s = this.#step;
-      const steps = ['Where', 'Token', 'Checked'];
-      const body = [
-        `<label class="field">Base URL<input type="url" value="https://codeberg.org" class="mono">
-          <span class="hint">gale checks it is a Forgejo instance and that it matches its ROOT_URL.</span></label>
-         <label class="field">Name<input type="text" value="codeberg" class="mono"><span class="hint">Guessed from the host; short and fixed.</span></label>
-         <div class="row"><button class="primary" type="button" data-step="1">Next</button></div>`,
-        `<p style="margin:0">Found <strong>Forgejo 13.0.2</strong> at codeberg.org. It publishes a rate limit of 2000 / 600 s.</p>
-         <fieldset><legend>The token comes from</legend>
-          <label><input type="radio" name="from" checked>Command</label><label><input type="radio" name="from">Value</label></fieldset>
-         <label class="field">Command<input type="text" class="mono" placeholder="op read op://vault/codeberg/token">
-          <span class="hint">Needs issue, repository and pull-request write, plus read:organization. gale polls with it and gives it to Runs as <span class="mono">FORGEJO_TOKEN</span>.</span></label>
-         <div class="row"><button type="button" data-step="0">Back</button><button class="primary" type="button" data-step="2">Add Forge</button></div>`,
-        `<dl class="facts">
-          <dt>gale credential</dt><dd><span class="status"><span class="mark ok"></span>Works, as cody-gale</span></dd>
-          <dt>FORGEJO_TOKEN</dt><dd><span class="status"><span class="mark ok"></span>Works</span></dd></dl>
-         <p class="hint warn">Polling and Runs share this token's rate-limit bucket. You can give Runs their own token on the Forge later.</p>
-         <div class="row"><a href="#add"><button class="primary" type="button">Add a Consumer on codeberg</button></a></div>`,
-      ][s];
-      return `<h3 class="title">Add Forge <span class="proto">prototype</span></h3>
-        <div class="steps">${steps.map((t, i) => `<span class="${i === s ? 'on' : ''}">${i + 1}. ${t}</span>`).join('')}</div>
-        <div style="display:grid;gap:14px">${body}</div>`;
+      this.shadowRoot.querySelector('[data-add]').addEventListener('click', () => openAddForgeModal(null));
     }
   });
   TAB_ELEMENTS.forges = 'proto-forges-ledger';
