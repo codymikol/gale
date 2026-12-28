@@ -122,10 +122,11 @@ test('a Consumer lists each name it uses, its own and inherited ones, then its e
   const rows = secrets.consumerRows(
     ['GH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'],
     [own, extra],
+    [],
     [cmd],
   );
   assert.deepEqual(rows.map((r) => [r.name, r.from]), [
-    ['GH_TOKEN', 'gale'],
+    ['GH_TOKEN', 'forge'],
     ['CLAUDE_CODE_OAUTH_TOKEN', 'unset'],
     ['ANTHROPIC_API_KEY', 'own'],
     ['EXTRA', 'own'],
@@ -135,23 +136,23 @@ test('a Consumer lists each name it uses, its own and inherited ones, then its e
   assert.equal(rows[2].entry, own);
 });
 
-test('the Forge credential is the Consumer’s own GH_TOKEN, else the gale-wide one, else none', () => {
+test('the Forge credential is the Consumer’s own GH_TOKEN, else the Forge’s, else none', () => {
   const ownToken = { name: 'GH_TOKEN', kind: 'value', status: 'ok' };
   assert.equal(secrets.forgeCredential([ownToken], [cmd]).from, 'own');
   assert.match(secrets.forgeCredential([ownToken], [cmd]).text, /its own GH_TOKEN Secret/i);
-  assert.equal(secrets.forgeCredential([own], [cmd]).from, 'gale');
-  assert.match(secrets.forgeCredential([own], [cmd]).text, /gale-wide GH_TOKEN Secret/);
+  assert.equal(secrets.forgeCredential([own], [cmd]).from, 'forge');
+  assert.match(secrets.forgeCredential([own], [cmd]).text, /^The GitHub Forge’s GH_TOKEN Secret\.$/);
   assert.equal(secrets.forgeCredential([], []).from, 'none');
 });
 
-test('the App\'s installation goes between the Consumer\'s own GH_TOKEN and the gale-wide one', () => {
+test('the App\'s installation goes between the Consumer\'s own GH_TOKEN and the Forge\'s', () => {
   const ownToken = { name: 'GH_TOKEN', kind: 'value', status: 'ok' };
   const app = { owner: 'acme', bot: 'gale-bot[bot]' };
   assert.equal(secrets.forgeCredential([ownToken], [cmd], app).from, 'own');
   const viaApp = secrets.forgeCredential([own], [cmd], app);
   assert.equal(viaApp.from, 'app');
   assert.equal(viaApp.text, 'The GitHub App’s installation for acme: its Runs push as gale-bot[bot].');
-  assert.equal(secrets.forgeCredential([own], [cmd], null).from, 'gale');
+  assert.equal(secrets.forgeCredential([own], [cmd], null).from, 'forge');
 });
 
 test('Settings lists the Consumers that have their own entries', () => {
@@ -165,4 +166,62 @@ test('Settings lists the Consumers that have their own entries', () => {
     { consumer: 'api', names: ['ANTHROPIC_API_KEY', 'EXTRA'] },
     { consumer: 'web', names: ['ANTHROPIC_API_KEY'] },
   ]);
+});
+
+test('the GitHub Forge’s calls go to its own Secrets', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url]);
+    if (init.method === 'DELETE') return { ok: true, status: 204, json: async () => null };
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  await secrets.save({ name: 'GH_TOKEN', body: { command: 'x' } }, secrets.GITHUB);
+  await secrets.test('GH_TOKEN', secrets.GITHUB);
+  await secrets.refresh('GH_TOKEN', secrets.GITHUB);
+  await secrets.remove('GH_TOKEN', secrets.GITHUB);
+  assert.deepEqual(calls, [
+    ['PUT', '/api/forges/github/secrets/GH_TOKEN'],
+    ['POST', '/api/forges/github/secrets/GH_TOKEN/test'],
+    ['POST', '/api/forges/github/secrets/GH_TOKEN/refresh'],
+    ['DELETE', '/api/forges/github/secrets/GH_TOKEN'],
+  ]);
+  assert.equal(secrets.scopeKey(secrets.GITHUB), 'forge:github');
+});
+
+test('an inherited forge token comes from the GitHub Forge, never gale', () => {
+  const forgejo = { ...cmd, name: 'FORGEJO_TOKEN' };
+  const other = { ...cmd, name: 'API_KEY' };
+  const rows = secrets.consumerRows(['GH_TOKEN', 'FORGEJO_TOKEN', 'API_KEY'], [], [cmd, forgejo, other], []);
+  assert.deepEqual(rows.map((r) => [r.name, r.from]), [
+    ['GH_TOKEN', 'unset'],
+    ['FORGEJO_TOKEN', 'unset'],
+    ['API_KEY', 'gale'],
+  ]);
+  const forgeToken = { ...cmd };
+  const [viaForge] = secrets.consumerRows(['GH_TOKEN'], [], [], [forgeToken]);
+  assert.equal(viaForge.from, 'forge');
+  assert.equal(viaForge.entry, forgeToken);
+});
+
+test('an inherited row says where it comes from', () => {
+  assert.equal(secrets.inheritedFrom('gale'), 'gale-wide');
+  assert.equal(secrets.inheritedFrom('forge'), 'GitHub Forge');
+  assert.equal(secrets.inheritedFrom('own'), null);
+  assert.equal(secrets.inheritedFrom('unset'), null);
+});
+
+test('the Forge’s list is its GH_TOKEN row alone, set or not', () => {
+  assert.deepEqual(secrets.forgeRows([]), [{ name: 'GH_TOKEN', from: 'unset', entry: null }]);
+  assert.deepEqual(secrets.forgeRows([cmd]), [{ name: 'GH_TOKEN', from: 'own', entry: cmd }]);
+});
+
+const leftover = { ...cmd, not_used: 'Not used: a forge token lives on its Forge' };
+
+test('a leftover gale-wide forge token says it is not used and can only be deleted', () => {
+  assert.equal(statusText(leftover), 'Not used: a forge token lives on its Forge');
+  assert.deepEqual(secrets.rowActions({ name: 'GH_TOKEN', from: 'own', entry: leftover }), ['delete']);
+  assert.deepEqual(secrets.rowActions({ name: 'GH_TOKEN', from: 'own', entry: cmd }), ['test', 'edit']);
+  assert.deepEqual(secrets.rowActions({ name: 'X', from: 'gale', entry: cmd }), ['override']);
+  assert.deepEqual(secrets.rowActions({ name: 'GH_TOKEN', from: 'forge', entry: cmd }), ['override']);
+  assert.deepEqual(secrets.rowActions({ name: 'X', from: 'unset', entry: null }), ['set']);
 });

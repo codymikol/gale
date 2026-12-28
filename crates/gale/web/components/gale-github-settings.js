@@ -1,7 +1,8 @@
 import { GaleElement, sheet } from './base.js';
 import * as credential from '../credential.js';
 import { store } from '../store.js';
-import { forgeCredential, scopeKey } from '../secrets.js';
+import { forgeCredential, scopeKey, GITHUB } from '../secrets.js';
+import './gale-secrets-settings.js';
 
 import { esc } from '../html.js';
 
@@ -10,10 +11,10 @@ import { esc } from '../html.js';
  * or GitHub App), its fields, status, Test and Refresh installations; for
  * an App, its installations (owner, Consumers covered, requests left this
  * hour) and the owners with no installation along with the Consumers that
- * makes Unreachable; the shared rate-limit warning under a Token; and each
- * Consumer's Forge credential. It follows `status.credential`; the form
- * keeps what the Operator typed while that updates. The Value and the
- * private key are write-only.
+ * makes Unreachable; the shared rate-limit warning under a Token; the
+ * Forge's GH_TOKEN; and each Consumer's Forge credential. It follows
+ * `status.credential`; the form keeps what the Operator typed while that
+ * updates. The Value and the private key are write-only.
  */
 class GaleGithubSettings extends GaleElement {
   static styles = sheet(`
@@ -72,6 +73,8 @@ class GaleGithubSettings extends GaleElement {
     this.shadowRoot.innerHTML = `
       <dl class="facts"></dl>
       <div class="form"></div>
+      <h3 class="sub">GH_TOKEN</h3>
+      <gale-secrets-settings forge="github"></gale-secrets-settings>
       <div class="installations"></div>
       <div class="forges"></div>
       <p class="note"></p>`;
@@ -137,14 +140,14 @@ class GaleGithubSettings extends GaleElement {
     const slot = this.shadowRoot.querySelector('.forges');
     if (!slot) return;
     const consumers = this.#consumers();
-    const gale = store.get('secrets', 'gale')?.entries ?? [];
+    const forge = store.get('secrets', scopeKey(GITHUB))?.entries ?? [];
     slot.innerHTML = `
       <h3 class="sub">Each Consumer’s Forge credential</h3>
       ${consumers.length
         ? `<dl class="facts">${consumers.map((c) => {
           const own = store.get('secrets', scopeKey(c.name))?.entries ?? [];
           const app = credential.appForge(this.#view, c.repo);
-          return `<dt><a href="#consumer=${encodeURIComponent(c.name)}">${esc(c.name)}</a></dt><dd>${esc(forgeCredential(own, gale, app).text)}</dd>`;
+          return `<dt><a href="#consumer=${encodeURIComponent(c.name)}">${esc(c.name)}</a></dt><dd>${esc(forgeCredential(own, forge, app).text)}</dd>`;
         }).join('')}</dl>`
         : '<p class="hint">No Consumers yet.</p>'}`;
   }

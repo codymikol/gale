@@ -26,6 +26,7 @@ export function sourceText(entry, now = Date.now()) {
 
 /** The entry's status in words. */
 export function statusText(entry) {
+  if (entry.not_used) return entry.not_used;
   switch (entry.status) {
     case 'ok': return 'Working';
     case 'failed': return `Failed: ${entry.reason}`;
@@ -54,21 +55,34 @@ export function changeFor(entry, draft) {
   return null;
 }
 
-/** The `secrets` snapshot key of a scope: `gale`, or `consumer:<name>`. */
-export const scopeKey = (consumer) => (consumer ? `consumer:${consumer}` : 'gale');
+/** The GitHub Forge as the owner of Secrets; a string owner is a Consumer. */
+export const GITHUB = Object.freeze({ forge: 'github' });
+
+/** The `secrets` snapshot key of a scope: `gale`, `forge:<name>` or `consumer:<name>`. */
+export const scopeKey = (owner) => {
+  if (owner?.forge) return `forge:${owner.forge}`;
+  return owner ? `consumer:${owner}` : 'gale';
+};
+
+const FORGE_TOKEN_NAMES = ['GH_TOKEN', 'FORGEJO_TOKEN'];
+
+const find = (list, name) => list.find((e) => e.name === name) ?? null;
 
 /**
  * The Consumer panel's Secrets rows (R-WEB-4): each name its Runs use, in
- * order, then any other entry of its own. `from` is `own` (Edit), `gale`
- * (inherited: Override) or `unset`; `entry` is the entry that applies.
+ * order, then any other entry of its own. `from` is `own` (Edit), `forge`
+ * or `gale` (inherited: Override) or `unset`; `entry` is the entry that
+ * applies.
  */
-export function consumerRows(names, ownEntries, galeEntries) {
-  const find = (list, name) => list.find((e) => e.name === name) ?? null;
+export function consumerRows(names, ownEntries, galeEntries, forgeEntries = []) {
   const row = (name) => {
     const mine = find(ownEntries, name);
     if (mine) return { name, from: 'own', entry: mine };
-    const inherited = find(galeEntries, name);
-    return { name, from: inherited ? 'gale' : 'unset', entry: inherited };
+    const forge = find(forgeEntries, name);
+    if (forge) return { name, from: 'forge', entry: forge };
+    // gale never resolves a forge token from the gale-wide scope.
+    const gale = FORGE_TOKEN_NAMES.includes(name) ? null : find(galeEntries, name);
+    return { name, from: gale ? 'gale' : 'unset', entry: gale };
   };
   const extra = ownEntries
     .map((e) => e.name)
@@ -80,16 +94,16 @@ export function consumerRows(names, ownEntries, galeEntries) {
 /**
  * A Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN` Secret, else
  * the GitHub App's installation for its owner (`app`, from
- * `credential.appForge`), else the gale-wide one, else none.
+ * `credential.appForge`), else the GitHub Forge's `GH_TOKEN`, else none.
  */
-export function forgeCredential(ownEntries, galeEntries, app = null) {
+export function forgeCredential(ownEntries, forgeEntries, app = null) {
   const has = (list) => list.some((e) => e.name === 'GH_TOKEN');
   if (has(ownEntries)) return { from: 'own', text: 'Its own GH_TOKEN Secret.' };
   if (app) {
     const bot = app.bot ? `: its Runs push as ${app.bot}` : '';
     return { from: 'app', text: `The GitHub App’s installation for ${app.owner}${bot}.` };
   }
-  if (has(galeEntries)) return { from: 'gale', text: 'The gale-wide GH_TOKEN Secret.' };
+  if (has(forgeEntries)) return { from: 'forge', text: 'The GitHub Forge’s GH_TOKEN Secret.' };
   return { from: 'none', text: 'None: gale fetches its Clone anonymously and its Runs get no GH_TOKEN.' };
 }
 
@@ -101,9 +115,13 @@ export function consumersWithOwn(snapshots) {
     .sort((a, b) => a.consumer.localeCompare(b.consumer));
 }
 
-async function call(method, path, body, consumer) {
-  const base = consumer ? `/api/consumers/${encodeURIComponent(consumer)}/secrets` : '/api/secrets';
-  const res = await fetch(`${base}${path}`, {
+function baseFor(owner) {
+  if (owner?.forge) return `/api/forges/${owner.forge}/secrets`;
+  return owner ? `/api/consumers/${encodeURIComponent(owner)}/secrets` : '/api/secrets';
+}
+
+async function call(method, path, body, owner) {
+  const res = await fetch(`${baseFor(owner)}${path}`, {
     method,
     headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,
@@ -118,9 +136,25 @@ const at = (name) => `/${encodeURIComponent(name)}`;
 
 /**
  * PUTs a change from `changeFor`. Resolves to the saved entry. Each call
- * takes an optional Consumer name for that Consumer's own entries.
+ * takes an optional owner of the entry: a Consumer name or `GITHUB`.
  */
-export const save = ({ name, body }, consumer) => call('PUT', at(name), body, consumer);
-export const remove = (name, consumer) => call('DELETE', at(name), undefined, consumer);
-export const test = (name, consumer) => call('POST', `${at(name)}/test`, undefined, consumer);
-export const refresh = (name, consumer) => call('POST', `${at(name)}/refresh`, undefined, consumer);
+export const save = ({ name, body }, owner) => call('PUT', at(name), body, owner);
+export const remove = (name, owner) => call('DELETE', at(name), undefined, owner);
+export const test = (name, owner) => call('POST', `${at(name)}/test`, undefined, owner);
+export const refresh = (name, owner) => call('POST', `${at(name)}/refresh`, undefined, owner);
+
+/** The words for where an inherited row's entry lives; null for other rows. */
+export const inheritedFrom = (from) => ({ gale: 'gale-wide', forge: 'GitHub Forge' }[from] ?? null);
+
+/** The GitHub Forge's rows: it holds GH_TOKEN and nothing else. */
+export function forgeRows(entries) {
+  const entry = find(entries, 'GH_TOKEN');
+  return [{ name: 'GH_TOKEN', from: entry ? 'own' : 'unset', entry }];
+}
+
+/** What a row's buttons do. gale only deletes an entry it does not use. */
+export function rowActions({ from, entry }) {
+  if (entry?.not_used) return ['delete'];
+  if (from === 'own') return ['test', 'edit'];
+  return [from === 'unset' ? 'set' : 'override'];
+}
