@@ -159,6 +159,17 @@ INSERT INTO revisions (consumer, host, sha, state, attempts, reason, updated_at)
     ('gadgets', 'local', '5555555555555555555555555555555555555555', 'failed', 3,
      'The build failed.', '2026-04-02T09:50:00.000Z');
 
+-- The tips are Prepared so that a start queues no Prepare: with no real repo to
+-- build, it would fail and raise a Notice.
+INSERT INTO revisions (consumer, host, sha, state, release, spindrift_rev, driver, runtime,
+                       nix_in_box, labels, prepared_at, updated_at) VALUES
+    ('widgets', 'local', '1111111111111111111111111111111111111111', 'prepared', 'v0.39.1', 'v0.39.1', 'oci', 'podman', 0,
+     '{"dispatch":"agent","in_progress":"agent-in-progress","complete":"agent-complete","failed":"agent-failed","verdicts":[]}',
+     '2026-04-01T09:00:00.000Z', '2026-04-01T09:00:00.000Z'),
+    ('gadgets', 'local', '2222222222222222222222222222222222222222', 'prepared', 'v0.39.1', 'v0.39.1', 'oci', 'podman', 0,
+     '{"dispatch":"agent","in_progress":"agent-in-progress","complete":"agent-complete","failed":"agent-failed","verdicts":[]}',
+     '2026-04-02T09:00:00.000Z', '2026-04-02T09:00:00.000Z');
+
 INSERT INTO declines (consumer, issue, count) VALUES
     ('widgets', 7, 2),
     ('removed-long-ago', 3, 1);

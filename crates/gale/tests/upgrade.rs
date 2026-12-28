@@ -136,8 +136,7 @@ async fn consumers_move_to_the_github_forge_and_their_history_is_untouched() {
     for sql in [
         "SELECT * FROM clones ORDER BY consumer",
         "SELECT * FROM runs ORDER BY id",
-        // A start adds its own Prepares of the Clones' tips.
-        "SELECT * FROM revisions WHERE state <> 'preparing' ORDER BY consumer, sha",
+        "SELECT * FROM revisions ORDER BY consumer, sha",
         "SELECT * FROM declines ORDER BY consumer, issue",
         "SELECT * FROM actions WHERE id <= 3 ORDER BY id",
     ] {
