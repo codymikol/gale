@@ -84,6 +84,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 15,
         sql: include_str!("migrations/0015_label_swaps.sql"),
     },
+    Migration {
+        version: 16,
+        sql: include_str!("migrations/0016_forges.sql"),
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]

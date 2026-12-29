@@ -427,3 +427,29 @@ async fn a_failing_own_gh_token_stops_fetches_and_says_so() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_failing_forge_gh_token_is_named_as_the_github_forges() {
+    let gale = TestGale::start().await;
+    ready(&gale, "api").await;
+    let (status, entry) = call(
+        &gale,
+        "PUT",
+        "/api/forges/github/secrets/GH_TOKEN",
+        Some(json!({ "command": "exit 3" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+
+    let tip = gale.git.push("acme/api", "README.md", "moved");
+    gale.github.set_oid("acme/api", &tip);
+
+    gale.app.state().poller.poll_now().await;
+
+    let api = get(&gale, "/api/consumers/api").await;
+    let sentence = api["conditions"][0]["sentence"].as_str().unwrap();
+    assert!(
+        sentence.contains("the GitHub Forge's GH_TOKEN"),
+        "{sentence}"
+    );
+}

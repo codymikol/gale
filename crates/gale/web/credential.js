@@ -142,7 +142,7 @@ export function appForge(view, repo) {
 }
 
 async function call(method, path, body) {
-  const res = await fetch(`/api/credential${path}`, {
+  const res = await fetch(`/api/forges/github/credential${path}`, {
     method,
     headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,

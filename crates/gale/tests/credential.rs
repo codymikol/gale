@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
@@ -34,13 +35,19 @@ async fn get(gale: &TestGale, uri: &str) -> Value {
 }
 
 async fn put(gale: &TestGale, body: Value) -> Value {
-    let (status, view) = call(gale, "PUT", "/api/credential", Some(body)).await;
+    let (status, view) = call(gale, "PUT", "/api/forges/github/credential", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     view
 }
 
 async fn post(gale: &TestGale, what: &str) -> Value {
-    let (status, view) = call(gale, "POST", &format!("/api/credential/{what}"), None).await;
+    let (status, view) = call(
+        gale,
+        "POST",
+        &format!("/api/forges/github/credential/{what}"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{view}");
     view
 }
@@ -57,12 +64,12 @@ async fn gale_wide_actions(gale: &TestGale) -> Vec<actions::Action> {
 async fn a_fresh_start_with_gh_logged_in_has_a_working_token_and_gh_token() {
     let gale = TestGale::start().await;
 
-    let credential = get(&gale, "/api/credential").await;
+    let credential = get(&gale, "/api/forges/github/credential").await;
     assert_eq!(
         credential,
         json!({ "kind": "token", "from": "command", "command": "gh auth token", "status": "ok" })
     );
-    let secrets = get(&gale, "/api/secrets").await;
+    let secrets = get(&gale, "/api/forges/github/secrets").await;
     assert_eq!(
         secrets["entries"],
         json!([{ "name": "GH_TOKEN", "kind": "command", "command": "gh auth token", "status": "ok" }])
@@ -92,7 +99,7 @@ async fn a_fresh_start_with_gh_logged_in_has_a_working_token_and_gh_token() {
 async fn a_fresh_start_without_gh_shows_why_the_credential_fails() {
     let gale = TestGale::start_with_gh(None).await;
 
-    let credential = get(&gale, "/api/credential").await;
+    let credential = get(&gale, "/api/forges/github/credential").await;
     assert_eq!(credential["status"], "failed");
     assert_eq!(credential["reason"], "exit 1");
     assert_eq!(
@@ -107,14 +114,20 @@ async fn the_first_start_fills_in_only_once() {
     let gale = TestGale::start().await;
     put(&gale, json!({ "kind": "token", "command": "printf pat" })).await;
     let res = gale
-        .send_authed(request("DELETE", "/api/secrets/GH_TOKEN"))
+        .send_authed(request("DELETE", "/api/forges/github/secrets/GH_TOKEN"))
         .await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
     let gale = gale.restart().await;
 
-    assert_eq!(get(&gale, "/api/credential").await["command"], "printf pat");
-    assert_eq!(get(&gale, "/api/secrets").await["entries"], json!([]));
+    assert_eq!(
+        get(&gale, "/api/forges/github/credential").await["command"],
+        "printf pat"
+    );
+    assert_eq!(
+        get(&gale, "/api/forges/github/secrets").await["entries"],
+        json!([])
+    );
 }
 
 #[tokio::test]
@@ -199,13 +212,19 @@ async fn bad_bodies_are_400s_that_do_not_quote_the_body() {
         json!({ "kind": "token", "value": "" }),
         json!({ "kind": "token", "valu": "ghp-secret-3" }),
     ] {
-        let (status, res) = call(&gale, "PUT", "/api/credential", Some(body.clone())).await;
+        let (status, res) = call(
+            &gale,
+            "PUT",
+            "/api/forges/github/credential",
+            Some(body.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(res["error"]["code"], "bad_body");
         assert!(!res.to_string().contains("ghp-secret"), "{res}");
     }
     assert_eq!(
-        get(&gale, "/api/credential").await["command"],
+        get(&gale, "/api/forges/github/credential").await["command"],
         "gh auth token"
     );
 }
@@ -328,7 +347,43 @@ async fn no_token_leaks_anywhere() {
     gale.github.reject(PASTED);
     post(&gale, "test").await;
     let bad = json!({ "kind": "token", "value": PASTED, "command": "x" });
-    call(&gale, "PUT", "/api/credential", Some(bad)).await;
+    call(&gale, "PUT", "/api/forges/github/credential", Some(bad)).await;
 
     gale.assert_never_leaked(&[PASTED, PRINTED]).await;
+}
+
+#[tokio::test]
+async fn a_credential_value_is_kept_with_the_forges_other_files() {
+    let gale = TestGale::start().await;
+
+    put(&gale, json!({ "kind": "token", "value": "ghp_pasted" })).await;
+
+    let dir = gale
+        .data_dir
+        .path()
+        .join(".gale/secrets/forges/github/credential");
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.join("token")), 0o600);
+    assert_eq!(mode(&dir), 0o700);
+}
+
+#[tokio::test]
+async fn setting_the_credential_fails_when_its_forge_row_is_missing() {
+    let gale = TestGale::start().await;
+    gale.app
+        .state()
+        .store
+        .call(|conn| conn.execute("DELETE FROM forges WHERE name = 'github'", []))
+        .await
+        .unwrap();
+
+    let (status, body) = call(
+        &gale,
+        "PUT",
+        "/api/forges/github/credential",
+        Some(json!({ "kind": "token", "command": "echo ghp_lost" })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }

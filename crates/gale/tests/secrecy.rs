@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use support::{TestGale, request, request_json};
 
 const VALUE: &str = "nf4-planted-value-6f1c";
+const FORGE_VALUE: &str = "nf4-forge-value-5d2a";
 const STDOUT: &str = "nf4-command-stdout-91ab";
 const STDERR: &str = "nf4-command-stderr-27de";
 const FAILING_STDOUT: &str = "nf4-failing-stdout-c3e0";
@@ -44,11 +45,26 @@ async fn no_secret_value_or_command_output_leaks_anywhere() {
         .await;
         assert_eq!(s, StatusCode::OK);
     }
+    // The `forge:github` scope holds only GH_TOKEN.
+    let uri = "/api/forges/github/secrets/GH_TOKEN";
+    let s = send(&gale, "PUT", uri, Some(json!({ "value": FORGE_VALUE }))).await;
+    assert_eq!(s, StatusCode::OK);
+    for what in ["test", "refresh"] {
+        assert_eq!(
+            send(&gale, "POST", &format!("{uri}/{what}"), None).await,
+            StatusCode::OK
+        );
+    }
+    let v = secrets
+        .resolve(&Scope::github(), &Name::parse("GH_TOKEN").unwrap())
+        .await;
+    assert_eq!(v.unwrap().unwrap().expose(), FORGE_VALUE);
+
     // A working Command and a failing one, both printing to stderr too.
     let s = send(
         &gale,
         "PUT",
-        "/api/secrets/GH_TOKEN",
+        "/api/secrets/WORKING",
         Some(printing(STDOUT, "true")),
     )
     .await;
@@ -61,7 +77,7 @@ async fn no_secret_value_or_command_output_leaks_anywhere() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    for name in ["API_KEY", "GH_TOKEN", "BROKEN"] {
+    for name in ["API_KEY", "WORKING", "BROKEN"] {
         for what in ["test", "refresh"] {
             let uri = format!("/api/secrets/{name}/{what}");
             assert_eq!(send(&gale, "POST", &uri, None).await, StatusCode::OK);
@@ -83,11 +99,11 @@ async fn no_secret_value_or_command_output_leaks_anywhere() {
 
     // The resolved values really are those markers.
     let v = secrets
-        .resolve(&Scope::Gale, &Name::parse("GH_TOKEN").unwrap())
+        .resolve(&Scope::Gale, &Name::parse("WORKING").unwrap())
         .await;
     assert_eq!(v.unwrap().unwrap().expose(), STDOUT);
 
-    gale.assert_never_leaked(&[VALUE, STDOUT, STDERR, FAILING_STDOUT])
+    gale.assert_never_leaked(&[VALUE, FORGE_VALUE, STDOUT, STDERR, FAILING_STDOUT])
         .await;
 }
 

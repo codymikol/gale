@@ -28,7 +28,10 @@ use super::{TestGale, request};
 pub const SWEEP: &[&str] = &[
     "/api/status",
     "/api/secrets",
-    "/api/credential",
+    "/api/forges/github/secrets",
+    "/api/forges",
+    "/api/forges/github",
+    "/api/forges/github/credential",
     "/api/settings",
     "/api/consumers",
     "/api/activity?consumer=",

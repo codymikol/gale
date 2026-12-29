@@ -99,3 +99,22 @@ test('the rate-limit warning says a Token is one shared rate limit', () => {
   assert.match(RATE_LIMIT_WARNING, /share one GitHub rate limit/);
   assert.doesNotMatch(RATE_LIMIT_WARNING, /budget/);
 });
+
+test('the credential’s calls go to the GitHub Forge', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url]);
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const credential = await import('../web/credential.js');
+  await credential.load();
+  await credential.save({ kind: 'token', command: 'x' });
+  await credential.test();
+  await credential.refresh();
+  assert.deepEqual(calls, [
+    ['GET', '/api/forges/github/credential'],
+    ['PUT', '/api/forges/github/credential'],
+    ['POST', '/api/forges/github/credential/test'],
+    ['POST', '/api/forges/github/credential/refresh'],
+  ]);
+});

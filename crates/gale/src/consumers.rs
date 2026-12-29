@@ -27,7 +27,9 @@ use crate::events::{Events, Kind};
 use crate::host::{CloneSpec, FetchSpec, Host, HostFailure};
 use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
 use crate::revision::short;
-use crate::secrets::{Name, Resolved, Scope, Secret, Secrets, SecretsError};
+use crate::secrets::{
+    GITHUB_FORGE, Name, Resolved, Scope, Secret, Secrets, SecretsError, forge_possessive,
+};
 use crate::settings;
 use crate::spindrift::Labels;
 use crate::status::Condition;
@@ -131,6 +133,8 @@ pub struct CloneView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
     pub name: String,
+    /// The Forge `repo` is on.
+    pub forge: String,
     pub repo: String,
     pub added_at: String,
     /// The most Runs at once; `None` for no limit (R-CON-6).
@@ -630,8 +634,8 @@ impl Consumers {
                     };
                     let exists = tx
                         .query_row(
-                            "SELECT 1 FROM consumers WHERE repo = ?1",
-                            [repo.full()],
+                            "SELECT 1 FROM consumers WHERE forge = ?1 AND repo = ?2",
+                            params![GITHUB_FORGE, repo.full()],
                             |_| Ok(()),
                         )
                         .optional()?
@@ -651,8 +655,8 @@ impl Consumers {
                         };
                     }
                     tx.execute(
-                        "INSERT INTO consumers (name, repo) VALUES (?1, ?2)",
-                        params![name, repo.full()],
+                        "INSERT INTO consumers (name, forge, repo) VALUES (?1, ?2, ?3)",
+                        params![name, GITHUB_FORGE, repo.full()],
                     )?;
                     tx.execute(
                         "INSERT INTO clones (consumer, host, state) VALUES (?1, ?2, 'cloning') \
@@ -892,7 +896,7 @@ impl Consumers {
 
     /// The Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN`
     /// Secret, else the App's installation token for its owner, else the
-    /// gale-wide `GH_TOKEN`, or none at all (an anonymous clone) when there
+    /// GitHub Forge's `GH_TOKEN`, or none at all (an anonymous clone) when there
     /// is none of those.
     async fn forge_credential(&self, consumer: &str) -> Result<Option<Secret>, ForgeFailure> {
         let name = Name::parse(FORGE_SECRET).expect("a valid name");
@@ -938,6 +942,7 @@ impl Consumers {
             }) => {
                 let whose = match scope {
                     Scope::Gale => "the gale-wide".to_owned(),
+                    Scope::Forge(name) => forge_possessive(&name),
                     Scope::Consumer(c) => format!("{c}'s own"),
                 };
                 Err(ForgeFailure::Unavailable(format!(
@@ -1042,7 +1047,7 @@ impl Consumers {
 fn select(tail: &str) -> String {
     format!(
         "SELECT c.name, c.repo, c.added_at, c.cap, k.host, k.state, k.reason, \
-         k.default_branch, k.tip, c.paused, c.unhealthy \
+         k.default_branch, k.tip, c.paused, c.unhealthy, c.forge \
          FROM consumers c LEFT JOIN clones k ON k.consumer = c.name AND k.host = ?1 {tail}"
     )
 }
@@ -1062,6 +1067,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<(Snapshot, Option<String>)> {
     Ok((
         Snapshot {
             name: row.get(0)?,
+            forge: row.get(11)?,
             repo: row.get(1)?,
             added_at: row.get(2)?,
             cap: row.get(3)?,

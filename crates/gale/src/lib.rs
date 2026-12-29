@@ -16,6 +16,7 @@ pub mod credential;
 pub mod data_dir;
 pub mod error;
 pub mod events;
+mod forge_files_move;
 pub mod github;
 pub mod glob;
 pub mod host;

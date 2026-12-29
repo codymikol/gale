@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::Router;
 use tokio::sync::broadcast;
 
@@ -16,6 +17,7 @@ use crate::consumers::{self, Consumers, ConsumersError};
 use crate::credential::{self, Credential, FIRST_START_COMMAND};
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
+use crate::forge_files_move;
 use crate::github::{self, GitHub};
 use crate::host::Host;
 use crate::host::local::LocalHost;
@@ -203,6 +205,13 @@ impl App {
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
         let store = Store::open(&data_dir.db_path()).await?;
+        let secrets_dir = data_dir.secrets_dir();
+        forge_files_move::run(&secrets_dir).with_context(|| {
+            format!(
+                "moving the GitHub Forge's files under {}",
+                secrets_dir.display()
+            )
+        })?;
         let events = Events::new();
         let path = command_path(command_path_prefix);
         let secrets = Secrets::new(store.clone(), events.clone(), data_dir.secrets_dir())
@@ -367,7 +376,7 @@ impl App {
     }
 
     /// Waits for the first start's checks of the credential and the
-    /// gale-wide `GH_TOKEN` (R-SEC-7), if this start had them.
+    /// GitHub Forge's `GH_TOKEN` (R-SEC-7), if this start had them.
     pub async fn settled(&mut self) {
         if let Some(task) = self.first_start.take() {
             let _ = task.await;
@@ -389,14 +398,15 @@ async fn remeasure(state: AppState) {
 }
 
 /// On a fresh install (no gale credential), pre-fills the Token-kind
-/// credential and, unless it exists, the gale-wide `GH_TOKEN` Secret as the
+/// credential and, unless it exists, the GitHub Forge's `GH_TOKEN` Secret as the
 /// Command `gh auth token`, then tests both in the background (R-SEC-7).
 async fn first_start(state: &AppState) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     if !state.credential.prefill().await? {
         return Ok(None);
     }
+    let forge = Scope::github();
     let gh_token = Name::parse("GH_TOKEN").expect("GH_TOKEN is a valid name");
-    let fill_secret = match state.secrets.entry(&Scope::Gale, &gh_token).await {
+    let fill_secret = match state.secrets.entry(&forge, &gh_token).await {
         Err(SecretsError::NotFound) => true,
         other => {
             other?;
@@ -407,7 +417,7 @@ async fn first_start(state: &AppState) -> anyhow::Result<Option<tokio::task::Joi
         state
             .secrets
             .set(
-                &Scope::Gale,
+                &forge,
                 &gh_token,
                 NewSecret::Command(FIRST_START_COMMAND.into()),
                 Actor::Gale,
@@ -419,12 +429,8 @@ async fn first_start(state: &AppState) -> anyhow::Result<Option<tokio::task::Joi
         if let Err(err) = state.credential.test(Actor::Gale).await {
             tracing::error!(%err, "could not test the gale credential");
         }
-        if let Err(err) = state
-            .secrets
-            .test(&Scope::Gale, &gh_token, Actor::Gale)
-            .await
-        {
-            tracing::error!(%err, "could not test the gale-wide GH_TOKEN");
+        if let Err(err) = state.secrets.test(&forge, &gh_token, Actor::Gale).await {
+            tracing::error!(%err, "could not test the GitHub Forge's GH_TOKEN");
         }
         if let Err(err) = state.refresh_status().await {
             tracing::error!(%err, "could not publish status");

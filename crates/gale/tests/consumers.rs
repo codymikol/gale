@@ -90,7 +90,7 @@ async fn the_forge_credential_authenticates_the_clone_but_is_never_written_down(
 
     assert!(
         gale.git.seen().iter().any(|p| p == support::github::TOKEN),
-        "git sent the gale-wide GH_TOKEN"
+        "git sent the GitHub Forge's GH_TOKEN"
     );
     let dir = clone_dir(&gale, "api");
     let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();

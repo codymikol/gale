@@ -25,10 +25,10 @@
 //! restarts) for App-backed Runs' `--gh-token-refresh-file` (R-SEC-6): the
 //! only credential gale writes to disk.
 //!
-//! The kind, App ID and Command live in the `settings` table under
-//! `credential`; a Value lives only in a `0600` file under
-//! `<data-dir>/secrets/credential/`. Nothing that leaves this module holds a
-//! token or the key (G-3, NF-4).
+//! The kind, App ID and Command live in the `credential` column of the
+//! `github` row of `forges`; a Value lives only in a `0600` file under
+//! `<data-dir>/secrets/forges/github/credential/`. Nothing that leaves this
+//! module holds a token or the key (G-3, NF-4).
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -45,8 +45,8 @@ use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::github::{self, Check, GitHub, Installation, QueryError};
 use crate::secrets::{
-    self, EntryKind, Failure, NewSecret, Secret, read_value, remove_if_present, run_command,
-    write_value,
+    self, EntryKind, Failure, GITHUB_FORGE, NewSecret, Secret, read_value, remove_if_present,
+    run_command, write_value,
 };
 use crate::store::{Store, StoreError};
 
@@ -66,9 +66,6 @@ pub const MINT_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How often gale looks for installation tokens due a re-mint.
 pub const MAINTAIN_EVERY: Duration = Duration::from_secs(30);
 
-/// The `settings` key holding the credential's kind and Command.
-const KEY: &str = "credential";
-
 /// The credential's kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,7 +74,7 @@ pub enum CredentialKind {
     App,
 }
 
-/// The credential as stored in `settings`: never a token or the key.
+/// The credential as stored in `forges`: never a token or the key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Stored {
@@ -163,9 +160,9 @@ pub struct InstallationView {
     pub requests_left: Option<u64>,
 }
 
-/// The credential as `GET /api/credential` and `status` show it: the kind,
-/// the App ID, the Command text or when the Value was set, and its health.
-/// Never a token or the key.
+/// The credential as `GET /api/forges/{forge}/credential` and `status` show
+/// it: the kind, the App ID, the Command text or when the Value was set, and
+/// its health. Never a token or the key.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct View {
     /// `None` when there is no credential.
@@ -299,7 +296,7 @@ impl Memory {
 pub struct Credential {
     store: Store,
     github: GitHub,
-    /// `<data-dir>/secrets/credential/`: the Token's or the key's Value.
+    /// `<data-dir>/secrets/forges/github/credential/`: the Token's or the key's Value.
     dir: PathBuf,
     /// `<data-dir>/tokens/`: installation tokens for Runs.
     tokens: PathBuf,
@@ -327,7 +324,10 @@ impl Credential {
         Credential {
             store,
             github,
-            dir: secrets_root.join("credential"),
+            dir: secrets_root
+                .join("forges")
+                .join(secrets::GITHUB_FORGE)
+                .join("credential"),
             tokens,
             path,
             timeout: secrets::COMMAND_TIMEOUT,
@@ -1089,27 +1089,29 @@ impl Credential {
         let text = self
             .store
             .call(|conn| {
-                conn.query_row("SELECT value FROM settings WHERE key = ?1", [KEY], |r| {
-                    r.get::<_, String>(0)
-                })
+                conn.query_row(
+                    "SELECT credential FROM forges WHERE name = ?1",
+                    [GITHUB_FORGE],
+                    |r| r.get::<_, Option<String>>(0),
+                )
                 .optional()
             })
             .await?;
-        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+        Ok(text.flatten().and_then(|t| serde_json::from_str(&t).ok()))
     }
 
     async fn write(&self, stored: Stored) -> Result<(), StoreError> {
         let text = serde_json::to_string(&stored).expect("the credential serialises");
         self.store
             .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2) \
-                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    params![KEY, text],
+                // RETURNING makes a missing row an error, not a lost credential.
+                conn.query_row(
+                    "UPDATE forges SET credential = ?1 WHERE name = ?2 RETURNING name",
+                    params![text, GITHUB_FORGE],
+                    |_| Ok(()),
                 )
             })
-            .await?;
-        Ok(())
+            .await
     }
 
     async fn record(&self, what: &str, detail: String, actor: Actor) -> Result<(), StoreError> {

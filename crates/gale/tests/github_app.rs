@@ -46,7 +46,7 @@ async fn use_app(gale: &TestGale) -> Value {
     ok(
         gale,
         "PUT",
-        "/api/credential",
+        "/api/forges/github/credential",
         Some(json!({ "kind": "app", "app_id": APP_ID, "value": APP_KEY_PEM })),
     )
     .await
@@ -58,7 +58,7 @@ async fn app_gale(tune: impl FnOnce(&std::path::Path, &mut gale::app::Options)) 
     gale.github.app(APP_ID, "gale-bot");
     let installation = gale.github.install("acme");
     use_app(&gale).await;
-    ok(&gale, "POST", "/api/credential/refresh", None).await;
+    ok(&gale, "POST", "/api/forges/github/credential/refresh", None).await;
     (gale, installation)
 }
 
@@ -75,7 +75,7 @@ async fn an_app_lists_its_installations_on_refresh() {
     assert_eq!(set["status"], "untested");
     assert!(set["value_set_at"].is_string());
 
-    let view = ok(&gale, "POST", "/api/credential/refresh", None).await;
+    let view = ok(&gale, "POST", "/api/forges/github/credential/refresh", None).await;
     assert_eq!(view["status"], "ok", "{view}");
     assert_eq!(view["bot"], "gale-bot[bot]");
     assert_eq!(
@@ -135,7 +135,7 @@ async fn polling_uses_each_installation_and_an_owner_with_none_is_unreachable() 
     add(&gale, "acme/api").await;
     add(&gale, "other/web").await;
     // The acme Clone came with the installation's token; other has none,
-    // so its Clone used the gale-wide GH_TOKEN.
+    // so its Clone used the GitHub Forge's GH_TOKEN.
     assert!(
         gale.git.seen().iter().any(|p| p.starts_with("ghs_fake-")),
         "{:?}",
@@ -173,11 +173,11 @@ async fn neither_the_private_key_nor_an_installation_token_leaks() {
     ok(
         &gale,
         "PUT",
-        "/api/credential",
+        "/api/forges/github/credential",
         Some(json!({ "kind": "app", "app_id": APP_ID, "command": format!("cat {}", key_file.display()) })),
     )
     .await;
-    let view = ok(&gale, "POST", "/api/credential/test", None).await;
+    let view = ok(&gale, "POST", "/api/forges/github/credential/test", None).await;
     assert_eq!(view["status"], "ok", "{view}");
     assert_eq!(view["from"], "command");
     gale.app.state().poller.poll_now().await;
@@ -207,7 +207,13 @@ async fn an_app_needs_its_id_and_a_key_and_keeps_the_key_on_an_id_change() {
         json!({ "kind": "app", "app_id": APP_ID }),
         json!({ "kind": "token", "app_id": APP_ID, "value": "ghp-x" }),
     ] {
-        let (status, res) = call(&gale, "PUT", "/api/credential", Some(body.clone())).await;
+        let (status, res) = call(
+            &gale,
+            "PUT",
+            "/api/forges/github/credential",
+            Some(body.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(res["error"]["code"], "bad_body");
         assert!(!res.to_string().contains("PRIVATE"), "{res}");
@@ -218,13 +224,13 @@ async fn an_app_needs_its_id_and_a_key_and_keeps_the_key_on_an_id_change() {
     let view = ok(
         &gale,
         "PUT",
-        "/api/credential",
+        "/api/forges/github/credential",
         Some(json!({ "kind": "app", "app_id": 7 })),
     )
     .await;
     assert_eq!(view["app_id"], 7);
     assert_eq!(view["from"], "value");
-    let view = ok(&gale, "POST", "/api/credential/test", None).await;
+    let view = ok(&gale, "POST", "/api/forges/github/credential/test", None).await;
     assert_eq!(view["status"], "ok", "{view}");
     assert_eq!(view["bot"], "other-bot[bot]");
     assert_eq!(view["installations"], json!([]));
@@ -237,11 +243,11 @@ async fn a_wrong_key_fails_the_test_with_words_gale_wrote() {
     ok(
         &gale,
         "PUT",
-        "/api/credential",
+        "/api/forges/github/credential",
         Some(json!({ "kind": "app", "app_id": APP_ID, "value": "not a key" })),
     )
     .await;
-    let view = ok(&gale, "POST", "/api/credential/test", None).await;
+    let view = ok(&gale, "POST", "/api/forges/github/credential/test", None).await;
     assert_eq!(view["status"], "failed");
     assert_eq!(
         view["reason"],
@@ -252,11 +258,11 @@ async fn a_wrong_key_fails_the_test_with_words_gale_wrote() {
     ok(
         &gale,
         "PUT",
-        "/api/credential",
+        "/api/forges/github/credential",
         Some(json!({ "kind": "app", "app_id": 99, "value": APP_KEY_PEM })),
     )
     .await;
-    let view = ok(&gale, "POST", "/api/credential/test", None).await;
+    let view = ok(&gale, "POST", "/api/forges/github/credential/test", None).await;
     assert_eq!(view["status"], "failed");
     assert_eq!(
         view["reason"],
@@ -273,7 +279,7 @@ async fn refresh_finds_a_new_installation_and_clears_unreachable() {
     gale.github.app(APP_ID, "gale-bot");
     gale.github.install("acme");
     use_app(&gale).await;
-    ok(&gale, "POST", "/api/credential/refresh", None).await;
+    ok(&gale, "POST", "/api/forges/github/credential/refresh", None).await;
     gale.git.accept_installation_tokens();
     add(&gale, "other/web").await;
     gale.app.state().poller.poll_now().await;
@@ -283,7 +289,7 @@ async fn refresh_finds_a_new_installation_and_clears_unreachable() {
     );
 
     gale.github.install("other");
-    let view = ok(&gale, "POST", "/api/credential/refresh", None).await;
+    let view = ok(&gale, "POST", "/api/forges/github/credential/refresh", None).await;
     assert_eq!(view["installations"].as_array().unwrap().len(), 2, "{view}");
     gale.app.state().poller.poll_now().await;
 
@@ -378,7 +384,7 @@ report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"complete"}'
     gale.github.fail_mints(true);
     gale.app.state().credential.maintain().await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
-    let view = get(&gale, "/api/credential").await;
+    let view = get(&gale, "/api/forges/github/credential").await;
     assert_eq!(view["installations"][0]["token"], "failed", "{view}");
 
     std::fs::remove_file(&end).unwrap();

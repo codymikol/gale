@@ -37,13 +37,13 @@ async fn a_command_secret_can_be_added_and_listed() {
     let (status, entry) = call(
         &gale,
         "PUT",
-        "/api/secrets/GH_TOKEN",
+        "/api/secrets/API_KEY",
         Some(json!({ "command": "gh auth token" })),
     )
     .await;
 
     assert_eq!(status, StatusCode::OK, "{entry}");
-    assert_eq!(entry["name"], "GH_TOKEN");
+    assert_eq!(entry["name"], "API_KEY");
     assert_eq!(entry["kind"], "command");
     assert_eq!(entry["command"], "gh auth token");
     assert_eq!(entry["status"], "untested");
@@ -190,8 +190,7 @@ async fn deleting_removes_the_entry_and_its_value_file() {
         .iter()
         .map(|e| e["name"].clone())
         .collect();
-    // GH_TOKEN is the first start's (R-SEC-7).
-    assert_eq!(names, vec![json!("GH_TOKEN"), json!("OTHER")]);
+    assert_eq!(names, vec![json!("OTHER")]);
     assert!(
         !gale
             .app
@@ -226,13 +225,13 @@ async fn bad_names_and_bodies_are_400s_that_do_not_quote_the_body() {
         assert_eq!(res["error"]["code"], "bad_body");
         assert!(!res.to_string().contains("sk-"), "{res}");
     }
-    // Only the first start's GH_TOKEN (R-SEC-7) is there.
+    // Nothing was stored.
     let names: Vec<_> = entries(&gale)
         .await
         .iter()
         .map(|e| e["name"].clone())
         .collect();
-    assert_eq!(names, vec![json!("GH_TOKEN")]);
+    assert_eq!(names, Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -421,7 +420,18 @@ async fn the_state_stream_carries_the_gale_wide_snapshot() {
     assert_eq!(first.key, "gale");
     assert_eq!(
         serde_json::from_str::<Value>(&first.data).unwrap(),
-        json!({ "scope": "gale", "entries": [
+        json!({ "scope": "gale", "entries": [] })
+    );
+    let forge = backlog
+        .iter()
+        .find_map(|i| match i {
+            Item::Event(e) if e.key == "forge:github" => Some(e.clone()),
+            _ => None,
+        })
+        .expect("a forge:github snapshot at boot");
+    assert_eq!(
+        serde_json::from_str::<Value>(&forge.data).unwrap(),
+        json!({ "scope": "forge:github", "entries": [
             { "name": "GH_TOKEN", "kind": "command", "command": "gh auth token", "status": "ok" }
         ] })
     );
