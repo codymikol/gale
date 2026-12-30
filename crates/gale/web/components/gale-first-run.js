@@ -21,10 +21,16 @@ class GaleFirstRun extends GaleElement {
   `);
 
   #status = null;
+  #credential;
 
   subscribe() {
     this.listen('status', (status) => {
       this.#status = status;
+      this.render();
+    });
+    this.listen('forge', (forge) => {
+      if (forge.name !== 'github') return;
+      this.#credential = forge.credential;
       this.render();
     });
     this.listen('consumer', () => this.render());
@@ -32,7 +38,7 @@ class GaleFirstRun extends GaleElement {
 
   render() {
     this.hidden = store.all('consumer').length > 0;
-    const view = this.#status?.credential;
+    const view = this.#credential;
     const conditions = (this.#status?.hosts ?? []).flatMap((h) => h.conditions ?? []);
     let body;
     switch (firstRunStep(view)) {

@@ -1,19 +1,20 @@
 //! gale's `status` snapshot (R-API-1), served by `GET /api/status` and
-//! carried on the state stream.
+//! carried on the state stream, and each Forge's `forge` snapshot, carried on
+//! the stream only.
 
 use serde::Serialize;
 
 use crate::admission::walk::{Held, Placed};
 use crate::app::AppState;
 use crate::capacity::{Measurement, Runtime};
-use crate::credential::View;
-use crate::poll::Health;
+use crate::credential::{self, View};
+use crate::poll::{Health, PollState, Poller};
 use crate::settings;
 use crate::store::StoreError;
 
-/// The status document. Later tickets keep growing it (credential and poll
-/// health, live Run Footprints, the Prepare reservation, held Capacity), and
-/// call [`AppState::refresh_status`] whenever something it holds changes.
+/// The status document. Later tickets keep growing it (live Run Footprints,
+/// the Prepare reservation, held Capacity), and call
+/// [`AppState::refresh_status`] whenever something it holds changes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
     /// gale's own version.
@@ -22,10 +23,6 @@ pub struct Status {
     pub schema: u32,
     /// Capacity and conditions per Host. v1 has one, `local`.
     pub hosts: Vec<HostStatus>,
-    /// The gale credential: its kind, source and health, never a token.
-    pub credential: View,
-    /// How polling GitHub is going, and why it stopped if it did (R-POL-5).
-    pub poll: Health,
     /// gale as a whole is Paused: nothing new launches (G-2).
     pub paused: bool,
 }
@@ -92,6 +89,65 @@ pub struct PrepareUse {
 pub struct Condition {
     pub code: &'static str,
     pub sentence: String,
+}
+
+/// One stored Forge as the stream has it (R-FRG-3).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ForgeStatus {
+    pub name: String,
+    pub health: ForgeHealth,
+    /// The wait between its polls.
+    pub interval_seconds: u64,
+    /// Whether that wait is longer than usual to stay within a rate limit.
+    pub stretched: bool,
+    /// How many Consumers it has.
+    pub consumers: usize,
+    /// Its gale credential: kind, source and health, never a token.
+    pub credential: View,
+    /// How polling it is going, and why it stopped if it did (R-POL-5).
+    pub poll: Health,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeHealth {
+    Polling,
+    CredentialFailing,
+    NoConsumers,
+}
+
+impl ForgeStatus {
+    /// The snapshot of `poller`'s Forge as it stands now.
+    pub async fn current(state: &AppState, poller: &Poller) -> anyhow::Result<ForgeStatus> {
+        let forge = poller.forge();
+        let consumers = state.consumers.list().await?;
+        let consumers = consumers.iter().filter(|c| c.forge == forge.name()).count();
+        let credential = forge.view().await?;
+        let poll = poller.health();
+        let health = if consumers == 0 {
+            ForgeHealth::NoConsumers
+        } else if poll.state == PollState::Stopped
+            || matches!(
+                credential.status,
+                credential::Health::Missing | credential::Health::Failed
+            )
+        {
+            // Both: a failed test says so before any poll does, and a stopped
+            // poll holds launches until the next one, whatever a test says.
+            ForgeHealth::CredentialFailing
+        } else {
+            ForgeHealth::Polling
+        };
+        Ok(ForgeStatus {
+            name: forge.name().to_owned(),
+            health,
+            interval_seconds: forge.next_interval().as_secs(),
+            stretched: forge.stretched(),
+            consumers,
+            credential,
+            poll,
+        })
+    }
 }
 
 impl Status {
@@ -179,8 +235,6 @@ impl Status {
             version: env!("CARGO_PKG_VERSION"),
             schema: state.store.schema_version().await?,
             hosts: vec![local],
-            credential: state.credential.view().await?,
-            poll: state.poller.health(),
             paused,
         })
     }

@@ -18,17 +18,18 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::capacity::GIB;
-use crate::credential::Credential;
 use crate::events::{Events, Kind};
+use crate::forge::{Forges, RunCredential};
 use crate::host::{CloneSpec, FetchSpec, Host, HostFailure};
 use crate::prepare::{self, Phase, PreparedRevision, Prepares, Revisions};
 use crate::revision::short;
 use crate::secrets::{
-    GITHUB_FORGE, Name, Resolved, Scope, Secret, Secrets, SecretsError, forge_possessive,
+    GITHUB_FORGE, Resolved, Scope, Secret, Secrets, SecretsError, forge_possessive,
 };
 use crate::settings;
 use crate::spindrift::Labels;
@@ -231,8 +232,7 @@ pub struct Consumers {
     secrets: Secrets,
     host: Arc<dyn Host>,
     prepares: Prepares,
-    /// The forge repos are cloned from: `https://github.com`.
-    git_url: String,
+    forges: Forges,
     /// Each Consumer's clone in progress.
     cloning: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Serialises adds, removals and the end of a clone.
@@ -240,13 +240,13 @@ pub struct Consumers {
     /// Consumers the gale credential cannot see (R-POL-5). In memory only:
     /// the next poll finds out again.
     unreachable: Arc<Mutex<HashMap<String, Unreachable>>>,
-    /// The gale credential, for the App's installation tokens (R-SEC-6).
-    credential: Option<Credential>,
     /// Consumers that are Secrets unavailable (R-SEC-3), with the reason.
     /// In memory only: every admission pass finds out again.
     secrets_unavailable: Arc<Mutex<HashMap<String, String>>>,
     /// Consumers with a fetch in flight: at most one each (R-CON-4).
     fetching: Arc<Mutex<HashSet<String>>>,
+    /// Ticks when a Consumer is added or removed.
+    membership: watch::Sender<u64>,
 }
 
 /// Why a Consumer is Unreachable (R-POL-5).
@@ -256,6 +256,12 @@ enum Unreachable {
     Unseen,
     /// The gale credential is an App with no installation for its owner.
     NoInstallation,
+}
+
+/// What a clone or fetch takes from the Consumer's Forge.
+struct ForgeAccess {
+    token: Option<Secret>,
+    clone_url: String,
 }
 
 /// Why there is no Forge credential to use.
@@ -299,7 +305,6 @@ impl Consumers {
         secrets: Secrets,
         host: Arc<dyn Host>,
         prepares: Prepares,
-        git_url: String,
     ) -> Consumers {
         Consumers {
             store,
@@ -307,19 +312,20 @@ impl Consumers {
             secrets,
             host,
             prepares,
-            git_url: git_url.trim_end_matches('/').to_owned(),
+            forges: Forges::default(),
             cloning: Arc::default(),
             writing: Arc::default(),
+            membership: watch::channel(0).0,
             unreachable: Arc::default(),
-            credential: None,
             secrets_unavailable: Arc::default(),
             fetching: Arc::default(),
         }
     }
 
-    /// Uses `credential`'s App installation tokens as Forge credentials.
-    pub fn with_credential(mut self, credential: Credential) -> Consumers {
-        self.credential = Some(credential);
+    /// Clones and fetches with what each Consumer's Forge gives. Without it,
+    /// neither works.
+    pub fn with_forges(mut self, forges: Forges) -> Consumers {
+        self.forges = forges;
         self
     }
 
@@ -434,8 +440,8 @@ impl Consumers {
         if self.secrets_unavailable(name).is_some() {
             return Ok(None);
         }
-        let token = match self.forge_credential(name).await {
-            Ok(token) => token,
+        let token = match self.forge_access(name).await {
+            Ok(access) => access.token,
             Err(ForgeFailure::Unavailable(why)) => {
                 self.set_secrets_unavailable(name, Some(why.clone()))
                     .await?;
@@ -475,10 +481,8 @@ impl Consumers {
         for snapshot in self.list().await? {
             self.events
                 .publish(Kind::Consumer, &snapshot.name, &snapshot);
-            if snapshot.clone.state == CloneState::Cloning
-                && let Some(repo) = Repo::parse(&snapshot.repo)
-            {
-                self.spawn_clone(snapshot.name, repo);
+            if snapshot.clone.state == CloneState::Cloning {
+                self.spawn_clone(snapshot.name);
             } else if snapshot.clone.state == CloneState::Cloned
                 && let Some(tip) = &snapshot.clone.tip
                 && snapshot
@@ -678,7 +682,8 @@ impl Consumers {
         )
         .await?;
         let snapshot = self.publish(&name).await?;
-        self.spawn_clone(name, repo);
+        self.membership.send_modify(|n| *n += 1);
+        self.spawn_clone(name);
         Ok(snapshot)
     }
 
@@ -736,7 +741,12 @@ impl Consumers {
                 removed: true,
             },
         );
+        self.membership.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    pub fn membership(&self) -> watch::Receiver<u64> {
+        self.membership.subscribe()
     }
 
     /// Sets the most Runs at once (`None` for no limit).
@@ -864,12 +874,12 @@ impl Consumers {
         self.publish(name).await
     }
 
-    fn spawn_clone(&self, name: String, repo: Repo) {
+    fn spawn_clone(&self, name: String) {
         let this = self.clone();
         let mut cloning = self.cloning.lock().unwrap();
         let key = name.clone();
         let task = tokio::spawn(async move {
-            let outcome = this.clone_now(&name, &repo).await;
+            let outcome = this.clone_now(&name).await;
             let _writing = this.writing.lock().await;
             if let Err(err) = this.finish_clone(&name, outcome).await {
                 tracing::error!(%err, consumer = %name, "could not record a clone");
@@ -881,62 +891,43 @@ impl Consumers {
         }
     }
 
-    async fn clone_now(&self, name: &str, repo: &Repo) -> Result<crate::host::Cloned, HostFailure> {
-        let token = self.forge_credential(name).await.map_err(|f| match f {
+    async fn clone_now(&self, name: &str) -> Result<crate::host::Cloned, HostFailure> {
+        let access = self.forge_access(name).await.map_err(|f| match f {
             ForgeFailure::Unavailable(why) => HostFailure(capitalise(&why) + "."),
             ForgeFailure::Other(why) => HostFailure(why),
         })?;
         let spec = CloneSpec {
             consumer: name.to_owned(),
-            url: format!("{}/{}.git", self.git_url, repo.full()),
-            token,
+            url: access.clone_url,
+            token: access.token,
         };
         self.host.clone_consumer(spec).await
     }
 
-    /// The Consumer's Forge credential (R-SEC-6): its own `GH_TOKEN`
-    /// Secret, else the App's installation token for its owner, else the
-    /// GitHub Forge's `GH_TOKEN`, or none at all (an anonymous clone) when there
-    /// is none of those.
-    async fn forge_credential(&self, consumer: &str) -> Result<Option<Secret>, ForgeFailure> {
-        let name = Name::parse(FORGE_SECRET).expect("a valid name");
-        let own = Scope::Consumer(consumer.to_owned());
-        let has_own = match self.secrets.entry(&own, &name).await {
-            Ok(_) => true,
-            Err(SecretsError::NotFound) => false,
-            Err(err) => {
+    /// What a clone or fetch of the Consumer needs of its Forge: the URL,
+    /// and the Forge credential (R-SEC-6), or none at all (an anonymous
+    /// clone) when none is set.
+    async fn forge_access(&self, consumer: &str) -> Result<ForgeAccess, ForgeFailure> {
+        let access = self
+            .forges
+            .run_forge(&self.store, consumer)
+            .await
+            .map_err(|err| {
                 tracing::error!(%err, "could not read the Forge credential");
-                return Err(ForgeFailure::Other(
-                    "gale could not read the Forge credential.".into(),
-                ));
-            }
-        };
-        if !has_own && let Some(credential) = &self.credential {
-            let owner = self.owner_of(consumer).await.map_err(|err| {
-                tracing::error!(%err, "could not read a Consumer");
                 ForgeFailure::Other("gale could not read the Forge credential.".into())
             })?;
-            match credential.app_forge(&owner).await {
-                Ok(Ok(Some(app))) => return Ok(Some(app.token)),
-                Ok(Ok(None)) => {}
-                Ok(Err(failure)) => {
-                    return Err(ForgeFailure::Unavailable(format!(
-                        "the Forge credential, {failure}"
-                    )));
-                }
-                Err(err) => {
-                    tracing::error!(%err, "could not read the gale credential");
-                    return Err(ForgeFailure::Other(
-                        "gale could not read the Forge credential.".into(),
-                    ));
-                }
-            }
-        }
-        match self.secrets.resolve_for(consumer, &name).await {
-            Ok(Resolved {
+        let token = match access.credential {
+            RunCredential::Unset => None,
+            RunCredential::Minted(Ok(token))
+            | RunCredential::Entry(Resolved {
                 value: Ok(token), ..
-            }) => Ok(Some(token)),
-            Ok(Resolved {
+            }) => Some(token),
+            RunCredential::Minted(Err(failure)) => {
+                return Err(ForgeFailure::Unavailable(format!(
+                    "the Forge credential, {failure}"
+                )));
+            }
+            RunCredential::Entry(Resolved {
                 scope,
                 value: Err(failure),
             }) => {
@@ -945,34 +936,16 @@ impl Consumers {
                     Scope::Forge(name) => forge_possessive(&name),
                     Scope::Consumer(c) => format!("{c}'s own"),
                 };
-                Err(ForgeFailure::Unavailable(format!(
-                    "the Forge credential, {whose} {FORGE_SECRET}, did not resolve ({failure})"
-                )))
+                return Err(ForgeFailure::Unavailable(format!(
+                    "the Forge credential, {whose} {}, did not resolve ({failure})",
+                    access.secret
+                )));
             }
-            Err(SecretsError::NotFound) => Ok(None),
-            Err(err) => {
-                tracing::error!(%err, "could not resolve the Forge credential");
-                Err(ForgeFailure::Other(
-                    "gale could not read the Forge credential.".into(),
-                ))
-            }
-        }
-    }
-
-    /// The owner of the Consumer's repo.
-    async fn owner_of(&self, consumer: &str) -> Result<String, StoreError> {
-        let name = consumer.to_owned();
-        let repo = self
-            .store
-            .call(move |conn| {
-                conn.query_row("SELECT repo FROM consumers WHERE name = ?1", [name], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()
-            })
-            .await?
-            .unwrap_or_default();
-        Ok(Repo::owner_of(&repo).to_owned())
+        };
+        Ok(ForgeAccess {
+            token,
+            clone_url: access.clone_url,
+        })
     }
 
     async fn finish_clone(

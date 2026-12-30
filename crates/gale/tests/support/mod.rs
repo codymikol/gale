@@ -196,6 +196,31 @@ impl TestGale {
         }
     }
 
+    /// The `forge` snapshot of the stored Forge `name` the state stream serves,
+    /// once it has caught up with how the Forge stands now.
+    pub async fn forge(&self, name: &str) -> serde_json::Value {
+        let state = self.app.state();
+        let poller = state.poller.each().iter().find(|p| p.forge_name() == name);
+        let poller = poller.unwrap_or_else(|| panic!("no Forge {name}"));
+        let (mut served, mut current) = (None, serde_json::Value::Null);
+        for _ in 0..400 {
+            let (items, _) = state.events.subscribe(None);
+            served = items.iter().find_map(|item| match item {
+                gale::events::Item::Event(e) if e.kind.as_str() == "forge" && e.key == name => {
+                    Some(serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+                }
+                _ => None,
+            });
+            let forge = gale::status::ForgeStatus::current(state, poller).await;
+            current = serde_json::to_value(forge.unwrap()).unwrap();
+            if served.as_ref() == Some(&current) {
+                return current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("forge {name} serves {served:#?}, not {current:#}");
+    }
+
     pub fn router(&self) -> Router {
         self.app.router()
     }

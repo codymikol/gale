@@ -8,7 +8,7 @@
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::app::AppState;
-use crate::consumers::Repo;
+use crate::forge::ForgeError;
 use crate::poll::QueueKind;
 use crate::runs::{self, ControlError, Launch, Run, RunsError};
 use crate::settings;
@@ -31,17 +31,7 @@ pub async fn retry(state: &AppState, id: &str, actor: Actor) -> Result<Run, Cont
             run.status
         )));
     }
-    if let Some(live) = state
-        .runs
-        .live_for(&run.consumer)
-        .into_iter()
-        .find(|r| r.issue == run.issue)
-    {
-        return Err(ControlError::IssueLive(format!(
-            "#{} has a live Run ({}, {}).",
-            run.issue, live.id, live.status
-        )));
-    }
+    refuse_if_live(state, &run)?;
     let gone = |_| ControlError::Failed(format!("{} is no longer a Consumer.", run.consumer));
     let consumer = state.consumers.get(&run.consumer).await.map_err(gone)?;
     let prepared = state
@@ -61,23 +51,27 @@ pub async fn retry(state: &AppState, id: &str, actor: Actor) -> Result<Run, Cont
         labels.in_progress.clone(),
         STARTUP_FAILED_LABEL.to_owned(),
     ];
-    let owner = Repo::owner_of(&consumer.repo);
-    let token = match state.credential.token_for(owner).await? {
-        Ok(token) => token,
-        Err(failure) => {
-            return Err(ControlError::Failed(format!(
-                "gale has no working GitHub credential to re-label #{}: {}",
-                run.issue,
-                failure.reason()
-            )));
-        }
-    };
-    state
-        .github
-        .relabel(&token, &consumer.repo, run.issue, &add, &remove)
+    let forge = state
+        .poller
+        .of(&run.consumer)
         .await
-        .map_err(|why| {
-            ControlError::Failed(format!("Could not re-label #{}: {why}.", run.issue))
+        .ok_or_else(|| {
+            ControlError::Failed(format!("gale has no adapter for {}'s Forge.", run.consumer))
+        })?
+        .forge();
+    forge
+        .relabel(&consumer.repo, run.issue, &add, &remove, false)
+        .await
+        .map_err(|err| match err {
+            ForgeError::Stopped(why) => ControlError::Failed(format!(
+                "gale has no working {} credential to re-label #{}: {why}",
+                forge.title(),
+                run.issue,
+            )),
+            ForgeError::Failed(why) => {
+                ControlError::Failed(format!("Could not re-label #{}: {why}.", run.issue))
+            }
+            ForgeError::Store(err) => err.into(),
         })?;
     actions::record(
         &state.store,
@@ -100,6 +94,25 @@ pub async fn retry(state: &AppState, id: &str, actor: Actor) -> Result<Run, Cont
     Ok(run)
 }
 
+/// Refuses while something is working on the Run's issue.
+fn refuse_if_live(state: &AppState, run: &Run) -> Result<(), ControlError> {
+    match state
+        .runs
+        .live_for(&run.consumer)
+        .into_iter()
+        .find(|r| r.issue == run.issue)
+    {
+        Some(live) => Err(ControlError::IssueLive(format!(
+            "#{} has a live Run ({}, {}).",
+            run.issue, live.id, live.status
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// How often recover resolves afresh because something changed under it.
+const RECOVER_ATTEMPTS: usize = 3;
+
 /// Recover (R-RUN-6): launches `spindrift recover <N>` for the Run's issue
 /// now, as `actor`. Only for a Run that settled failed with its work still
 /// there to land (an outbox bundle or an open PR), and only while nothing
@@ -117,33 +130,60 @@ pub async fn recover(state: &AppState, id: &str, actor: Actor) -> Result<Run, Co
             run.status
         )));
     }
-    let _launching = state.runs.hold_launches().await;
-    if let Some(live) = state
-        .runs
-        .live_for(&run.consumer)
-        .into_iter()
-        .find(|r| r.issue == run.issue)
-    {
-        return Err(ControlError::IssueLive(format!(
-            "#{} has a live Run ({}, {}).",
-            run.issue, live.id, live.status
-        )));
-    }
-    state
-        .consumers
-        .get(&run.consumer)
-        .await
-        .map_err(|_| ControlError::Failed(format!("{} is no longer a Consumer.", run.consumer)))?;
-    let prepared = state
-        .prepares
-        .prepared(&run.consumer)
-        .await?
-        .ok_or_else(|| {
-            ControlError::Failed(format!(
-                "{} has no Prepared revision to launch from.",
-                run.consumer
-            ))
+    let failed = |err| match err {
+        RunsError::Store(err) => err.into(),
+        other => ControlError::Failed(format!(
+            "Could not launch a recover of #{}: {other}",
+            run.issue
+        )),
+    };
+    // Before the lock: a Secret's Command or a token mint may be slow, and
+    // must not hold up admission. Errors wait for the checks under it, and
+    // whatever changed meanwhile is resolved again.
+    // Nor should it hold up the plainest refusal, so that one is made twice.
+    let mut attempts = 0;
+    let (_launching, ready) = loop {
+        attempts += 1;
+        refuse_if_live(state, &run)?;
+        let early = match state.prepares.prepared(&run.consumer).await? {
+            Some(prepared) => {
+                let resolution = state.runs.resolve(&run.consumer, &prepared).await;
+                Some((prepared, resolution))
+            }
+            None => None,
+        };
+        let launching = state.runs.hold_launches().await;
+        refuse_if_live(state, &run)?;
+        state.consumers.get(&run.consumer).await.map_err(|_| {
+            ControlError::Failed(format!("{} is no longer a Consumer.", run.consumer))
         })?;
+        let Some(now) = state.prepares.prepared(&run.consumer).await? else {
+            break (launching, None);
+        };
+        if let Some((prepared, resolution)) = early
+            && prepared == now
+        {
+            let stale = match &resolution {
+                Ok(resolution) => !state.runs.is_current(resolution).await.map_err(failed)?,
+                Err(_) => false,
+            };
+            if !stale {
+                break (launching, Some((prepared, resolution)));
+            }
+        }
+        if attempts == RECOVER_ATTEMPTS {
+            return Err(ControlError::Failed(format!(
+                "Could not launch a recover of #{}: its Secrets or Prepared revision kept changing.",
+                run.issue
+            )));
+        }
+    };
+    let (prepared, resolution) = ready.ok_or_else(|| {
+        ControlError::Failed(format!(
+            "{} has no Prepared revision to launch from.",
+            run.consumer
+        ))
+    })?;
     let overhead = settings::load(&state.store).await?.overhead_bytes;
     actions::record(
         &state.store,
@@ -157,25 +197,20 @@ pub async fn recover(state: &AppState, id: &str, actor: Actor) -> Result<Run, Co
         },
     )
     .await?;
+    let launch = Launch {
+        consumer: run.consumer.clone(),
+        kind: QueueKind::Recover,
+        issue: run.issue,
+        title: run.title.clone(),
+        footprint_bytes: runs::footprint(&prepared, overhead),
+        prepared,
+        actor,
+        failed_recover: false,
+    };
     let launched = state
         .runs
-        .launch(Launch {
-            consumer: run.consumer.clone(),
-            kind: QueueKind::Recover,
-            issue: run.issue,
-            title: run.title.clone(),
-            footprint_bytes: runs::footprint(&prepared, overhead),
-            prepared,
-            actor,
-            failed_recover: false,
-        })
+        .launch(launch, resolution.map_err(failed)?)
         .await
-        .map_err(|err| match err {
-            RunsError::Store(err) => err.into(),
-            other => ControlError::Failed(format!(
-                "Could not launch a recover of #{}: {other}",
-                run.issue
-            )),
-        })?;
+        .map_err(failed)?;
     Ok(launched)
 }

@@ -74,8 +74,8 @@ async fn a_fresh_start_with_gh_logged_in_has_a_working_token_and_gh_token() {
         secrets["entries"],
         json!([{ "name": "GH_TOKEN", "kind": "command", "command": "gh auth token", "status": "ok" }])
     );
-    let status = get(&gale, "/api/status").await;
-    assert_eq!(status["credential"], credential);
+    let forge = gale.forge("github").await;
+    assert_eq!(forge["credential"], credential);
     // gale asked GitHub with the token `gh auth token` printed.
     assert_eq!(gale.github.seen(), vec![TOKEN.to_owned()]);
 
@@ -102,10 +102,7 @@ async fn a_fresh_start_without_gh_shows_why_the_credential_fails() {
     let credential = get(&gale, "/api/forges/github/credential").await;
     assert_eq!(credential["status"], "failed");
     assert_eq!(credential["reason"], "exit 1");
-    assert_eq!(
-        get(&gale, "/api/status").await["credential"]["status"],
-        "failed"
-    );
+    assert_eq!(gale.forge("github").await["credential"]["status"], "failed");
     assert!(gale.github.seen().is_empty());
 }
 
@@ -198,7 +195,7 @@ async fn a_token_github_rejects_fails_its_test() {
 
     assert_eq!(view["status"], "failed");
     assert_eq!(view["reason"], "GitHub rejected the token (401)");
-    assert_eq!(get(&gale, "/api/status").await["credential"], view);
+    assert_eq!(gale.forge("github").await["credential"], view);
 }
 
 #[tokio::test]
@@ -269,7 +266,7 @@ async fn when_re_resolving_does_not_help_gale_stops_and_says_why() {
     let failure = credential.rejected(&token).await.unwrap().unwrap_err();
 
     assert_eq!(failure.reason(), "GitHub rejected the token (401)");
-    let view = get(&gale, "/api/status").await["credential"].clone();
+    let view = gale.forge("github").await["credential"].clone();
     assert_eq!(view["status"], "failed");
     assert_eq!(view["reason"], "GitHub rejected the token (401)");
     // No more resolving until the Operator acts…
@@ -321,7 +318,7 @@ async fn a_token_expiring_within_a_week_raises_a_warning_in_status() {
         .expiration(&gale::github::format_expiration(in_3_days));
     post(&gale, "test").await;
 
-    let warning = get(&gale, "/api/status").await["credential"]["warning"].clone();
+    let warning = gale.forge("github").await["credential"]["warning"].clone();
     let day = &gale::github::rfc3339(in_3_days)[..10];
     assert_eq!(
         warning,

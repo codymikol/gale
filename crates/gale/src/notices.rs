@@ -12,8 +12,8 @@
 //!   recover leaves its issue a `recover` row: gale is still recovering it,
 //!   and says so with a `problem` when it stops (the Queue's `failed` item).
 //! - **Problems that hold**, read off the published snapshots (`consumer`,
-//!   `queue`, `status`): each snapshot says which problems hold now in its
-//!   scope ([`triggers`]). A problem raises a Notice when it begins, is
+//!   `queue`, `status`, `forge`): each snapshot says which problems hold now
+//!   in its scope ([`triggers`]). A problem raises a Notice when it begins, is
 //!   remembered in `notice_holds` while it holds, and can raise another only
 //!   after it clears. The Operator's own Actions are not triggers.
 //!
@@ -215,6 +215,12 @@ impl Notices {
                     )?;
                     if added == 1 {
                         raised.push(insert(&tx, Level::Problem, &t.key, &t.subject, &t.text)?);
+                    } else {
+                        // Held by a scope that used to show it: it is ours now.
+                        tx.execute(
+                            "UPDATE notice_holds SET scope = ?2 WHERE key = ?1",
+                            params![t.key, scope],
+                        )?;
                     }
                 }
                 tx.commit()?;
@@ -448,7 +454,8 @@ pub fn triggers(kind: Kind, key: &str, data: &Value, now: i64) -> Option<(String
             data["polled_at"].as_str()?;
             Some((scope, queue_triggers(key, data)))
         }
-        Kind::Status => Some(("status".to_owned(), status_triggers(data, now))),
+        Kind::Status => Some(("status".to_owned(), status_triggers(data))),
+        Kind::Forge => Some((format!("forge:{key}"), forge_triggers(key, data, now))),
         _ => None,
     }
 }
@@ -510,38 +517,46 @@ fn queue_triggers(consumer: &str, data: &Value) -> Vec<Trigger> {
         .collect()
 }
 
-fn status_triggers(data: &Value, now: i64) -> Vec<Trigger> {
+fn forge_triggers(forge: &str, data: &Value, now: i64) -> Vec<Trigger> {
     let mut out = Vec::new();
+    let subject = format!("settings={forge}");
     let credential = &data["credential"];
     if let Some(warning) = credential["warning"].as_str() {
         let expired = credential["expires_at"]
             .as_str()
             .and_then(crate::github::parse_rfc3339)
             .is_some_and(|at| at <= now);
+        let state = if expired { "expired" } else { "expiring" };
         out.push(Trigger {
-            key: format!(
-                "credential:{}",
-                if expired { "expired" } else { "expiring" }
-            ),
-            subject: "settings=github".into(),
+            // GitHub's keys predate other Forges, and installs hold them.
+            key: match forge {
+                "github" => format!("credential:{state}"),
+                _ => format!("forge:{forge}:credential:{state}"),
+            },
+            subject: subject.clone(),
             text: warning.to_owned(),
         });
     }
-    // A Token GitHub turned away: gale stopped (expired or revoked).
+    // A Token the Forge turned away: gale stopped (expired or revoked).
     if credential["status"] == "failed"
         && credential["reason"]
             .as_str()
             .is_some_and(|r| r.contains("rejected"))
     {
         out.push(Trigger {
-            key: "forge:github:credential:rejected".into(),
-            subject: "settings=github".into(),
+            key: format!("forge:{forge}:credential:rejected"),
+            subject,
             text: format!(
                 "The gale credential stopped working: {}",
                 credential["reason"].as_str().unwrap_or_default()
             ),
         });
     }
+    out
+}
+
+fn status_triggers(data: &Value) -> Vec<Trigger> {
+    let mut out = Vec::new();
     for host in data["hosts"].as_array().into_iter().flatten() {
         let name = host["name"].as_str().unwrap_or("local");
         for (code, sentence) in conditions(host) {
@@ -639,29 +654,72 @@ mod tests {
     fn the_credential_expiring_and_expired_are_different_problems() {
         let at = "2026-12-28T00:00:00Z";
         let at_unix = crate::github::parse_rfc3339(at).unwrap();
+        let forge = json!({
+            "name": "github",
+            "credential": {"status": "ok", "expires_at": at, "warning": "Soon."}
+        });
         let status = json!({
-            "credential": {"status": "ok", "expires_at": at, "warning": "Soon."},
             "hosts": [{"name": "local", "conditions": [
                 {"code": "no_linux_builder", "sentence": "No Linux builder."},
                 {"code": "paused", "sentence": "Paused."}
             ]}]
         });
         assert_eq!(
-            keys(Kind::Status, "", status.clone(), at_unix - 1),
-            ["credential:expiring", "host:local:no_linux_builder"]
+            keys(Kind::Forge, "github", forge.clone(), at_unix - 1),
+            ["credential:expiring"]
+        );
+        assert_eq!(
+            keys(Kind::Forge, "github", forge.clone(), at_unix),
+            ["credential:expired"]
+        );
+        assert_eq!(
+            keys(Kind::Forge, "other", forge, at_unix),
+            ["forge:other:credential:expired"]
         );
         assert_eq!(
             keys(Kind::Status, "", status, at_unix),
-            ["credential:expired", "host:local:no_linux_builder"]
+            ["host:local:no_linux_builder"]
         );
         let rejected = json!({"credential": {
             "status": "failed", "reason": "GitHub rejected the token (401)"
-        }, "hosts": []});
+        }});
         assert_eq!(
-            keys(Kind::Status, "", rejected, 0),
+            keys(Kind::Forge, "github", rejected.clone(), 0),
             ["forge:github:credential:rejected"]
         );
-        let missing = json!({"credential": {"status": "failed", "reason": "exit 1"}, "hosts": []});
-        assert_eq!(keys(Kind::Status, "", missing, 0), Vec::<String>::new());
+        assert_eq!(
+            keys(Kind::Forge, "other", rejected, 0),
+            ["forge:other:credential:rejected"]
+        );
+        let missing = json!({"credential": {"status": "failed", "reason": "exit 1"}});
+        assert_eq!(
+            keys(Kind::Forge, "github", missing, 0),
+            Vec::<String>::new()
+        );
+    }
+
+    /// An install upgrades while holding a credential problem under the
+    /// `status` scope.
+    #[tokio::test]
+    async fn a_held_problem_moving_scope_is_not_raised_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("gale.db")).await.unwrap();
+        let notices = Notices::new(store, Events::new(), Duration::ZERO)
+            .await
+            .unwrap();
+        let t = Trigger {
+            key: "credential:expiring".into(),
+            subject: "settings=github".into(),
+            text: "Soon.".into(),
+        };
+        let held = vec![t.clone()];
+        assert_eq!(notices.hold("status", held.clone()).await.unwrap().len(), 1);
+        assert_eq!(
+            notices.hold("forge:github", held.clone()).await.unwrap(),
+            []
+        );
+        // The `status` snapshot no longer shows it.
+        assert_eq!(notices.hold("status", Vec::new()).await.unwrap(), []);
+        assert_eq!(notices.hold("forge:github", held).await.unwrap(), []);
     }
 }

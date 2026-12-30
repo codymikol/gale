@@ -12,9 +12,9 @@ import { esc } from '../html.js';
  * an App, its installations (owner, Consumers covered, requests left this
  * hour) and the owners with no installation along with the Consumers that
  * makes Unreachable; the shared rate-limit warning under a Token; the
- * Forge's GH_TOKEN; and each Consumer's Forge credential. It follows
- * `status.credential`; the form keeps what the Operator typed while that
- * updates. The Value and the private key are write-only.
+ * Forge's GH_TOKEN; and each Consumer's Forge credential. It follows the
+ * `github` Forge's snapshot; the form keeps what the Operator typed while
+ * that updates. The Value and the private key are write-only.
  */
 class GaleGithubSettings extends GaleElement {
   static styles = sheet(`
@@ -54,8 +54,9 @@ class GaleGithubSettings extends GaleElement {
   #busy = false;
 
   subscribe() {
-    this.listen('status', (status) => {
-      this.#view = status.credential ?? null;
+    this.listen('forge', (forge) => {
+      if (forge.name !== GITHUB.forge) return;
+      this.#view = forge.credential;
       this.#renderFacts();
       this.#ensureForm();
       this.#renderInstallations();

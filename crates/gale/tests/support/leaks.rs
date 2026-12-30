@@ -165,7 +165,10 @@ impl TestGale {
                 text.push_str(&String::from_utf8_lossy(&data));
             }
         }
-        assert!(text.contains("event:"), "read nothing from the stream");
+        assert!(
+            text.contains("event: forge"),
+            "read no Forge from the stream"
+        );
         text
     }
 }

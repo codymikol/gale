@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use serde_json::{Value, json};
@@ -147,6 +148,9 @@ struct Inner {
     failing_writes: bool,
     /// Whether `Refs` queries fail (502).
     failing_refs: bool,
+    failing_polls: bool,
+    /// Whether every request fails (502).
+    failing_all: bool,
 }
 
 #[derive(Clone)]
@@ -174,6 +178,7 @@ impl FakeGitHub {
                 "/repos/{owner}/{name}/issues/{number}/labels/{label}",
                 delete(remove_label),
             )
+            .layer(from_fn_with_state(inner.clone(), outage))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -312,6 +317,16 @@ impl FakeGitHub {
         self.inner.lock().unwrap().failing_refs = failing;
     }
 
+    /// Makes every `Poll` query fail with 502 (or work again).
+    pub fn fail_polls(&self, failing: bool) {
+        self.inner.lock().unwrap().failing_polls = failing;
+    }
+
+    /// Makes every request fail with 502 (or work again).
+    pub fn fail_all(&self, failing: bool) {
+        self.inner.lock().unwrap().failing_all = failing;
+    }
+
     /// Makes minting installation tokens fail (or work again).
     pub fn fail_mints(&self, failing: bool) {
         self.inner
@@ -332,6 +347,17 @@ impl FakeGitHub {
             .as_ref()
             .map_or(0, |a| a.minted)
     }
+}
+
+async fn outage(
+    State(inner): State<Arc<Mutex<Inner>>>,
+    request: Request,
+    next: Next,
+) -> axum::response::Response {
+    if inner.lock().unwrap().failing_all {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    next.run(request).await
 }
 
 /// The fixture GitHub App private key (PKCS#1 PEM, as GitHub hands it out).
@@ -515,7 +541,7 @@ async fn graphql(
         op: op.clone(),
         variables: vars.clone(),
     });
-    if inner.failing_refs && op == "Refs" {
+    if (inner.failing_refs && op == "Refs") || (inner.failing_polls && op == "Poll") {
         return StatusCode::BAD_GATEWAY.into_response();
     }
     let mut data = serde_json::Map::new();
@@ -572,7 +598,14 @@ async fn graphql(
                     let mut issues: Vec<&FakeIssue> = repo
                         .issues
                         .iter()
-                        .filter(|is| is.open && is.labels.iter().any(|l| labels.contains(&&**l)))
+                        .filter(|is| {
+                            // GitHub matches a label whatever its case.
+                            is.open
+                                && is
+                                    .labels
+                                    .iter()
+                                    .any(|l| labels.iter().any(|q| l.eq_ignore_ascii_case(q)))
+                        })
                         .collect();
                     issues.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                     let nodes: Vec<Value> = issues

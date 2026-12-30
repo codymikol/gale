@@ -329,3 +329,23 @@ async fn a_consumer_turning_unhealthy_raises_one_problem_until_it_clears_and_ret
     })
     .await;
 }
+
+/// R-NOT-1: the credential is on the `forge` snapshot, and a Forge with no
+/// Consumers still raises its problems.
+#[tokio::test]
+async fn a_rejected_credential_raises_a_notice() {
+    let gale = TestGale::start().await;
+    gale.github.reject(support::github::TOKEN);
+    let res = gale
+        .send_authed(request("POST", "/api/forges/github/credential/test"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let all = until_notices(&gale, 1).await;
+    assert_eq!(all[0]["subject"], "settings=github");
+    let text = all[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("The gale credential stopped working"),
+        "{text}"
+    );
+}

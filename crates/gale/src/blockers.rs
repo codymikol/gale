@@ -5,17 +5,20 @@
 //!   taking the contiguous list after the keyword (`#N`, `,`, `/`, spaces,
 //!   `and`) and stopping at the first prose word;
 //! - a `## Blocked by` section's `-`/`*` bullets, which may also name
-//!   `owner/repo#N` or an issue URL (cross-repo refs, spindrift v0.36.2);
+//!   `owner/repo#N` or an issue URL on the Forge's own base URL (cross-repo
+//!   refs, spindrift v0.36.2);
 //! - fenced code (```` ``` ```` / `~~~`) and inline code spans are ignored.
 //!
 //! spindrift reads these only when an issue has no native dependency links.
+
+use crate::consumers;
 
 /// One declared blocker.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ref {
     /// `#N` in the issue's own repo.
     Local(u64),
-    /// `owner/repo#N` or `https://github.com/owner/repo/issues/N`.
+    /// `owner/repo#N` or `<base URL>/owner/repo/issues/N`.
     Foreign { repo: String, number: u64 },
 }
 
@@ -29,8 +32,15 @@ impl Ref {
     }
 }
 
-/// Every blocker `body` declares, in order of first mention.
+/// Every blocker a GitHub issue's `body` declares, in order of first mention.
 pub fn parse_refs(body: &str) -> Vec<Ref> {
+    parse_refs_under(body, consumers::GITHUB)
+}
+
+/// [`parse_refs`] for the Forge at `base_url`, the only one whose issue URLs
+/// are references.
+pub fn parse_refs_under(body: &str, base_url: &str) -> Vec<Ref> {
+    let url = format!("{}/", base_url.trim_end_matches('/'));
     let mut refs: Vec<Ref> = Vec::new();
     let mut add = |r: Ref| {
         if !refs.contains(&r) {
@@ -57,7 +67,7 @@ pub fn parse_refs(body: &str) -> Vec<Ref> {
             in_section = false;
         }
         if in_section && is_bullet(&line) {
-            for r in bullet_refs(&line) {
+            for r in bullet_refs(&line, &url) {
                 add(r);
             }
         }
@@ -120,13 +130,12 @@ fn is_repo_char(c: char) -> bool {
 }
 
 /// The refs in a section bullet: issue URLs, `owner/repo#N` and `#N`.
-fn bullet_refs(line: &str) -> Vec<Ref> {
-    const URL: &str = "https://github.com/";
+fn bullet_refs(line: &str, url: &str) -> Vec<Ref> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < line.len() {
         let rest = &line[i..];
-        if let Some(path) = rest.strip_prefix(URL) {
+        if let Some(path) = rest.strip_prefix(url) {
             let mut parts = path.splitn(4, '/');
             if let (Some(owner), Some(name), Some("issues"), Some(tail)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
@@ -136,10 +145,10 @@ fn bullet_refs(line: &str) -> Vec<Ref> {
                     repo: format!("{owner}/{name}"),
                     number,
                 });
-                i += URL.len() + owner.len() + name.len() + "/issues/".len() + len + 1;
+                i += url.len() + owner.len() + name.len() + "/issues/".len() + len + 1;
                 continue;
             }
-            i += URL.len();
+            i += url.len();
             continue;
         }
         if let Some(after) = rest.strip_prefix('#')

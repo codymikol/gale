@@ -82,7 +82,7 @@ async fn an_app_lists_its_installations_on_refresh() {
         view["installations"],
         json!([{ "id": id, "owner": "acme", "token": "ok", "requests_left": 4990 }])
     );
-    assert_eq!(get(&gale, "/api/status").await["credential"], view);
+    assert_eq!(gale.forge("github").await["credential"], view);
 }
 
 async fn until(gale: &TestGale, path: &str, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -269,8 +269,8 @@ async fn a_wrong_key_fails_the_test_with_words_gale_wrote() {
         "GitHub rejected the App's ID or private key (401)"
     );
     // Polling stops for all of gale until it works.
-    let status = get(&gale, "/api/status").await;
-    assert_eq!(status["credential"]["status"], "failed");
+    let forge = gale.forge("github").await;
+    assert_eq!(forge["credential"]["status"], "failed");
 }
 
 #[tokio::test]
