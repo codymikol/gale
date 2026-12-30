@@ -55,7 +55,7 @@ class GaleFirstRun extends GaleElement {
         body = `<h2>First, give gale a GitHub credential</h2>
           <p class="muted">gale polls your repos with it. A Token from <code>gh auth token</code> or a personal access token will do.</p>
           ${view?.kind ? `<p class="why">${esc(statusText(view))}</p>` : ''}
-          <button type="button" class="primary" data-go="settings=github">Set up GitHub</button>`;
+          <button type="button" class="primary" data-go="settings=forges">Set up GitHub</button>`;
     }
     this.shadowRoot.innerHTML = `${body}
       ${conditions.length ? `<ul>${conditions.map((c) => `<li>${esc(c.sentence)}</li>`).join('')}</ul>` : ''}`;

@@ -9,8 +9,13 @@ const { sourceText, statusText, changeFor, ago } = secrets;
 
 test('settings routes land on their tab, defaulting to the first', () => {
   assert.deepEqual(parseRoute('#settings=secrets'), { name: 'settings', tab: 'secrets' });
-  assert.deepEqual(parseRoute('#settings=nope'), { name: 'settings', tab: 'github' });
-  assert.deepEqual(SETTINGS_TABS.map(([id]) => id), ['github', 'secrets', 'capacity', 'history', 'browser']);
+  assert.deepEqual(parseRoute('#settings=nope'), { name: 'settings', tab: 'forges' });
+  assert.deepEqual(SETTINGS_TABS.map(([id]) => id), ['forges', 'secrets', 'capacity', 'history', 'browser']);
+});
+
+test('the Forges tab can name the Forge it opens on, and stored notices still reach it', () => {
+  assert.deepEqual(parseRoute('#settings=forges&forge=github'), { name: 'settings', tab: 'forges', forge: 'github' });
+  assert.deepEqual(parseRoute('#settings=github'), { name: 'settings', tab: 'forges' });
 });
 
 test('other panel routes parse, and no hash means no panel', () => {

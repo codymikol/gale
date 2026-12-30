@@ -89,7 +89,7 @@ pub struct Notice {
     pub level: Level,
     /// The panel it is about, as a URL hash without `#`: `issue=api/4`,
     /// `issue=api/4&run=<id>`, `consumer=api`, `capacity`,
-    /// `settings=github`.
+    /// `settings=forges&forge=github`.
     pub subject: String,
     /// What happened, as a sentence.
     pub text: String,
@@ -523,7 +523,7 @@ fn forge_triggers(forge: &str, data: &Value, now: i64) -> Vec<Trigger> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let subject = format!("settings={forge}");
+    let subject = format!("settings=forges&forge={forge}");
     let credential = &data["credential"];
     if let Some(warning) = credential["warning"].as_str() {
         let expired = credential["expires_at"]

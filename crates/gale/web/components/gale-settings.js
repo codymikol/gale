@@ -12,7 +12,7 @@ import { esc } from '../html.js';
  * here. Tickets add theirs to `TAB_ELEMENTS`; tabs not built yet say so.
  */
 export const TAB_ELEMENTS = {
-  github: 'gale-github-settings',
+  forges: 'gale-forges',
   secrets: 'gale-secrets-settings',
   capacity: 'gale-settings-capacity',
   history: 'gale-settings-history',
@@ -188,20 +188,30 @@ class GaleSettings extends GaleElement {
     .muted { color: var(--muted); }
   `);
 
-  static observedAttributes = ['tab'];
+  static observedAttributes = ['tab', 'forge'];
 
-  attributeChangedCallback() {
-    if (this.isConnected) this.render();
+  attributeChangedCallback(name, old, value) {
+    if (!this.isConnected) return;
+    if (name === 'tab') {
+      // A rebuild would lose what the Operator typed into the tab.
+      if (old !== value) this.render();
+      return;
+    }
+    const forges = this.shadowRoot.querySelector('gale-forges');
+    if (value === null) forges?.removeAttribute('forge');
+    else forges?.setAttribute('forge', value);
   }
 
   render() {
     const want = this.getAttribute('tab');
     const [tab] = SETTINGS_TABS.find(([id]) => id === want) ?? SETTINGS_TABS[0];
     const element = TAB_ELEMENTS[tab];
+    const forge = this.getAttribute('forge');
+    const attrs = element === 'gale-forges' && forge ? ` forge="${esc(forge)}"` : '';
     this.shadowRoot.innerHTML = `<h2>Settings</h2>
       <nav aria-label="Settings tabs">${SETTINGS_TABS.map(([id, label]) =>
         `<a href="#settings=${id}"${id === tab ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav>
-      <section>${element ? `<${element}></${element}>` : '<p class="muted">Not available yet.</p>'}</section>`;
+      <section>${element ? `<${element}${attrs}></${element}>` : '<p class="muted">Not available yet.</p>'}</section>`;
   }
 }
 

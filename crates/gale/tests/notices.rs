@@ -355,7 +355,7 @@ async fn a_rejected_credential_raises_a_notice_once_the_forge_has_a_consumer() {
     assert_eq!(res.status(), StatusCode::ACCEPTED);
 
     let all = until_notices(&gale, 1).await;
-    assert_eq!(all[0]["subject"], "settings=github");
+    assert_eq!(all[0]["subject"], "settings=forges&forge=github");
     let text = all[0]["text"].as_str().unwrap();
     assert!(
         text.starts_with("The gale credential stopped working"),

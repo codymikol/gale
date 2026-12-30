@@ -15,7 +15,7 @@ import { esc } from '../html.js';
  * (R-WEB-4): each name its Runs use, with Edit for its own entries and
  * Override for inherited ones, plus Add for any other name.
  *
- * With attribute `forge="github"`, it is the GitHub tab's editor for the
+ * With attribute `forge="github"`, it is Settings → Forges' editor for the
  * Forge's one Secret, GH_TOKEN.
  */
 class GaleSecretsSettings extends GaleElement {

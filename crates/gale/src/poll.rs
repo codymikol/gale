@@ -887,8 +887,7 @@ impl Poller {
             PollState::Stopped,
             Some(format!(
                 "Polling stopped {stopped}: the gale credential failed ({why}). Fix it in \
-                 Settings → {}.",
-                self.inner.forge.title()
+                 Settings → Forges.",
             )),
             None,
         );

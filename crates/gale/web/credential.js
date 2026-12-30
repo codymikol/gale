@@ -1,6 +1,6 @@
 /**
  * The gale credential in the web app (R-SEC-5, R-WEB-5, R-WEB-9): the words
- * the Settings → GitHub tab and the first-run screen show, what a form edit
+ * Settings → Forges and the first-run screen show, what a form edit
  * amounts to, and the calls that make it. A token only ever travels from
  * here to gale, in a PUT body; gale never sends one back (G-3).
  */
@@ -95,7 +95,7 @@ const ownerOf = (repo) => String(repo ?? '').split('/')[0].toLowerCase();
 const live = (consumers) => consumers.filter((c) => !c.removed);
 
 /**
- * The App's installations as the GitHub tab lists them (R-WEB-5): owner,
+ * The App's installations as Settings → Forges lists them (R-WEB-5): owner,
  * the Consumers it covers, and requests left this hour. Empty for a Token.
  */
 export function installationRows(view, consumers) {

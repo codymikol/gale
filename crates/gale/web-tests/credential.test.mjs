@@ -1,4 +1,4 @@
-// The gale credential's logic for Settings → GitHub and the first run
+// The gale credential's logic for Settings → Forges and the first run
 // (R-WEB-5, R-WEB-9, G-3). Run by `cargo test --test web_js`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

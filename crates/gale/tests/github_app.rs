@@ -159,6 +159,7 @@ async fn polling_uses_each_installation_and_an_owner_with_none_is_unreachable() 
     assert_eq!(codes(&web)[0], "unreachable", "{web}");
     let sentence = web["conditions"][0]["sentence"].as_str().unwrap();
     assert!(sentence.contains("no installation for other"), "{sentence}");
+    assert!(sentence.ends_with("in Settings → Forges."), "{sentence}");
 }
 
 #[tokio::test]

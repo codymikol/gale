@@ -5,18 +5,28 @@ import { forgeCredential, scopeKey, GITHUB } from '../secrets.js';
 import './gale-secrets-settings.js';
 
 import { esc } from '../html.js';
+import { attentionText, bannerText, ledgerRow, opensOn } from '../forges.js';
+
+const consumerLink = (name) => `<a href="#consumer=${encodeURIComponent(name)}">${esc(name)}</a>`;
 
 /**
- * Settings → GitHub (R-WEB-5, R-SEC-5): the gale credential's kind (Token
- * or GitHub App), its fields, status, Test and Refresh installations; for
- * an App, its installations (owner, Consumers covered, requests left this
- * hour) and the owners with no installation along with the Consumers that
- * makes Unreachable; the shared rate-limit warning under a Token; the
- * Forge's GH_TOKEN; and each Consumer's Forge credential. It follows the
- * `github` Forge's snapshot; the form keeps what the Operator typed while
- * that updates. The Value and the private key are write-only.
+ * Settings → Forges (R-WEB-5, R-SEC-5): a ledger of the `forge` snapshots
+ * and, below it, the detail of one: the one picked or interacted with here,
+ * else the one the `forge` attribute names, else the first with a problem, else
+ * `github`.
+ *
+ * GitHub's detail has the gale credential's kind (Token or GitHub App), its
+ * fields, status, Test and Refresh installations; for an App, its
+ * installations (owner, Consumers covered, requests left this hour) and the
+ * owners with no installation along with the Consumers that makes
+ * Unreachable; the Forge's GH_TOKEN; each of its Consumers' Forge
+ * credential; and the rate-limit warning when both use one Token. The form
+ * keeps what the Operator typed while snapshots update. The Value and the
+ * private key are write-only.
  */
-class GaleGithubSettings extends GaleElement {
+class GaleForges extends GaleElement {
+  static observedAttributes = ['forge'];
+
   static styles = sheet(`
     :host { display: block; }
     form { display: grid; gap: 14px; }
@@ -47,14 +57,31 @@ class GaleGithubSettings extends GaleElement {
     th, td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
     th { color: var(--muted); font-weight: 500; font-size: 12px; }
     td.num { text-align: right; }
+    .head { display: flex; justify-content: space-between; align-items: center; margin: 0 0 12px; }
+    .attention { color: var(--attention); }
+    .ledger .idle, .ledger .idle .hint { color: var(--muted); }
+    .ledger tbody tr { cursor: pointer; }
+    .ledger tr.selected td { background: var(--sel); }
+    .ledger td:first-child { padding-left: 6px; }
+    .detail { border-top: 2px solid var(--ink); margin-top: 18px; padding-top: 14px; }
+    .title { font: 700 18px/1.1 var(--display); letter-spacing: -.02em; margin: 0 0 12px; }
+    .banner { border: 1px solid var(--line); border-left: 3px solid var(--attention); border-radius: 8px; padding: 10px 12px; margin: 0 0 16px; }
+    .pick { border: 0; background: none; padding: 0; font-weight: 600; color: inherit; }
   `);
 
   #view = null;
   #error = '';
   #busy = false;
+  #picked = null;
+
+  attributeChangedCallback(name, old, value) {
+    if (old !== value) this.#picked = null;
+    if (this.isConnected) this.#renderSelection();
+  }
 
   subscribe() {
     this.listen('forge', (forge) => {
+      this.#renderSelection();
       if (forge.name !== GITHUB.forge) return;
       this.#view = forge.credential;
       this.#renderFacts();
@@ -64,6 +91,7 @@ class GaleGithubSettings extends GaleElement {
       this.#renderNote();
     });
     this.listen('consumer', () => {
+      this.#renderOverview();
       this.#renderInstallations();
       this.#renderForges();
     });
@@ -72,13 +100,39 @@ class GaleGithubSettings extends GaleElement {
 
   render() {
     this.shadowRoot.innerHTML = `
-      <dl class="facts"></dl>
-      <div class="form"></div>
-      <h3 class="sub">GH_TOKEN</h3>
-      <gale-secrets-settings forge="github"></gale-secrets-settings>
-      <div class="installations"></div>
-      <div class="forges"></div>
-      <p class="note"></p>`;
+      <div class="head"><span class="attention" role="status"></span><button type="button" disabled>+ Add Forge</button></div>
+      <table class="ledger">
+        <thead><tr><th>Forge</th><th>Health</th><th>Poll</th><th>Consumers</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="detail">
+        <h3 class="title"></h3>
+        <p class="banner" role="alert" hidden></p>
+        <dl class="facts overview"></dl>
+        <div class="github">
+          <h3 class="sub">gale credential</h3>
+          <dl class="facts credential"></dl>
+          <div class="form"></div>
+          <h3 class="sub">GH_TOKEN</h3>
+          <gale-secrets-settings forge="github"></gale-secrets-settings>
+          <div class="installations"></div>
+          <div class="forges"></div>
+          <p class="note"></p>
+        </div>
+      </div>`;
+    this.shadowRoot.querySelector('tbody').addEventListener('click', (e) => {
+      const row = e.target.closest('tr[data-forge]');
+      if (!row) return;
+      this.#picked = row.dataset.forge;
+      this.#renderSelection();
+    });
+    // A half-typed form or a Test result must not be swapped out by a health change.
+    const pin = () => {
+      // Not `#selected()` alone: its `github` fallback may precede any snapshot.
+      this.#picked ??= store.get('forge', this.#selected())?.name ?? null;
+    };
+    for (const type of ['focusin', 'pointerdown']) this.shadowRoot.querySelector('.detail').addEventListener(type, pin);
+    this.#renderSelection();
     this.#renderFacts();
     this.#ensureForm();
     this.#renderInstallations();
@@ -86,18 +140,78 @@ class GaleGithubSettings extends GaleElement {
     this.#renderNote();
   }
 
-  #consumers() {
-    return store.all('consumer').filter((c) => !c.removed)
+  #forges() {
+    return store.all('forge').sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  #selected() {
+    return this.#picked ?? opensOn(this.#forges(), this.getAttribute('forge'));
+  }
+
+  #renderSelection() {
+    this.#renderLedger();
+    this.#renderOverview();
+  }
+
+  /** The selected Forge's detail; only GitHub has anything beyond the overview. */
+  #renderOverview() {
+    const name = this.#selected();
+    this.shadowRoot.querySelector('.title').textContent = name;
+    this.shadowRoot.querySelector('.github').hidden = name !== GITHUB.forge;
+    const dl = this.shadowRoot.querySelector('.overview');
+    const f = store.get('forge', name);
+    const banner = this.shadowRoot.querySelector('.banner');
+    const text = f ? bannerText(f) : '';
+    banner.hidden = !text;
+    // An unchanged alert is left alone, or every poll would announce it again.
+    if (banner.textContent !== text) banner.textContent = text;
+    if (!f) {
+      dl.innerHTML = '';
+      return;
+    }
+    const r = ledgerRow(f);
+    const consumers = this.#consumers(name).map((c) => consumerLink(c.name)).join(', ');
+    const stretched = r.stretched ? ', stretched to stay within a rate limit' : '';
+    dl.innerHTML = `
+      <dt>Base URL</dt><dd class="mono">${esc(r.base)}</dd>
+      <dt>Health</dt><dd><span class="status"><span class="mark ${r.mark}"></span>${r.word}</span></dd>
+      <dt>Poll</dt><dd class="${r.warn ? 'warn' : ''}">${r.idle ? r.interval : `Every ${r.interval}${stretched}`}${r.warn ? '. Issues may take a while to start.' : ''}</dd>
+      <dt>Consumers</dt><dd>${consumers || '<span class="hint">None</span>'}</dd>`;
+  }
+
+  #renderLedger() {
+    const forges = this.#forges();
+    this.shadowRoot.querySelector('.attention').textContent = attentionText(forges);
+    const body = this.shadowRoot.querySelector('tbody');
+    const selected = this.#selected();
+    const focused = this.shadowRoot.activeElement?.closest('tr[data-forge]')?.dataset.forge;
+    body.innerHTML = forges.map(ledgerRow).map((r) => {
+      const on = r.name === selected;
+      const classes = [r.idle && 'idle', on && 'selected'].filter(Boolean).join(' ');
+      return `
+      <tr data-forge="${esc(r.name)}"${classes ? ` class="${classes}"` : ''}>
+        <td><button type="button" class="pick"${on ? ' aria-current="true"' : ''}>${esc(r.name)}</button><br><span class="hint mono">${esc(r.base)}</span></td>
+        <td><span class="status"><span class="mark ${r.mark}"></span>${r.word}</span></td>
+        <td class="${r.warn ? 'warn' : ''}">${r.interval}${r.stretched ? '<br><span class="hint">rate-limited</span>' : ''}</td>
+        <td>${r.consumers}</td>
+      </tr>`;
+    }).join('');
+    // Rewriting the rows drops the keyboard user's place in them.
+    if (focused) [...body.querySelectorAll('tr')].find((tr) => tr.dataset.forge === focused)?.querySelector('button').focus();
+  }
+
+  #consumers(forge = GITHUB.forge) {
+    return store.all('consumer').filter((c) => !c.removed && c.forge === forge)
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** The shared rate-limit warning, under a Token only (R-WEB-5). */
+  /** The shared rate-limit warning, when polling and Runs use one Token (R-WEB-5). */
   #renderNote() {
     const p = this.shadowRoot.querySelector('.note');
     if (!p) return;
-    const token = this.#view?.kind !== 'app';
-    p.hidden = !token;
-    p.textContent = token ? credential.RATE_LIMIT_WARNING : '';
+    const shared = Boolean(store.get('forge', GITHUB.forge)?.shared_token);
+    p.hidden = !shared;
+    p.textContent = shared ? credential.RATE_LIMIT_WARNING : '';
   }
 
   /** The App's installations and the owners it does not cover (R-WEB-5). */
@@ -112,7 +226,6 @@ class GaleGithubSettings extends GaleElement {
     const consumers = this.#consumers();
     const rows = credential.installationRows(v, consumers);
     const uncovered = credential.uncoveredOwners(v, consumers);
-    const link = (n) => `<a href="#consumer=${encodeURIComponent(n)}">${esc(n)}</a>`;
     const tokenWord = (r) => (r.token === 'failed' ? `Mint failed: ${r.reason ?? ''}` : r.token === 'ok' ? 'Minted' : 'Not minted yet');
     slot.innerHTML = `
       <h3 class="sub">Installations</h3>
@@ -123,7 +236,7 @@ class GaleGithubSettings extends GaleElement {
               <thead><tr><th>Owner</th><th>Consumers covered</th><th class="num">Requests left this hour</th><th>Token</th></tr></thead>
               <tbody>${rows.map((r) => `<tr>
                 <td>${esc(r.owner)}</td>
-                <td>${r.consumers.length ? r.consumers.map(link).join(', ') : '<span class="hint">None</span>'}</td>
+                <td>${r.consumers.length ? r.consumers.map(consumerLink).join(', ') : '<span class="hint">None</span>'}</td>
                 <td class="num">${r.requestsLeft ?? '—'}</td>
                 <td><span class="status"><span class="mark ${esc(r.token)}"></span>${esc(tokenWord(r))}</span></td>
               </tr>`).join('')}</tbody>
@@ -131,7 +244,7 @@ class GaleGithubSettings extends GaleElement {
           : '<p class="hint">The App is not installed anywhere yet.</p>'}
       ${uncovered.length
         ? `<h3 class="sub">Owners with no installation</h3>
-           <dl class="facts">${uncovered.map((u) => `<dt>${esc(u.owner)}</dt><dd>Unreachable: ${u.consumers.map(link).join(', ')}</dd>`).join('')}</dl>
+           <dl class="facts">${uncovered.map((u) => `<dt>${esc(u.owner)}</dt><dd>Unreachable: ${u.consumers.map(consumerLink).join(', ')}</dd>`).join('')}</dl>
            <p class="hint">Install the App for these owners on GitHub, then Refresh installations.</p>`
         : ''}`;
   }
@@ -148,21 +261,22 @@ class GaleGithubSettings extends GaleElement {
         ? `<dl class="facts">${consumers.map((c) => {
           const own = store.get('secrets', scopeKey(c.name))?.entries ?? [];
           const app = credential.appForge(this.#view, c.repo);
-          return `<dt><a href="#consumer=${encodeURIComponent(c.name)}">${esc(c.name)}</a></dt><dd>${esc(forgeCredential(own, forge, app).text)}</dd>`;
+          return `<dt>${consumerLink(c.name)}</dt><dd>${esc(forgeCredential(own, forge, app).text)}</dd>`;
         }).join('')}</dl>`
         : '<p class="hint">No Consumers yet.</p>'}`;
   }
 
   #renderFacts() {
-    const dl = this.shadowRoot.querySelector('.facts');
+    const dl = this.shadowRoot.querySelector('.credential');
     if (!dl) return;
     const v = this.#view;
     const app = v?.kind === 'app';
+    const unused = ['failed', 'missing'].includes(v?.status) && store.get('forge', GITHUB.forge)?.consumers === 0;
     dl.innerHTML = `
       <dt>Kind</dt><dd>${esc(credential.kindText(v))}</dd>
       ${app && v.bot ? `<dt>Runs push as</dt><dd>${esc(v.bot)}</dd>` : ''}
       <dt>${app ? 'Private key' : 'From'}</dt><dd class="${v?.from === 'command' ? 'mono' : ''}">${esc(credential.sourceText(v))}</dd>
-      <dt>Status</dt><dd><span class="status"><span class="mark ${esc(v?.status ?? 'missing')}"></span>${esc(credential.statusText(v))}</span></dd>
+      <dt>Status</dt><dd><span class="status"><span class="mark ${esc(v?.status ?? 'missing')}"></span>${esc(credential.statusText(v))}</span>${unused ? ' <span class="hint">· not a problem until a Consumer uses this Forge</span>' : ''}</dd>
       ${v?.warning ? `<dt></dt><dd class="warn" role="alert">${esc(v.warning)}</dd>` : ''}
       <dt></dt><dd class="row">
         <button type="button" data-act="test" ${this.#busy || !v?.kind ? 'disabled' : ''}>Test</button>
@@ -175,10 +289,11 @@ class GaleGithubSettings extends GaleElement {
   /** Renders the form once; later status updates leave the Operator's typing alone. */
   #ensureForm() {
     const slot = this.shadowRoot.querySelector('.form');
-    if (!slot || slot.querySelector('form')) return;
     const v = this.#view;
-    const kind = v?.kind ?? 'token';
-    const from = v?.from ?? 'command';
+    // Nothing to fill it from until the first snapshot, and it renders only once.
+    if (!slot || !v || slot.querySelector('form')) return;
+    const kind = v.kind ?? 'token';
+    const from = v.from ?? 'command';
     const keyHas = kind === 'app' && v?.from === 'value';
     slot.innerHTML = `
       <form novalidate>
@@ -284,4 +399,4 @@ class GaleGithubSettings extends GaleElement {
   }
 }
 
-customElements.define('gale-github-settings', GaleGithubSettings);
+customElements.define('gale-forges', GaleForges);
