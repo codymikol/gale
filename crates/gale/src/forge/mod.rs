@@ -96,6 +96,12 @@ pub trait Forge: Send + Sync + 'static {
     /// The gale credential as the API shows it.
     fn view(&self) -> ForgeFuture<'_, Result<View, StoreError>>;
 
+    /// What the gale credential holds in memory, without resolving it: for a
+    /// GitHub App, the App's private key, so check the credential's kind first.
+    fn held_token(&self) -> Option<Secret> {
+        None
+    }
+
     /// Ticks when [`Forge::view`] may answer differently.
     fn changes(&self) -> watch::Receiver<u64>;
 }

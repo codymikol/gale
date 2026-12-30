@@ -624,6 +624,10 @@ impl Forge for GitHubForge {
         Box::pin(self.credential.view())
     }
 
+    fn held_token(&self) -> Option<Secret> {
+        self.credential.held_token()
+    }
+
     fn changes(&self) -> watch::Receiver<u64> {
         self.credential.changes()
     }

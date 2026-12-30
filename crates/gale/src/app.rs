@@ -342,6 +342,7 @@ impl App {
             tokio::spawn(follow_forge(
                 state.clone(),
                 poller.clone(),
+                state.secrets.changes(),
                 polls,
                 credential,
                 consumers,
@@ -717,11 +718,12 @@ async fn follow_linux_builder(state: AppState) {
     }
 }
 
-/// Publishes a Forge's snapshot whenever its polling, its gale credential or
-/// the set of Consumers changes.
+/// Publishes a Forge's snapshot whenever its polling, its gale credential, a
+/// Secret or the set of Consumers changes.
 async fn follow_forge(
     state: AppState,
     poller: Poller,
+    mut secrets: watch::Receiver<u64>,
     mut polls: watch::Receiver<u64>,
     mut credential: watch::Receiver<u64>,
     mut consumers: watch::Receiver<u64>,
@@ -731,6 +733,7 @@ async fn follow_forge(
             changed = polls.changed() => changed,
             changed = credential.changed() => changed,
             changed = consumers.changed() => changed,
+            changed = secrets.changed() => changed,
         };
         if changed.is_err() {
             return;

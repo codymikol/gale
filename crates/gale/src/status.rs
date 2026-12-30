@@ -7,9 +7,12 @@ use serde::Serialize;
 use crate::admission::walk::{Held, Placed};
 use crate::app::AppState;
 use crate::capacity::{Measurement, Runtime};
-use crate::credential::{self, View};
+use crate::credential::{self, CredentialKind, View};
+use crate::forge::Forge;
 use crate::poll::{Health, PollState, Poller};
+use crate::secrets::{Name, Scope, SecretsError};
 use crate::settings;
+use crate::spindrift::FORGE_SECRET;
 use crate::store::StoreError;
 
 /// The status document. Later tickets keep growing it (live Run Footprints,
@@ -95,6 +98,8 @@ pub struct Condition {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ForgeStatus {
     pub name: String,
+    /// Where its web pages are.
+    pub base_url: String,
     pub health: ForgeHealth,
     /// The wait between its polls.
     pub interval_seconds: u64,
@@ -104,6 +109,8 @@ pub struct ForgeStatus {
     pub consumers: usize,
     /// Its gale credential: kind, source and health, never a token.
     pub credential: View,
+    /// Whether the gale credential and Runs' `GH_TOKEN` are one token.
+    pub shared_token: bool,
     /// How polling it is going, and why it stopped if it did (R-POL-5).
     pub poll: Health,
 }
@@ -138,16 +145,40 @@ impl ForgeStatus {
         } else {
             ForgeHealth::Polling
         };
+        let shared_token = shared_token(state, forge, &credential).await?;
         Ok(ForgeStatus {
             name: forge.name().to_owned(),
+            base_url: forge.base_url().to_owned(),
             health,
             interval_seconds: forge.next_interval().as_secs(),
             stretched: forge.stretched(),
             consumers,
             credential,
+            shared_token,
             poll,
         })
     }
+}
+
+/// Never runs a Command or reads a Value: this is on the snapshot's path.
+async fn shared_token(
+    state: &AppState,
+    forge: &dyn Forge,
+    credential: &View,
+) -> anyhow::Result<bool> {
+    if credential.kind != Some(CredentialKind::Token) {
+        return Ok(false);
+    }
+    let name = Name::parse(FORGE_SECRET).expect("GH_TOKEN is a valid name");
+    let scope = Scope::Forge(forge.name().to_owned());
+    let entry = match state.secrets.entry(&scope, &name).await {
+        Err(SecretsError::NotFound) => return Ok(false),
+        entry => entry?,
+    };
+    let same_command = entry.command.is_some() && entry.command == credential.command;
+    let held = forge.held_token();
+    let same_value = held.is_some() && held == state.secrets.cached(&scope, &name);
+    Ok(same_command || same_value)
 }
 
 impl Status {

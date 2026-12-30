@@ -370,6 +370,7 @@ macro_rules! contract {
                 touches_read_bodies_and_open_pull_request_files,
                 relabel_moves_an_issues_labels,
                 test_reports_whether_the_gale_credential_works,
+                holds_no_token_before_it_is_used,
             ]
         );
     };
@@ -387,6 +388,10 @@ macro_rules! contract {
 
 contract!(memory, super::Memory);
 contract!(github, super::Github);
+
+async fn holds_no_token_before_it_is_used(f: &impl Fixture) {
+    assert!(f.forge().held_token().is_none());
+}
 
 async fn observes_one_health_for_the_forge(f: &impl Fixture) {
     f.repo("acme/web");
@@ -618,6 +623,8 @@ async fn github_resolves_native_and_body_blockers_in_one_refs_query() {
 async fn github_links_issues_and_hands_a_run_the_forge_token_entry_that_applies() {
     let f = Github::start().await;
     let forge: &dyn Forge = &f.forge;
+    forge.test(Actor::Operator).await.unwrap();
+    assert_eq!(forge.held_token().unwrap().expose(), TOKEN);
     assert_eq!((forge.name(), forge.title()), ("github", "GitHub"));
     assert_eq!(
         forge.issue_url("acme/web", 7),

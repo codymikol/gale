@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
@@ -268,6 +269,8 @@ pub struct Secrets {
     memory: Arc<Mutex<HashMap<Key, Memory>>>,
     /// Serialises changes, so a Value file and its row never disagree.
     writing: Arc<tokio::sync::Mutex<()>>,
+    /// Ticks on every publish.
+    changed: watch::Sender<u64>,
 }
 
 /// An entry as stored.
@@ -289,6 +292,7 @@ impl Secrets {
             path: crate::capacity::service_path(),
             memory: Arc::default(),
             writing: Arc::default(),
+            changed: watch::Sender::default(),
         }
     }
 
@@ -661,10 +665,16 @@ impl Secrets {
         m.cached = None;
     }
 
+    /// Ticks when any scope's snapshot may have changed.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
     async fn publish(&self, scope: &Scope) -> Result<(), SecretsError> {
         let snapshot = self.snapshot(scope).await?;
         self.events
             .publish(Kind::Secrets, &snapshot.scope, &snapshot);
+        self.changed.send_modify(|n| *n += 1);
         Ok(())
     }
 

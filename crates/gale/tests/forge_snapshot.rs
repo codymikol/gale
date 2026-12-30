@@ -43,12 +43,15 @@ async fn a_stored_forge_is_on_the_stream_from_boot() {
     let forge = latest(&gale, "github").expect("a forge snapshot");
 
     assert_eq!(forge["name"], "github");
+    assert_eq!(forge["base_url"], "https://github.com");
     assert_eq!(forge["health"], "no_consumers");
     assert_eq!(forge["interval_seconds"], 60);
     assert_eq!(forge["stretched"], json!(false));
     assert_eq!(forge["consumers"], 0);
     assert_eq!(forge["credential"]["status"], "ok", "{forge:#}");
     assert_eq!(forge["poll"]["state"], "idle");
+    // A fresh install sets both to `gh auth token`.
+    assert_eq!(forge["shared_token"], json!(true), "{forge:#}");
 }
 
 async fn add(gale: &TestGale, name: &str) {
@@ -230,4 +233,85 @@ async fn fixing_the_credential_polls_again_at_once() {
         f["poll"]["state"] == "ok"
     })
     .await;
+}
+
+async fn gh_token(gale: &TestGale, method: &str, body: Option<Value>) {
+    let path = "/api/forges/github/secrets/GH_TOKEN";
+    let req = match body {
+        Some(body) => request_json(method, path, body),
+        None => request(method, path),
+    };
+    let status = gale.send_authed(req).await.status();
+    assert!(status.is_success(), "{method} {path}: {status}");
+}
+
+async fn until_shared(gale: &TestGale, shared: bool) -> Value {
+    let what = format!("shared_token {shared}");
+    until(gale, "github", &what, |f| f["shared_token"] == shared).await
+}
+
+#[tokio::test]
+async fn changing_the_forges_gh_token_republishes_whether_it_is_shared() {
+    let gale = TestGale::start().await;
+    until_shared(&gale, true).await;
+
+    gh_token(&gale, "PUT", Some(json!({ "command": "echo other" }))).await;
+    until_shared(&gale, false).await;
+
+    gh_token(&gale, "PUT", Some(json!({ "command": "gh auth token" }))).await;
+    until_shared(&gale, true).await;
+
+    gh_token(&gale, "DELETE", None).await;
+    until_shared(&gale, false).await;
+}
+
+async fn posted(gale: &TestGale, path: &str) {
+    let res = gale.send_authed(request("POST", path)).await;
+    assert_eq!(res.status(), StatusCode::OK, "{path}");
+}
+
+#[tokio::test]
+async fn a_value_is_shared_once_both_are_known_to_be_equal() {
+    let gale = TestGale::start().await;
+    let token = support::github::TOKEN;
+    let credential = "/api/forges/github/credential";
+    let res = gale
+        .send_authed(request_json(
+            "PUT",
+            credential,
+            json!({ "kind": "token", "value": token }),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    posted(&gale, &format!("{credential}/test")).await;
+
+    gh_token(&gale, "PUT", Some(json!({ "value": "ghp-other" }))).await;
+    posted(&gale, "/api/forges/github/secrets/GH_TOKEN/test").await;
+    until_shared(&gale, false).await;
+
+    gh_token(&gale, "PUT", Some(json!({ "value": token }))).await;
+    posted(&gale, "/api/forges/github/secrets/GH_TOKEN/test").await;
+    let forge = until_shared(&gale, true).await;
+    assert!(!forge.to_string().contains(token), "{forge:#}");
+}
+
+#[tokio::test]
+async fn an_app_credential_is_never_a_shared_token() {
+    let gale = TestGale::start().await;
+    // The key comes from the very Command GH_TOKEN runs.
+    let res = gale
+        .send_authed(request_json(
+            "PUT",
+            "/api/forges/github/credential",
+            json!({ "kind": "app", "app_id": 7, "command": "gh auth token" }),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let forge = until(&gale, "github", "an App", |f| {
+        f["credential"]["kind"] == "app"
+    })
+    .await;
+
+    assert_eq!(forge["shared_token"], json!(false), "{forge:#}");
 }
