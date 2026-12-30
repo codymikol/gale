@@ -78,6 +78,11 @@
         in
         {
           spindrift = {
+            # The default 5g is too small for an agent's full `cargo test` or
+            # clippy build of the workspace: it OOM-killed the orchestrator
+            # mid-run.
+            infra.limits.memory = "15g";
+
             # `p` is the Box image's Linux nixpkgs: what an agent needs to
             # build, test and lint gale.
             infra.image = {
