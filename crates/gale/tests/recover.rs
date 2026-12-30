@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use gale::actor::Actor;
+use gale::secrets::{Name, NewSecret, Scope};
 use serde_json::{Value, json};
 use support::github::FakeIssue;
 use support::nix::{log, set_dispatch};
@@ -373,6 +375,218 @@ exit 0
             ("launch".to_owned(), "operator".to_owned()),
         ]
     );
+}
+
+#[tokio::test]
+async fn recover_runs_a_secret_command_outside_the_launch_lock() {
+    let gale = ready().await;
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"failed","note":"fix-exhausted","pr_url":"https://github.com/acme/api/pull/3"}'
+exit 0
+"#,
+    );
+    issue(&gale, 14, &[DISPATCH], "");
+    poll_and_pass(&gale).await;
+    let run = until_run(&gale, 14, "failed", |r| r["live"] == false).await;
+    issue(&gale, 14, &[FAILED], "");
+    set_dispatch(&gale.bin, RECOVERS);
+    let [asked, gate] = ["asked", "gate"].map(|name| gale.bin.join(name));
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo token",
+        asked.display(),
+        gate.display()
+    );
+    gale.app
+        .state()
+        .secrets
+        .set(
+            &Scope::Consumer("api".into()),
+            &Name::parse("CLAUDE_CODE_OAUTH_TOKEN").unwrap(),
+            NewSecret::Command(command),
+            Actor::Operator,
+        )
+        .await
+        .unwrap();
+    let path = format!("/api/runs/{}/recover", run["id"].as_str().unwrap());
+    let runs = gale.app.state().runs.clone();
+
+    let ((status, body), free) = tokio::join!(post(&gale, &path), async {
+        for _ in 0..400 {
+            if asked.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(asked.exists(), "the Secret Command never ran");
+        let free = tokio::time::timeout(Duration::from_secs(5), runs.hold_launches())
+            .await
+            .is_ok();
+        std::fs::write(&gate, "").unwrap();
+        free
+    });
+
+    assert!(free, "the Secret Command ran under the launch lock");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+}
+
+/// A gale where #14 ended failed with an open PR: its Run's recover path.
+async fn recoverable() -> (TestGale, String) {
+    let gale = ready().await;
+    set_dispatch(
+        &gale.bin,
+        r#"
+report '{"event":"settled","issue":"'$FAKE_ISSUE'","state":"failed","note":"fix-exhausted","pr_url":"https://github.com/acme/api/pull/3"}'
+exit 0
+"#,
+    );
+    issue(&gale, 14, &[DISPATCH], "");
+    poll_and_pass(&gale).await;
+    let run = until_run(&gale, 14, "failed", |r| r["live"] == false).await;
+    issue(&gale, 14, &[FAILED], "");
+    set_dispatch(&gale.bin, RECOVERS);
+    let path = format!("/api/runs/{}/recover", run["id"].as_str().unwrap());
+    (gale, path)
+}
+
+async fn set_token(gale: &TestGale, command: &str) {
+    gale.app
+        .state()
+        .secrets
+        .set(
+            &Scope::Consumer("api".into()),
+            &Name::parse("CLAUDE_CODE_OAUTH_TOKEN").unwrap(),
+            NewSecret::Command(command.into()),
+            Actor::Operator,
+        )
+        .await
+        .unwrap();
+}
+
+async fn appears(path: &std::path::Path) {
+    for _ in 0..400 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{} never appeared", path.display());
+}
+
+#[tokio::test]
+async fn recover_resolves_again_a_secret_replaced_while_it_waited_for_the_lock() {
+    let (gale, path) = recoverable().await;
+    set_dispatch(
+        &gale.bin,
+        "printf %s \"$CLAUDE_CODE_OAUTH_TOKEN\" > \"$FAKE_BIN/token\"\n",
+    );
+    let asked = gale.bin.join("asked");
+    set_token(
+        &gale,
+        &format!("touch '{}'; echo old-token", asked.display()),
+    )
+    .await;
+    let runs = gale.app.state().runs.clone();
+    let launching = runs.hold_launches().await;
+
+    let ((status, body), ()) = tokio::join!(post(&gale, &path), async {
+        appears(&asked).await;
+        set_token(&gale, "echo new-token").await;
+        drop(launching);
+    });
+
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+    until_run(&gale, 14, "the recover ended", |r| {
+        r["kind"] == "recover" && r["live"] == false
+    })
+    .await;
+    let given = std::fs::read_to_string(gale.bin.join("token")).unwrap();
+    assert_eq!(given, "new-token");
+}
+
+#[tokio::test]
+async fn recover_launches_a_revision_prepared_while_it_waited_for_the_lock() {
+    let (gale, path) = recoverable().await;
+    let asked = gale.bin.join("asked");
+    set_token(&gale, &format!("touch '{}'; echo token", asked.display())).await;
+    let runs = gale.app.state().runs.clone();
+    let launching = runs.hold_launches().await;
+    let newer = "f".repeat(40);
+
+    let ((status, body), ()) = tokio::join!(post(&gale, &path), async {
+        appears(&asked).await;
+        let sha = newer.clone();
+        gale.app
+            .state()
+            .store
+            .call(move |conn| conn.execute("UPDATE revisions SET sha = ?1", [sha]))
+            .await
+            .unwrap();
+        drop(launching);
+    });
+
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+    assert_eq!(body["sha"], newer.as_str(), "{body:#}");
+}
+
+#[tokio::test]
+async fn recover_gives_up_on_a_secret_that_keeps_changing() {
+    let (gale, path) = recoverable().await;
+    let asked: Vec<_> = (0..4)
+        .map(|n| gale.bin.join(format!("asked-{n}")))
+        .collect();
+    let command = |n: usize| format!("touch '{}'; echo token", asked[n].display());
+    set_token(&gale, &command(0)).await;
+    let runs = gale.app.state().runs.clone();
+    let mut launching = runs.hold_launches().await;
+
+    let ((status, err), ()) = tokio::join!(
+        async {
+            tokio::time::timeout(Duration::from_secs(10), post(&gale, &path))
+                .await
+                .expect("recover never gave up")
+        },
+        async {
+            for (n, resolved) in asked.iter().enumerate().take(3) {
+                appears(resolved).await;
+                // For recover to finish resolving and queue for the lock.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                set_token(&gale, &command(n + 1)).await;
+                drop(launching);
+                // The lock is fair: recover gets its turn first.
+                launching = runs.hold_launches().await;
+            }
+            drop(launching);
+        }
+    );
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{err:#}");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("kept changing"), "{message}");
+}
+
+#[tokio::test]
+async fn recover_of_an_issue_with_a_live_run_is_refused_without_resolving_secrets() {
+    let (gale, path) = recoverable().await;
+    set_dispatch(&gale.bin, "gate end\n");
+    let (status, body) = post(&gale, &path).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:#}");
+    let asked = gale.bin.join("asked");
+    set_token(&gale, &format!("touch '{}'; echo token", asked.display())).await;
+
+    let (status, err) = post(&gale, &path).await;
+
+    std::fs::write(gale.bin.join("gate-14-end"), "").unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{err:#}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("live Run"),
+        "{err:#}"
+    );
+    assert!(!asked.exists(), "the Secret Command ran");
 }
 
 #[tokio::test]

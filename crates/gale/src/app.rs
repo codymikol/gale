@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::actor::Actor;
 use crate::admission::Admission;
@@ -17,20 +17,22 @@ use crate::consumers::{self, Consumers, ConsumersError};
 use crate::credential::{self, Credential, FIRST_START_COMMAND};
 use crate::data_dir::DataDir;
 use crate::events::{Events, Kind};
+use crate::forge::github::GitHubForge;
+use crate::forge::{Forge, ForgeError, Forges};
 use crate::forge_files_move;
 use crate::github::{self, GitHub};
 use crate::host::Host;
 use crate::host::local::LocalHost;
 use crate::linux_builder::{self, LinuxBuilder};
 use crate::notices::{self, Notices};
-use crate::poll::{self, Poller};
+use crate::poll::{self, Poller, Pollers};
 use crate::prepare::{self, Prepares};
 use crate::retention::{self, Retention};
 use crate::run_log::Logs;
 use crate::runs::{self, Runs};
 use crate::secrets::{Name, NewSecret, Scope, Secrets, SecretsError};
-use crate::status::Status;
-use crate::store::Store;
+use crate::status::{ForgeStatus, Status};
+use crate::store::{Store, StoreError};
 use crate::{api, web};
 
 /// Shared state for handlers. Cheap to clone.
@@ -49,8 +51,8 @@ pub struct AppState {
     pub consumers: Consumers,
     /// The `local` Host's Prepares (R-PRE-1).
     pub prepares: Prepares,
-    /// Polls GitHub and keeps each Consumer's Queue (R-POL-1, R-RUN-1).
-    pub poller: Poller,
+    /// Polls each Forge and keeps each Consumer's Queue (R-POL-1, R-RUN-1).
+    pub poller: Pollers,
     /// Whether the `local` Host can build Linux derivations (R-PRE-7).
     pub linux_builder: LinuxBuilder,
     /// The Runs on the `local` Host (R-RUN-3, R-SUP-1 to R-SUP-4).
@@ -61,8 +63,6 @@ pub struct AppState {
     pub logs: Logs,
     /// Prunes old Run directories (R-PKG-4).
     pub retention: Retention,
-    /// GitHub's API, for the Operator's Retry (R-RUN-6).
-    pub github: GitHub,
     /// What the Operator should know about (R-NOT-1).
     pub notices: Notices,
 }
@@ -72,6 +72,20 @@ impl AppState {
     pub async fn refresh_status(&self) -> anyhow::Result<()> {
         let status = Status::current(self).await?;
         self.events.publish(Kind::Status, "", &status);
+        Ok(())
+    }
+
+    /// Recomputes every `forge` snapshot and publishes those that changed.
+    pub async fn refresh_forges(&self) -> anyhow::Result<()> {
+        for poller in self.poller.each() {
+            self.refresh_forge(poller).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_forge(&self, poller: &Poller) -> anyhow::Result<()> {
+        let forge = ForgeStatus::current(self, poller).await?;
+        self.events.publish(Kind::Forge, &forge.name, &forge);
         Ok(())
     }
 }
@@ -91,8 +105,8 @@ pub struct Options {
     /// The wait before a failed Prepare's first retry (R-PRE-4); each later
     /// one waits 4 times longer.
     pub prepare_backoff: Duration,
-    /// How often gale polls GitHub; `None` polls only when asked
-    /// ([`Poller::poll_now`]).
+    /// How often gale polls GitHub; `None` polls no Forge until asked
+    /// ([`Pollers::poll_now`]).
     pub poll_every: Option<Duration>,
     /// How often gale checks the Host's Linux builder (R-PRE-7).
     pub builder_recheck: Duration,
@@ -120,6 +134,9 @@ pub struct Options {
     /// How long a label swap GitHub refused waits before gale tries it
     /// again ([`LABEL_RETRY`]).
     pub label_retry: Duration,
+    /// Adapters used for the stored Forges they are named after, in place of
+    /// gale's own.
+    pub forges: Vec<Arc<dyn Forge>>,
 }
 
 impl Default for Options {
@@ -141,6 +158,7 @@ impl Default for Options {
             remint: true,
             notice_grace: notices::GRACE,
             label_retry: LABEL_RETRY,
+            forges: Vec::new(),
         }
     }
 }
@@ -201,6 +219,7 @@ impl App {
             remint,
             notice_grace,
             label_retry,
+            forges,
         } = options;
         let data_dir = DataDir::prepare(&config.data_dir()?)?;
         let token = Token::load_or_create(&data_dir)?;
@@ -232,6 +251,23 @@ impl App {
             probe,
         )?);
         let linux_builder = LinuxBuilder::new(host.clone());
+        let mut adapters: Vec<Arc<dyn Forge>> = Vec::new();
+        for (name, kind) in stored_forges(&store).await? {
+            let adapter = match forges.iter().find(|f| f.name() == name) {
+                Some(forge) => forge.clone(),
+                None if kind == "github" => Arc::new(
+                    GitHubForge::new(github.clone(), credential.clone(), secrets.clone())
+                        .with_git_url(git_url.clone())
+                        .with_interval(poll_every.unwrap_or(poll::EVERY)),
+                ),
+                None => {
+                    tracing::warn!(forge = %name, %kind, "no adapter for a Forge: not using it");
+                    continue;
+                }
+            };
+            adapters.push(adapter);
+        }
+        let forges = Forges::new(adapters);
         let prepares = Prepares::new(
             store.clone(),
             host.clone(),
@@ -244,9 +280,8 @@ impl App {
             secrets.clone(),
             host.clone(),
             prepares.clone(),
-            git_url,
         )
-        .with_credential(credential.clone());
+        .with_forges(forges.clone());
         let retention_host = host.clone();
         let runs = Runs::new(
             store.clone(),
@@ -257,18 +292,19 @@ impl App {
             observe_every,
             controls,
         )
-        .with_credential(credential.clone());
+        .with_forges(forges.clone());
         let logs = Logs::new(host.clone(), runs.clone(), observe_every);
-        let labeller = github.clone();
-        let relabeller = github.clone();
-        let poller = Poller::new(
-            github,
-            credential.clone(),
-            consumers.clone(),
-            events.clone(),
-            runs.clone(),
-            host.clone(),
-        );
+        let mut pollers = Vec::new();
+        for forge in forges.each() {
+            pollers.push(Poller::new(
+                forge.clone(),
+                consumers.clone(),
+                events.clone(),
+                runs.clone(),
+                host.clone(),
+            ));
+        }
+        let poller = Pollers::new(pollers, consumers.clone());
         let meter = Meter::start(host.clone()).await;
         let admission = Admission::new(
             store.clone(),
@@ -283,7 +319,6 @@ impl App {
         let notices = Notices::new(store.clone(), events.clone(), notice_grace).await?;
         let state = AppState {
             notices,
-            github: relabeller,
             logs,
             retention,
             runs,
@@ -299,8 +334,22 @@ impl App {
             meter,
         };
         state.notices.start(&state.runs).await?;
+        // Subscribed before anything can change what they report.
+        for poller in state.poller.each() {
+            let polls = poller.changes();
+            let credential = poller.forge().changes();
+            let consumers = state.consumers.membership();
+            tokio::spawn(follow_forge(
+                state.clone(),
+                poller.clone(),
+                polls,
+                credential,
+                consumers,
+            ));
+        }
         let first_start = first_start(&state).await?;
         state.refresh_status().await?;
+        state.refresh_forges().await?;
         state.secrets.publish_all().await?;
         tokio::spawn(follow_prepares(state.clone(), state.prepares.changes()));
         tokio::spawn(follow_linux_builder(state.clone()));
@@ -308,13 +357,15 @@ impl App {
         state.prepares.start().await?;
         state.consumers.start().await?;
         tokio::spawn(follow_runs(state.clone(), state.runs.changes()));
-        tokio::spawn(follow_label_swaps(
-            state.clone(),
-            labeller,
-            state.runs.label_swaps(),
-            label_retry,
-        ));
-        tokio::spawn(follow_polls(state.clone()));
+        for poller in state.poller.each() {
+            tokio::spawn(follow_label_swaps(
+                state.clone(),
+                poller.clone(),
+                state.runs.label_swaps(),
+                label_retry,
+            ));
+        }
+        state.admission.follow_polls();
         tokio::spawn(follow_admission(state.clone()));
         state.runs.start().await?;
         if admit {
@@ -324,13 +375,11 @@ impl App {
             state.retention.start(every);
         }
         tokio::spawn(remeasure(state.clone()));
-        tokio::spawn(follow_credential(state.clone()));
         if remint {
             state.credential.start();
         }
-        tokio::spawn(follow_poll(state.clone()));
-        if let Some(every) = poll_every {
-            state.poller.start(every);
+        if poll_every.is_some() {
+            state.poller.each().iter().for_each(Poller::start);
         }
         Ok(App {
             guard: Guard::for_loopback(token, config.port),
@@ -384,6 +433,17 @@ impl App {
     }
 }
 
+/// Each stored Forge's row id and kind.
+async fn stored_forges(store: &Store) -> Result<Vec<(String, String)>, StoreError> {
+    store
+        .call(|conn| {
+            conn.prepare("SELECT name, kind FROM forges ORDER BY name")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .await
+}
+
 /// Measures the Host again every [`capacity::REMEASURE_EVERY`] and publishes
 /// `status` when Capacity changed.
 async fn remeasure(state: AppState) {
@@ -432,8 +492,8 @@ async fn first_start(state: &AppState) -> anyhow::Result<Option<tokio::task::Joi
         if let Err(err) = state.secrets.test(&forge, &gh_token, Actor::Gale).await {
             tracing::error!(%err, "could not test the GitHub Forge's GH_TOKEN");
         }
-        if let Err(err) = state.refresh_status().await {
-            tracing::error!(%err, "could not publish status");
+        if let Err(err) = state.refresh_forges().await {
+            tracing::error!(%err, "could not publish the Forges");
         }
     })))
 }
@@ -516,13 +576,14 @@ async fn follow_runs(state: AppState, mut changes: broadcast::Receiver<runs::Cha
 pub const LABEL_RETRY: Duration = Duration::from_secs(60);
 
 /// Swaps `agent-startup-failed` onto each issue a Startup failure asks
-/// for (R-RUN-4, ADR 0002), with the gale credential, recording it as an
-/// Action by gale. Every swap is kept until GitHub takes it
-/// ([`Runs::pending_label_swaps`]), so one GitHub refused is tried again
+/// for (R-RUN-4, ADR 0002), on the Forge of `poller`, recording it as an
+/// Action by gale. Every swap is kept until the Forge takes it
+/// ([`Runs::pending_label_swaps`]), so one it refused is tried again
 /// every `retry`, and those a stopped gale left are done at the next start.
+/// Each Forge has its own, so a slow one holds up no other's.
 async fn follow_label_swaps(
     state: AppState,
-    github: GitHub,
+    poller: Poller,
     mut swaps: broadcast::Receiver<runs::LabelSwap>,
     retry: Duration,
 ) {
@@ -536,13 +597,14 @@ async fn follow_label_swaps(
         };
         let mut waiting = false;
         for swap in pending {
-            match label(&state, &github, &swap).await {
+            match label(&state, &poller, &swap).await {
                 Swapped::Done => {
                     if let Err(err) = state.runs.label_swap_done(&swap.run).await {
                         tracing::error!(%err, "could not record a label swap");
                     }
                 }
                 Swapped::Later => waiting = true,
+                Swapped::Elsewhere => {}
             }
         }
         let next = tokio::time::sleep(retry);
@@ -559,38 +621,47 @@ async fn follow_label_swaps(
 
 /// What became of one label swap.
 enum Swapped {
-    /// GitHub took it, or it can no longer be done: forget it.
+    /// The Forge took it, or it can no longer be done: forget it.
     Done,
     /// Try again later.
     Later,
+    /// Another Forge's to do.
+    Elsewhere,
 }
 
-async fn label(state: &AppState, github: &GitHub, swap: &runs::LabelSwap) -> Swapped {
+async fn label(state: &AppState, poller: &Poller, swap: &runs::LabelSwap) -> Swapped {
     let repo = match state.consumers.get(&swap.consumer).await {
+        Ok(c) if c.forge != poller.forge_name() => return Swapped::Elsewhere,
         Ok(c) => c.repo,
         Err(err) => {
             tracing::warn!(%err, consumer = %swap.consumer, "cannot label a Startup failure");
             return Swapped::Done;
         }
     };
-    let owner = crate::consumers::Repo::owner_of(&repo).to_owned();
-    let token = match state.credential.token_for(&owner).await {
-        Ok(Ok(token)) => token,
-        Ok(Err(failure)) => {
-            tracing::warn!(reason = %failure.reason(), issue = swap.issue, "no gale credential to label a Startup failure");
+    let written = poller
+        .forge()
+        .relabel(
+            &repo,
+            swap.issue,
+            crate::spindrift::STARTUP_FAILED_LABEL,
+            &swap.remove,
+            true,
+        )
+        .await;
+    match written {
+        Ok(()) => {}
+        Err(ForgeError::Stopped(why)) => {
+            tracing::warn!(reason = %why, issue = swap.issue, "no gale credential to label a Startup failure");
             return Swapped::Later;
         }
-        Err(err) => {
+        Err(ForgeError::Store(err)) => {
             tracing::error!(%err, "could not read the gale credential");
             return Swapped::Later;
         }
-    };
-    if let Err(why) = github
-        .swap_startup_failed(&token, &repo, swap.issue, &swap.remove)
-        .await
-    {
-        tracing::warn!(reason = %why, %repo, issue = swap.issue, "could not label a Startup failure: trying again later");
-        return Swapped::Later;
+        Err(ForgeError::Failed(why)) => {
+            tracing::warn!(reason = %why, %repo, issue = swap.issue, "could not label a Startup failure: trying again later");
+            return Swapped::Later;
+        }
     }
     tracing::info!(%repo, issue = swap.issue, "labelled a Startup failure");
     let detail = format!(
@@ -615,14 +686,6 @@ async fn label(state: &AppState, github: &GitHub, swap: &runs::LabelSwap) -> Swa
         tracing::error!(%err, "could not record an Action");
     }
     Swapped::Done
-}
-
-/// An admission pass after every poll (R-ADM-6).
-async fn follow_polls(state: AppState) {
-    let mut polls = state.poller.polls();
-    while polls.changed().await.is_ok() {
-        state.admission.kick();
-    }
 }
 
 /// After every admission pass, publishes every Queue (R-ADM-6: positions
@@ -654,22 +717,26 @@ async fn follow_linux_builder(state: AppState) {
     }
 }
 
-/// Publishes `status` whenever the credential's health changes.
-async fn follow_credential(state: AppState) {
-    let mut changes = state.credential.changes();
-    while changes.changed().await.is_ok() {
-        if let Err(err) = state.refresh_status().await {
-            tracing::error!(%err, "could not publish status");
+/// Publishes a Forge's snapshot whenever its polling, its gale credential or
+/// the set of Consumers changes.
+async fn follow_forge(
+    state: AppState,
+    poller: Poller,
+    mut polls: watch::Receiver<u64>,
+    mut credential: watch::Receiver<u64>,
+    mut consumers: watch::Receiver<u64>,
+) {
+    loop {
+        let changed = tokio::select! {
+            changed = polls.changed() => changed,
+            changed = credential.changed() => changed,
+            changed = consumers.changed() => changed,
+        };
+        if changed.is_err() {
+            return;
         }
-    }
-}
-
-/// Publishes `status` whenever polling's health changes.
-async fn follow_poll(state: AppState) {
-    let mut changes = state.poller.changes();
-    while changes.changed().await.is_ok() {
-        if let Err(err) = state.refresh_status().await {
-            tracing::error!(%err, "could not publish status");
+        if let Err(err) = state.refresh_forge(&poller).await {
+            tracing::error!(%err, "could not publish a Forge");
         }
     }
 }

@@ -43,10 +43,10 @@ use tokio::time::Instant;
 
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
+use crate::forge::token::{Source, TokenHolder};
 use crate::github::{self, Check, GitHub, Installation, QueryError};
 use crate::secrets::{
-    self, EntryKind, Failure, GITHUB_FORGE, NewSecret, Secret, read_value, remove_if_present,
-    run_command, write_value,
+    self, EntryKind, Failure, GITHUB_FORGE, NewSecret, Secret, remove_if_present, write_value,
 };
 use crate::store::{Store, StoreError};
 
@@ -249,17 +249,10 @@ struct Held {
     requests_left: Option<u64>,
 }
 
+/// What is held besides the Token or the App's key, which the
+/// [`TokenHolder`] has. Lock this first when changing both.
 #[derive(Default)]
 struct Memory {
-    /// Bumped on every change or drop, so a resolve that raced one does not
-    /// cache a stale token.
-    generation: u64,
-    /// The Token, or the App's key.
-    cached: Option<Secret>,
-    health: Option<Result<(), String>>,
-    /// Set when a re-resolve after a 401 failed: gale stops using the
-    /// credential until the Operator edits, tests or refreshes it.
-    stopped: bool,
     expires_at: Option<i64>,
     /// The App's slug.
     slug: Option<String>,
@@ -270,17 +263,6 @@ struct Memory {
 }
 
 impl Memory {
-    fn reset(&mut self) {
-        self.generation += 1;
-        self.cached = None;
-        self.health = None;
-        self.stopped = false;
-        self.expires_at = None;
-        self.slug = None;
-        self.installations = None;
-        self.held.clear();
-    }
-
     fn installation_of(&self, owner: &str) -> Option<Option<u64>> {
         let list = self.installations.as_ref()?;
         Some(
@@ -304,11 +286,12 @@ pub struct Credential {
     timeout: Duration,
     remint_after: Duration,
     mint_retry: Duration,
+    /// The Token, or the App's key.
+    holder: Arc<TokenHolder>,
     memory: Arc<Mutex<Memory>>,
     writing: Arc<tokio::sync::Mutex<()>>,
     /// One App call (list or mint) at a time.
     app_calls: Arc<tokio::sync::Mutex<()>>,
-    changed: Arc<watch::Sender<u64>>,
 }
 
 impl Credential {
@@ -333,10 +316,10 @@ impl Credential {
             timeout: secrets::COMMAND_TIMEOUT,
             remint_after: REMINT_AFTER,
             mint_retry: MINT_RETRY,
+            holder: Arc::new(TokenHolder::new("GitHub")),
             memory: Arc::default(),
             writing: Arc::default(),
             app_calls: Arc::default(),
-            changed: Arc::new(watch::channel(0).0),
         }
     }
 
@@ -364,11 +347,7 @@ impl Credential {
     /// Ticks whenever the credential's health or settings change, so
     /// `status` can follow.
     pub fn changes(&self) -> watch::Receiver<u64> {
-        self.changed.subscribe()
-    }
-
-    fn notify(&self) {
-        self.changed.send_modify(|n| *n += 1);
+        self.holder.changes()
     }
 
     /// Re-mints due installation tokens every [`MAINTAIN_EVERY`], for as
@@ -404,7 +383,7 @@ impl Credential {
                 installations: None,
             });
         };
-        let (status, reason) = match &memory.health {
+        let (status, reason) = match &self.holder.health() {
             None => (Health::Untested, None),
             Some(Ok(())) => (Health::Ok, None),
             Some(Err(r)) => (Health::Failed, Some(r.clone())),
@@ -554,9 +533,13 @@ impl Credential {
                 format!("Set the gale credential to the GitHub App {app_id}, with {how}.")
             }
         };
-        self.memory.lock().unwrap().reset();
+        {
+            let mut m = self.memory.lock().unwrap();
+            self.holder.reset();
+            *m = Memory::default();
+        }
         self.record("credential_set", detail, actor).await?;
-        self.notify();
+        self.holder.notify();
         Ok(self.view().await?)
     }
 
@@ -605,25 +588,18 @@ impl Credential {
         };
         self.record(what, format!("{verb} the gale credential: {said}."), actor)
             .await?;
-        self.notify();
+        self.holder.notify();
         Ok(self.view().await?)
     }
 
     async fn check_token(&self) -> Result<Result<(), String>, StoreError> {
-        let generation = {
-            let mut m = self.memory.lock().unwrap();
-            m.generation += 1;
-            m.cached = None;
-            m.stopped = false;
-            m.generation
-        };
+        let generation = self.holder.retry();
         let outcome = match self.resolve_now().await? {
             Err(failure) => Err(failure.reason().to_owned()),
             Ok(token) => match self.github.check(&token).await {
                 Check::Accepted { expires_at } => {
                     let mut m = self.memory.lock().unwrap();
-                    if m.generation == generation {
-                        m.cached = Some(token);
+                    if self.holder.keep(generation, token) {
                         m.expires_at = expires_at;
                     }
                     Ok(())
@@ -632,23 +608,14 @@ impl Credential {
                 Check::Failed(why) => Err(why),
             },
         };
-        let mut m = self.memory.lock().unwrap();
-        if m.generation == generation {
-            m.health = Some(outcome.clone());
-        }
+        self.holder.note(generation, outcome.clone());
         Ok(outcome)
     }
 
     /// Drops the key, lists the installations again and mints each a token.
     async fn check_app(&self, app_id: u64) -> Result<Result<(), String>, StoreError> {
         let _calls = self.app_calls.lock().await;
-        let generation = {
-            let mut m = self.memory.lock().unwrap();
-            m.generation += 1;
-            m.cached = None;
-            m.stopped = false;
-            m.generation
-        };
+        let generation = self.holder.retry();
         let listed = self.list(generation, app_id).await?;
         if listed.is_ok() {
             let ids: Vec<u64> = self
@@ -674,13 +641,10 @@ impl Credential {
             return Ok(());
         };
         let _calls = self.app_calls.lock().await;
-        let generation = {
-            let m = self.memory.lock().unwrap();
-            if m.stopped {
-                return Ok(());
-            }
-            m.generation
-        };
+        if self.holder.stopped().is_some() {
+            return Ok(());
+        }
+        let generation = self.holder.generation();
         let _ = self.list(generation, app_id).await?;
         Ok(())
     }
@@ -695,7 +659,7 @@ impl Credential {
         let _calls = self.app_calls.lock().await;
         let (generation, due) = {
             let m = self.memory.lock().unwrap();
-            if m.stopped {
+            if self.holder.stopped().is_some() {
                 return Ok(());
             }
             let now = Instant::now();
@@ -713,7 +677,7 @@ impl Credential {
                 })
                 .map(|i| i.id)
                 .collect();
-            (m.generation, due)
+            (self.holder.generation(), due)
         };
         for id in due {
             let _ = self.mint(generation, app_id, id).await?;
@@ -774,17 +738,7 @@ impl Credential {
     }
 
     async fn serve_token(&self) -> Result<Result<Secret, Failure>, StoreError> {
-        let generation = {
-            let m = self.memory.lock().unwrap();
-            if let Some(token) = &m.cached {
-                return Ok(Ok(token.clone()));
-            }
-            if m.stopped {
-                return Ok(Err(Failure::new(stopped_reason(&m))));
-            }
-            m.generation
-        };
-        self.resolve_and_hold(generation).await
+        self.holder.get(self.resolve_now()).await
     }
 
     /// The fast path from memory, else lists and mints as needed.
@@ -796,7 +750,7 @@ impl Credential {
         if let Some(served) = self.served_from_memory(owner) {
             return Ok(served);
         }
-        let generation = self.memory.lock().unwrap().generation;
+        let generation = self.holder.generation();
         let listed = self.memory.lock().unwrap().installations.is_some();
         if !listed && let Err(why) = self.list(generation, app_id).await? {
             return Ok(AppServe::Failed(Failure::new(why)));
@@ -813,8 +767,8 @@ impl Credential {
 
     fn served_from_memory(&self, owner: &str) -> Option<AppServe> {
         let m = self.memory.lock().unwrap();
-        if m.stopped {
-            return Some(AppServe::Failed(Failure::new(stopped_reason(&m))));
+        if let Some(why) = self.holder.stopped() {
+            return Some(AppServe::Failed(why));
         }
         match m.installation_of(owner)? {
             None => Some(AppServe::NoInstallation),
@@ -847,7 +801,7 @@ impl Credential {
         let health = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
         {
             let mut m = self.memory.lock().unwrap();
-            if m.generation != generation {
+            if self.holder.generation() != generation {
                 return Ok(health);
             }
             if let Ok((slug, list)) = outcome {
@@ -855,12 +809,12 @@ impl Credential {
                 m.slug = Some(slug);
                 m.installations = Some(list);
             }
-            m.health = Some(health.clone());
+            self.holder.note(generation, health.clone());
         }
         if let Err(why) = &health {
             tracing::warn!(reason = %why, "listing the GitHub App's installations failed");
         }
-        self.notify();
+        self.holder.notify();
         Ok(health)
     }
 
@@ -893,7 +847,7 @@ impl Credential {
         };
         {
             let mut m = self.memory.lock().unwrap();
-            if m.generation == generation {
+            if self.holder.generation() == generation {
                 let held = m.held.entry(id).or_default();
                 match &minted {
                     Ok(new) => {
@@ -916,7 +870,7 @@ impl Credential {
                 tracing::warn!(installation = id, reason = %why, "minting an installation token failed")
             }
         }
-        self.notify();
+        self.holder.notify();
         Ok(match minted {
             Ok(m) => Ok(m.token),
             // The last good token stays in use.
@@ -933,15 +887,12 @@ impl Credential {
         generation: u64,
         app_id: u64,
     ) -> Result<Result<String, String>, StoreError> {
-        let held = self.memory.lock().unwrap().cached.clone();
+        let held = self.holder.cached();
         let key = match held {
             Some(key) => key,
             None => match self.resolve_now().await? {
                 Ok(key) => {
-                    let mut m = self.memory.lock().unwrap();
-                    if m.generation == generation {
-                        m.cached = Some(key.clone());
-                    }
+                    self.holder.keep(generation, key.clone());
                     key
                 }
                 Err(f) => return Ok(Err(format!("the App's private key did not resolve ({f})"))),
@@ -958,32 +909,7 @@ impl Credential {
         if let Some(Stored::App { app_id, .. }) = self.stored().await? {
             return self.rejected_app(app_id, token).await;
         }
-        let generation = {
-            let mut m = self.memory.lock().unwrap();
-            match &m.cached {
-                // Someone else already replaced it: use theirs.
-                Some(held) if held != token => return Ok(Ok(held.clone())),
-                _ => {}
-            }
-            if m.stopped {
-                return Ok(Err(Failure::new(stopped_reason(&m))));
-            }
-            m.generation += 1;
-            m.cached = None;
-            m.generation
-        };
-        tracing::warn!("GitHub rejected the gale credential; resolving it once more");
-        let outcome = self.resolve_and_hold(generation).await?;
-        let failure = match &outcome {
-            Ok(again) if again == token => Some(Failure::new("GitHub rejected the token (401)")),
-            Ok(_) => None,
-            Err(f) => Some(f.clone()),
-        };
-        let Some(failure) = failure else {
-            return Ok(outcome);
-        };
-        self.stop(generation, &failure);
-        Ok(Err(failure))
+        self.holder.rejected(token, self.resolve_now()).await
     }
 
     async fn rejected_app(
@@ -994,10 +920,10 @@ impl Credential {
         let _calls = self.app_calls.lock().await;
         let (generation, id) = {
             let mut m = self.memory.lock().unwrap();
-            if m.stopped {
-                return Ok(Err(Failure::new(stopped_reason(&m))));
+            if let Some(why) = self.holder.stopped() {
+                return Ok(Err(why));
             }
-            let generation = m.generation;
+            let generation = self.holder.generation();
             let mut found = None;
             for (id, held) in m.held.iter_mut() {
                 if held.token.as_ref() == Some(token) {
@@ -1025,64 +951,22 @@ impl Credential {
                 }
             }
         };
-        self.stop(generation, &failure);
+        self.holder.stop(generation, &failure);
         Ok(Err(failure))
-    }
-
-    fn stop(&self, generation: u64, failure: &Failure) {
-        {
-            let mut m = self.memory.lock().unwrap();
-            if m.generation == generation {
-                m.cached = None;
-                m.stopped = true;
-                m.health = Some(Err(failure.reason().to_owned()));
-            }
-        }
-        tracing::warn!(reason = %failure, "gale stopped using its credential");
-        self.notify();
-    }
-
-    /// Resolves the Token and, unless it changed meanwhile, holds it and
-    /// notes how it went.
-    async fn resolve_and_hold(
-        &self,
-        generation: u64,
-    ) -> Result<Result<Secret, Failure>, StoreError> {
-        let outcome = self.resolve_now().await?;
-        let changed = {
-            let mut m = self.memory.lock().unwrap();
-            if m.generation != generation {
-                return Ok(outcome);
-            }
-            let health = outcome
-                .as_ref()
-                .map(|_| ())
-                .map_err(|f| f.reason().to_owned());
-            m.cached = outcome.as_ref().ok().cloned();
-            let changed = m.health.as_ref() != Some(&health);
-            m.health = Some(health);
-            changed
-        };
-        if let Err(f) = &outcome {
-            tracing::warn!(reason = %f, "the gale credential failed to resolve");
-        }
-        if changed {
-            self.notify();
-        }
-        Ok(outcome)
     }
 
     /// Runs the Command or reads the Value file: the Token, or the App's
     /// key.
     async fn resolve_now(&self) -> Result<Result<Secret, Failure>, StoreError> {
-        Ok(match self.stored().await? {
-            None => Err(Failure::new("there is no gale credential")),
-            Some(stored) => match (stored.command(), &stored) {
-                (Some(command), _) => run_command(command, self.timeout, &self.path).await,
-                (None, Stored::Token { .. }) => read_value(&self.token_file()),
-                (None, Stored::App { .. }) => read_value(&self.key_file()),
-            },
-        })
+        let Some(stored) = self.stored().await? else {
+            return Ok(Err(Failure::new("there is no gale credential")));
+        };
+        let source = match (stored.command(), &stored) {
+            (Some(command), _) => Source::Command(command.clone()),
+            (None, Stored::Token { .. }) => Source::Value(self.token_file()),
+            (None, Stored::App { .. }) => Source::Value(self.key_file()),
+        };
+        Ok(source.resolve(self.timeout, &self.path).await)
     }
 
     async fn stored(&self) -> Result<Option<Stored>, StoreError> {
@@ -1142,13 +1026,6 @@ fn app_error(e: QueryError) -> String {
     match e {
         QueryError::Rejected => "GitHub rejected the App's ID or private key (401)".to_owned(),
         QueryError::Failed(why) => why,
-    }
-}
-
-fn stopped_reason(m: &Memory) -> String {
-    match &m.health {
-        Some(Err(r)) => r.clone(),
-        _ => "GitHub rejected the token (401)".to_owned(),
     }
 }
 

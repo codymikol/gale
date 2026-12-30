@@ -72,7 +72,7 @@ class GaleConsumerDetail extends GaleElement {
       this.#loadActivity();
     });
     this.listen('secrets', () => this.#renderForge());
-    this.listen('status', () => this.#renderForge());
+    this.listen('forge', () => this.#renderForge());
     this.#loadActivity();
   }
 
@@ -206,7 +206,7 @@ class GaleConsumerDetail extends GaleElement {
     if (!slot) return;
     const own = store.get('secrets', scopeKey(this.name))?.entries ?? [];
     const forge = store.get('secrets', scopeKey(GITHUB))?.entries ?? [];
-    const app = appForge(store.get('status')?.credential, store.get('consumer', this.name)?.repo);
+    const app = appForge(store.get('forge', GITHUB.forge)?.credential, store.get('consumer', this.name)?.repo);
     slot.textContent = `Forge credential: ${forgeCredential(own, forge, app).text}`;
   }
 

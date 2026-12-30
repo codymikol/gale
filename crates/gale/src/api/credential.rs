@@ -100,8 +100,7 @@ async fn set(
     forges::known(&forge)?;
     let new = parse_body(&body)?;
     let view = state.credential.set(new, actor).await?;
-    state.poller.recheck_unreachable();
-    state.refresh_status().await.map_err(ApiError::internal)?;
+    poll_again(&state);
     Ok(Json(view))
 }
 
@@ -112,8 +111,7 @@ async fn test(
 ) -> Result<Json<View>, ApiError> {
     forges::known(&forge)?;
     let view = state.credential.test(actor).await?;
-    state.poller.recheck_unreachable();
-    state.refresh_status().await.map_err(ApiError::internal)?;
+    poll_again(&state);
     Ok(Json(view))
 }
 
@@ -124,7 +122,14 @@ async fn refresh(
 ) -> Result<Json<View>, ApiError> {
     forges::known(&forge)?;
     let view = state.credential.refresh(actor).await?;
-    state.poller.recheck_unreachable();
-    state.refresh_status().await.map_err(ApiError::internal)?;
+    poll_again(&state);
     Ok(Json(view))
+}
+
+/// Polls without waiting for the next timed one: a stopped poll holds
+/// launches until it runs.
+fn poll_again(state: &AppState) {
+    state.poller.recheck_unreachable();
+    let poller = state.poller.clone();
+    tokio::spawn(async move { poller.poll_now().await });
 }

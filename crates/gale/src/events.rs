@@ -36,6 +36,8 @@ pub enum Kind {
     Consumer,
     /// One Consumer's whole Queue, keyed by the Consumer's name.
     Queue,
+    /// One stored Forge's health, keyed by its name.
+    Forge,
     /// The Secrets of one scope, keyed by the scope.
     Secrets,
     /// The ~50 most recent Notices; a singleton.
@@ -50,6 +52,7 @@ impl Kind {
             Kind::Run => "run",
             Kind::Consumer => "consumer",
             Kind::Queue => "queue",
+            Kind::Forge => "forge",
             Kind::Secrets => "secrets",
             Kind::Notices => "notices",
             Kind::Status => "status",

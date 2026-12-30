@@ -183,7 +183,7 @@ async fn a_consumers_dispatch_labelled_issues_appear_as_queued() {
 }
 
 async fn status_poll(gale: &TestGale) -> Value {
-    get(gale, "/api/status").await["poll"].clone()
+    gale.forge("github").await["poll"].clone()
 }
 
 #[tokio::test]

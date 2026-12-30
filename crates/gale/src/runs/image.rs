@@ -81,7 +81,13 @@ impl Runs {
                 "Its Box image is still missing right after gale Prepared {sha} again: {missing}."
             )));
         }
-        let (env, unset, names, refresh) = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
+        let Resolution {
+            env,
+            unset,
+            entries,
+            flags,
+            ..
+        } = self.resolve(&run.consumer, &prepared).await.map_err(|err| match err {
             RunsError::SecretsUnavailable(why) => why,
             other => {
                 tracing::error!(err = %other, run = %run.id, "could not resolve a Run's Secrets");
@@ -95,12 +101,12 @@ impl Runs {
             .resolved
             .lock()
             .unwrap()
-            .insert(run.id.clone(), names);
+            .insert(run.id.clone(), entries);
         let current = self.get(&run.id).await.map_err(|err| {
             tracing::error!(%err, run = %run.id, "could not read a Run");
             "gale could not read the Run.".to_owned()
         })?;
-        self.spawn_process(&current, &prepared, env, unset, refresh)
+        self.spawn_process(&current, &prepared, env, unset, flags)
             .await
             .map_err(|err| {
                 tracing::error!(%err, run = %run.id, "could not record a Run");

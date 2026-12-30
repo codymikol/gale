@@ -77,7 +77,6 @@
 //! pass.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,8 +87,8 @@ use tokio::sync::broadcast;
 use crate::actions::{self, NewAction};
 use crate::actor::Actor;
 use crate::consumers::ASSUMED_MEMORY_LIMIT;
-use crate::credential::{AppForge, Credential};
 use crate::events::{Events, Kind};
+use crate::forge::{ForgeError, Forges, RunCredential, RunForge};
 use crate::host::{
     BoxSpec, Host, HostFailure, ImageSpec, LaunchSpec, OBSERVE_LIMIT, Observed, RunProcess, Signal,
     SignalFailure,
@@ -110,6 +109,8 @@ mod image;
 pub mod repo;
 mod secrets;
 mod startup;
+
+pub(crate) use secrets::Resolution;
 
 use image::{image_spec, probes_first};
 use startup::Counted;
@@ -507,6 +508,8 @@ pub enum RunsError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Secrets(#[from] SecretsError),
+    #[error(transparent)]
+    Forge(ForgeError),
 }
 
 /// Why a Run control did nothing (R-API-3). Each message is a sentence.
@@ -629,8 +632,8 @@ struct Inner {
     /// Set once this gale stops: its supervisors let go of their Runs, which
     /// live on for the next gale to adopt.
     stopped: tokio::sync::watch::Sender<bool>,
-    /// The gale credential, for App-backed Runs' Forge credential (R-SEC-6).
-    credential: Option<Credential>,
+    /// Where Runs' Forge credential comes from (R-SEC-6).
+    forges: Forges,
 }
 
 /// Every Run on the `local` Host. Cheap to clone.
@@ -667,18 +670,17 @@ impl Runs {
                 changes: broadcast::channel(1024).0,
                 ended: Mutex::default(),
                 stopped: tokio::sync::watch::Sender::new(false),
-                credential: None,
+                forges: Forges::default(),
             }),
         }
     }
 
-    /// Gives Runs of an owner the App installation covers its installation
-    /// token as their Forge credential, unless the Consumer has its own
-    /// `GH_TOKEN` (R-SEC-6). Call it before cloning the handle.
-    pub fn with_credential(mut self, credential: Credential) -> Runs {
+    /// Gives Runs what their Consumer's Forge gives (R-SEC-6). Without it,
+    /// none can launch. Call it before cloning the handle.
+    pub fn with_forges(mut self, forges: Forges) -> Runs {
         Arc::get_mut(&mut self.inner)
-            .expect("with_credential is called before Runs is shared")
-            .credential = Some(credential);
+            .expect("with_forges is called before Runs is shared")
+            .forges = forges;
         self
     }
 
@@ -840,11 +842,21 @@ impl Runs {
     }
 
     /// Launches `launch` (R-SUP-1). The caller holds
-    /// [`Runs::hold_launches`]. Fails only when a Secret it needs does not
-    /// resolve, or on a store error; a Host that cannot launch it ends the
-    /// Run `startup_failed`.
-    pub async fn launch(&self, launch: Launch) -> Result<Run, RunsError> {
-        let (env, unset, names, refresh) = self.resolve(&launch.consumer, &launch.prepared).await?;
+    /// [`Runs::hold_launches`], and so passes what [`Runs::resolve`] gave it
+    /// before taking it. Fails only on a store error; a Host that cannot
+    /// launch it ends the Run `startup_failed`.
+    pub(crate) async fn launch(
+        &self,
+        launch: Launch,
+        resolution: Resolution,
+    ) -> Result<Run, RunsError> {
+        let Resolution {
+            env,
+            unset,
+            entries,
+            flags,
+            ..
+        } = resolution;
         let id = ulid();
         let host = self.inner.host.name();
         let row = self.inner.repo.insert(&id, host, &launch).await?;
@@ -857,7 +869,7 @@ impl Runs {
             .resolved
             .lock()
             .unwrap()
-            .insert(id.clone(), names);
+            .insert(id.clone(), entries);
         self.publish(&row);
         self.announce(&row, false);
         actions::record(
@@ -891,7 +903,7 @@ impl Runs {
             self.relaunch_later(row, missing);
             return self.get(&id).await;
         }
-        self.spawn_process(&row, &launch.prepared, env, unset, refresh)
+        self.spawn_process(&row, &launch.prepared, env, unset, flags)
             .await?;
         self.get(&id).await
     }
@@ -904,14 +916,12 @@ impl Runs {
         prepared: &PreparedRevision,
         env: Vec<(String, Secret)>,
         unset: Vec<String>,
-        refresh_file: Option<PathBuf>,
+        forge_flags: Vec<String>,
     ) -> Result<(), StoreError> {
         let id = run.id.clone();
         let mut args =
             spindrift::launch_args(run.kind.as_str(), run.issue, prepared.memory_limit_bytes);
-        if let Some(file) = refresh_file {
-            args.extend(spindrift::refresh_file_args(&file));
-        }
+        args.extend(forge_flags);
         let spec = LaunchSpec {
             run: id.clone(),
             consumer: run.consumer.clone(),

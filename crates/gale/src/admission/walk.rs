@@ -55,12 +55,17 @@ pub struct ConsumerState {
     pub live: u32,
     /// A Secret its Runs need does not resolve (R-SEC-3).
     pub secrets_unavailable: bool,
+    /// An error kept gale from checking them this pass.
+    pub secrets_unchecked: bool,
     /// The touch-sets of the issues it is working: live Runs (and
     /// Stranded issues), by issue number (R-RUN-2).
     pub touching: Vec<(u64, Vec<String>)>,
     /// Two Startup failures in a row stopped its launches until Resume
     /// (R-RUN-5).
     pub unhealthy: bool,
+    /// Its Forge's gale credential fails (R-FRG-3); Run next does not
+    /// override it.
+    pub credential_failing: bool,
 }
 
 /// What the walk knows of the Host.
@@ -97,11 +102,13 @@ pub enum Code {
     /// Waits behind the candidate holding Capacity.
     BehindHold,
     Capacity,
-    /// Its Consumer's Secrets did not resolve this pass.
+    /// Its Consumer's Secrets did not resolve, or could not be checked.
     SecretsUnavailable,
     /// Its touch-set overlaps a live Run's, or a pick's earlier in the
     /// walk (R-RUN-2).
     TouchGated,
+    /// Its Forge's gale credential fails (R-FRG-3).
+    CredentialFailing,
     /// Its Consumer is Unhealthy (R-RUN-5); Run next does not override it.
     Unhealthy,
     /// A Run exited 5: launches are paused host-wide (R-RUN-5).
@@ -237,10 +244,21 @@ pub fn walk(
             Verdict::new(Code::GalePaused, "gale is Paused.")
         } else if state.paused && !c.run_next {
             Verdict::new(Code::ConsumerPaused, "Consumer Paused.")
+        } else if state.credential_failing {
+            Verdict::new(
+                Code::CredentialFailing,
+                "Its Forge's gale credential fails: nothing launches until it works.",
+            )
         } else if state.unhealthy {
             Verdict::new(
                 Code::Unhealthy,
                 "Consumer Unhealthy: two Startup failures in a row. Resume it once fixed.",
+            )
+        } else if state.secrets_unchecked {
+            Verdict::new(
+                Code::SecretsUnavailable,
+                "gale could not check the Secrets its Runs need (its log says why), so its \
+                 Consumer launches nothing this pass.",
             )
         } else if state.secrets_unavailable {
             secrets_unavailable()
@@ -300,7 +318,7 @@ pub fn walk(
 }
 
 /// The verdict of a candidate whose Consumer is Secrets unavailable.
-pub fn secrets_unavailable() -> Verdict {
+fn secrets_unavailable() -> Verdict {
     Verdict::new(
         Code::SecretsUnavailable,
         "Secrets unavailable: a Secret its Runs need did not resolve, so its Consumer launches \

@@ -14,6 +14,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::consumers::Repo;
+pub use crate::forge::{IssueRef, NativeBlocker, TouchAsk, Touched};
 use crate::secrets::Secret;
 
 /// GitHub's API, unless gale is told otherwise (tests point it at a fake).
@@ -337,17 +338,6 @@ pub enum Polled {
     Failed(String),
 }
 
-/// An issue somewhere: `owner/name` and its number.
-pub type IssueRef = (String, u64);
-
-/// A native blocker: where it is and whether it is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeBlocker {
-    pub repo: String,
-    pub number: u64,
-    pub open: bool,
-}
-
 /// What a `Refs` query learned.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Resolved {
@@ -355,25 +345,6 @@ pub struct Resolved {
     pub states: Vec<Option<bool>>,
     /// Per asked issue: its native blockers, or `None` when unseen.
     pub blockers: Vec<Option<Vec<NativeBlocker>>>,
-}
-
-/// An issue whose touch-set gale needs (R-RUN-2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TouchAsk {
-    /// `owner/name`.
-    pub repo: String,
-    pub number: u64,
-    /// The head branch its open PR would be from.
-    pub branch: String,
-}
-
-/// What a `Touches` query learned of one issue.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Touched {
-    /// Its body; `None` when gale cannot see the issue.
-    pub body: Option<String>,
-    /// The changed files of its open PR from the asked branch, if any.
-    pub pr_files: Vec<String>,
 }
 
 const ISSUE_FIELDS: &str = "totalCount nodes { number title updatedAt body labels(first: 50) { nodes { name } } issueDependenciesSummary { blockedBy totalBlockedBy } }";
@@ -399,6 +370,10 @@ fn poll_query(targets: &[PollTarget]) -> (String, serde_json::Map<String, Value>
                 ("failed", "f", &lists.failed),
                 ("in_progress", "w", &lists.in_progress),
             ] {
+                // A list of no labels is not asked for.
+                if labels.is_empty() {
+                    continue;
+                }
                 params.push(format!("${var}{i}: [String!]"));
                 vars.insert(format!("{var}{i}"), json!(labels));
                 body.push_str(&format!(
@@ -500,71 +475,6 @@ impl GitHub {
         }
     }
 
-    /// Swaps `agent-startup-failed` onto issue `number` of `repo`
-    /// (`owner/name`) after a Startup failure (ADR 0002), the only label
-    /// gale ever writes: it creates the label if `repo` lacks it, adds it,
-    /// then takes `remove` off (labels the issue does not carry are fine).
-    /// The error is a sentence gale wrote.
-    pub async fn swap_startup_failed(
-        &self,
-        token: &Secret,
-        repo: &str,
-        number: u64,
-        remove: &[String],
-    ) -> Result<(), String> {
-        let label = crate::spindrift::STARTUP_FAILED_LABEL;
-        let created = self
-            .rest(
-                token,
-                reqwest::Method::POST,
-                &format!("/repos/{repo}/labels"),
-                Some(json!({
-                    "name": label,
-                    "color": STARTUP_FAILED_COLOR,
-                    "description": STARTUP_FAILED_DESCRIPTION,
-                })),
-            )
-            .await?;
-        // 422: it exists already.
-        if !created.is_success() && created != StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(format!(
-                "GitHub answered {} creating the label",
-                created.as_u16()
-            ));
-        }
-        let added = self
-            .rest(
-                token,
-                reqwest::Method::POST,
-                &format!("/repos/{repo}/issues/{number}/labels"),
-                Some(json!({ "labels": [label] })),
-            )
-            .await?;
-        if !added.is_success() {
-            return Err(format!(
-                "GitHub answered {} adding the label",
-                added.as_u16()
-            ));
-        }
-        for old in remove {
-            let removed = self
-                .rest(
-                    token,
-                    reqwest::Method::DELETE,
-                    &format!("/repos/{repo}/issues/{number}/labels/{}", encode_path(old)),
-                    None,
-                )
-                .await?;
-            if !removed.is_success() && removed != StatusCode::NOT_FOUND {
-                return Err(format!(
-                    "GitHub answered {} removing {old}",
-                    removed.as_u16()
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// Retry (R-RUN-6): puts issue `number` of `repo` back on the Queue's
     /// eligible label `add`, then takes `remove` off (labels the issue does
     /// not carry are fine). The Operator's control, not gale's own label
@@ -577,6 +487,47 @@ impl GitHub {
         add: &str,
         remove: &[String],
     ) -> Result<(), String> {
+        self.move_labels(token, repo, number, add, add, remove)
+            .await
+    }
+
+    /// Creates `label` in `repo`, unless it is there.
+    pub async fn create_label(
+        &self,
+        token: &Secret,
+        repo: &str,
+        label: &str,
+    ) -> Result<(), String> {
+        let mut body = json!({ "name": label });
+        if label == crate::spindrift::STARTUP_FAILED_LABEL {
+            body["color"] = STARTUP_FAILED_COLOR.into();
+            body["description"] = STARTUP_FAILED_DESCRIPTION.into();
+        }
+        let path = format!("/repos/{repo}/labels");
+        let created = self
+            .rest(token, reqwest::Method::POST, &path, Some(body))
+            .await?;
+        // 422: it exists already.
+        if !created.is_success() && created != StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(format!(
+                "GitHub answered {} creating the label",
+                created.as_u16()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds `add` to the issue (called `adding` if that fails), then takes
+    /// `remove` off.
+    pub(crate) async fn move_labels(
+        &self,
+        token: &Secret,
+        repo: &str,
+        number: u64,
+        add: &str,
+        adding: &str,
+        remove: &[String],
+    ) -> Result<(), String> {
         let added = self
             .rest(
                 token,
@@ -586,7 +537,10 @@ impl GitHub {
             )
             .await?;
         if !added.is_success() {
-            return Err(format!("GitHub answered {} adding {add}", added.as_u16()));
+            return Err(format!(
+                "GitHub answered {} adding {adding}",
+                added.as_u16()
+            ));
         }
         for old in remove {
             let removed = self

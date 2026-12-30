@@ -1,31 +1,28 @@
-//! Polling GitHub (R-POL-1 to R-POL-5) and the **Queue** it shows (R-RUN-1).
+//! Polling a Forge (R-POL-1 to R-POL-5) and the **Queue** it shows (R-RUN-1).
 //!
-//! Every [`EVERY`], gale polls every cloned Consumer with the gale
-//! credential: Consumers are grouped by the token that serves them, and
-//! each group is asked in `Poll` queries of 50 or fewer ([`GitHub::poll`]).
-//! A Consumer with a Prepared revision has its three label lists read
-//! (dispatch, research, recover trigger, with the label names Prepare
-//! read); one without is asked only for its default branch tip.
+//! One [`Poller`] serves one [`Forge`]: every [`Forge::next_interval`] it
+//! observes that Forge's cloned Consumers, and no others; [`Pollers`] holds
+//! them all and finds a Consumer's. A Consumer with a
+//! Prepared revision has its labelled issues read (the label names Prepare
+//! read), and which list each is in is decided here from its labels; one
+//! without is asked only for its default branch tip.
 //!
-//! Blockers: native open-blocker counts come with the poll; native
-//! blockers are named, and body-declared ones resolved, with one `Refs`
-//! query per 100 issues. Closed body refs are remembered, as closed is
-//! final enough. Ended Runs' issues the poll did not read have their state
-//! asked with a `Refs` query per Consumer, and only a closed one is hidden.
+//! Blockers: native ones come with the observation; body-declared ones are
+//! resolved with [`Forge::states`]. Closed body refs are remembered, as
+//! closed is final enough. Ended Runs' issues the observation did not show
+//! have their state asked per Consumer, and only a closed one is hidden.
 //!
-//! Touch-sets (R-RUN-2): each poll asks, with `Touches` queries, for the
-//! body and open-PR changed files of every touch-gated item (dispatch and
-//! recover) and every live Run's issue, which spindrift has usually moved
-//! off the polled lists. An item's touch-set is its declared `## Touches`
-//! plus those files; a live Run keeps its last known one when a query
-//! fails.
+//! Touch-sets (R-RUN-2): each poll asks for the body and open-PR changed
+//! files of every touch-gated item (dispatch and recover) and every live
+//! Run's issue, which spindrift has usually moved off the polled lists. An
+//! item's touch-set is its declared `## Touches` plus those files; a live
+//! Run keeps its last known one when the question fails.
 //!
-//! When GitHub's default branch tip differs from the Clone's, the Consumer
+//! When the Forge's default branch tip differs from the Clone's, the Consumer
 //! is fetched (at most one fetch each at a time), which Prepares the new
 //! tip (R-CON-4). A Consumer the credential cannot see is Unreachable: it
-//! is left out of polls, and a cheap `Reach` query every [`RECHECK_EVERY`]
-//! clears it once it can be seen again. A failing gale credential stops
-//! polling for all of gale, and `status.poll` says why.
+//! is left unread, and checked again every [`RECHECK_EVERY`]. A failing gale
+//! credential stops polling the whole Forge, and its `forge` snapshot says why.
 //!
 //! Poll results live in memory only (R-POL-4): each Consumer's [`Queue`]
 //! is published whole on the state stream and served by
@@ -33,27 +30,28 @@
 //! verdict from the last admission walk.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::actor::Actor;
 use crate::admission::walk::{self, Code, Key, Verdict, Walk};
 use crate::blockers::{self, Ref};
-use crate::consumers::{CloneState, Consumers, ConsumersError, Repo, Snapshot};
-use crate::credential::{Credential, Serving};
+use crate::consumers::{CloneState, Consumers, ConsumersError, Snapshot};
 use crate::events::{Events, Kind};
-use crate::github::{
-    self, GitHub, IssueRef, Lists, NativeBlocker, PollTarget, Polled, PolledIssue, PolledRepo,
-    QueryError, Resolved, TouchAsk, Touched,
+use crate::forge::{
+    Forge, ForgeError, Health as ForgeHealth, Issue, IssueRef, NativeBlocker, Observation, Reach,
+    StateAsk, TouchAsk, Touched, Watch,
 };
+use crate::github;
 use crate::host::{Host, Traces};
 use crate::runs::{self, Control, Filter, Overlay, Run, RunState, Runs, Status};
-use crate::secrets::Secret;
+use crate::secrets::forge_possessive;
 use crate::spindrift::{self, Labels, Tier};
 use crate::touches;
 
@@ -177,7 +175,7 @@ pub struct Queue {
     /// launches an issue at most once per poll that shows it eligible.
     #[serde(skip)]
     pub poll: u64,
-    /// When this poll asked GitHub, in Unix milliseconds: a Run that ended
+    /// When this poll asked the Forge, in Unix milliseconds: a Run that ended
     /// after then is newer than the labels it read.
     #[serde(skip)]
     pub asked_ms: i64,
@@ -205,7 +203,7 @@ impl Queue {
             if live.iter().any(|l| l.issue == run.issue) {
                 continue;
             }
-            // The poll asked GitHub before the Run ended: its labels are
+            // The poll asked the Forge before the Run ended: its labels are
             // older than the Run's ending.
             let stale = run
                 .ended_at
@@ -305,20 +303,20 @@ impl Queue {
     }
 }
 
-/// How polling is going, for `status.poll`.
+/// How polling is going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PollState {
     /// Nothing to poll yet: no cloned Consumer.
     Idle,
     Ok,
-    /// The last poll could not reach GitHub, or GitHub failed it.
+    /// The last poll could not reach the Forge, or the Forge failed it.
     Failing,
     /// The gale credential failed: nothing is polled until it works.
     Stopped,
 }
 
-/// `status.poll`.
+/// The `poll` of a `forge` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Health {
     pub state: PollState,
@@ -347,8 +345,9 @@ struct Memory {
 }
 
 struct Inner {
-    github: GitHub,
-    credential: Credential,
+    forge: Arc<dyn Forge>,
+    /// Other Forges are polled too.
+    shared: AtomicBool,
     consumers: Consumers,
     events: Events,
     /// Live Runs show on their issues' rows.
@@ -369,19 +368,9 @@ pub struct Poller {
     inner: Arc<Inner>,
 }
 
-/// What a group's query came to.
-enum Outcome<T> {
-    Answer(T),
-    /// The credential failed: polling stops.
-    Stopped(String),
-    /// This group failed this time.
-    Failed(String),
-}
-
 impl Poller {
     pub fn new(
-        github: GitHub,
-        credential: Credential,
+        forge: Arc<dyn Forge>,
         consumers: Consumers,
         events: Events,
         runs: Runs,
@@ -389,8 +378,8 @@ impl Poller {
     ) -> Poller {
         Poller {
             inner: Arc::new(Inner {
-                github,
-                credential,
+                forge,
+                shared: AtomicBool::new(false),
                 consumers,
                 events,
                 runs,
@@ -416,14 +405,24 @@ impl Poller {
         }
     }
 
-    /// Polls now and then every `every`, for as long as gale runs.
-    pub fn start(&self, every: Duration) {
+    /// Its Forge's row id.
+    pub fn forge_name(&self) -> &str {
+        self.inner.forge.name()
+    }
+
+    pub fn forge(&self) -> &dyn Forge {
+        &*self.inner.forge
+    }
+
+    /// Polls now and then as often as the Forge says, for as long as gale
+    /// runs.
+    pub fn start(&self) {
         let this = self.clone();
         tokio::spawn(async move {
             loop {
                 // Fetches run on; the next poll does not wait for them.
                 drop(this.poll_once().await);
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(this.inner.forge.next_interval()).await;
             }
         });
     }
@@ -489,7 +488,7 @@ impl Poller {
     /// Publishes the Consumer's Queue again, as its live Runs changed.
     pub async fn republish(&self, consumer: &str) {
         let queue = self.queue(consumer);
-        if let Err(ConsumersError::NotFound) = self.inner.consumers.get(consumer).await {
+        if !self.publishes(consumer).await {
             return;
         }
         self.inner.events.publish(Kind::Queue, consumer, &queue);
@@ -505,7 +504,7 @@ impl Poller {
         self.inner.memory.lock().unwrap().health.clone()
     }
 
-    /// Ticks whenever [`Poller::health`] changes, so `status` can follow.
+    /// Ticks whenever [`Poller::health`] changes, so the `forge` snapshot can follow.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.inner.changed.subscribe()
     }
@@ -537,8 +536,11 @@ impl Poller {
     async fn poll_inner(&self) -> Vec<JoinHandle<()>> {
         let _running = self.inner.running.lock().await;
         let mut fetches = Vec::new();
-        let consumers = match self.inner.consumers.list().await {
-            Ok(all) => all,
+        let consumers: Vec<Snapshot> = match self.inner.consumers.list().await {
+            Ok(all) => all
+                .into_iter()
+                .filter(|c| c.forge == self.inner.forge.name())
+                .collect(),
             Err(err) => {
                 tracing::error!(%err, "could not list Consumers to poll");
                 return fetches;
@@ -560,47 +562,7 @@ impl Poller {
             return fetches;
         }
 
-        // Group by the token that serves each Consumer (R-POL-1): one per
-        // App installation, or the one Token.
-        let mut groups: Vec<(Secret, Vec<Snapshot>)> = Vec::new();
-        for c in cloned {
-            let owner = Repo::owner_of(&c.repo).to_owned();
-            let token = match self.inner.credential.serve(&owner).await {
-                Ok(Serving::Token(token)) => token,
-                Ok(Serving::NoInstallation) => {
-                    match self.inner.consumers.set_no_installation(&c.name).await {
-                        Ok(true) => self.relist(),
-                        Ok(false) => {}
-                        Err(err) => {
-                            tracing::error!(%err, consumer = %c.name, "could not publish a Consumer")
-                        }
-                    }
-                    self.publish(Queue {
-                        consumer: c.name.clone(),
-                        polled_at: Some(github::rfc3339(unix_now())),
-                        items: Vec::new(),
-                        poll: 0,
-                        asked_ms: unix_ms(),
-                    })
-                    .await;
-                    continue;
-                }
-                Ok(Serving::Failed(failure)) => {
-                    self.stop(failure.reason());
-                    return fetches;
-                }
-                Err(err) => {
-                    tracing::error!(%err, "could not read the gale credential");
-                    return fetches;
-                }
-            };
-            match groups.iter_mut().find(|(t, _)| *t == token) {
-                Some((_, members)) => members.push(c),
-                None => groups.push((token, vec![c])),
-            }
-        }
-
-        let recheck = {
+        let due = {
             let mut m = self.inner.memory.lock().unwrap();
             let due = m.next_recheck.is_none_or(|at| Instant::now() >= at);
             if due {
@@ -608,237 +570,135 @@ impl Poller {
             }
             due
         };
-        let mut failure = None;
-        for (token, members) in groups {
-            match self.poll_group(token, members, recheck, &mut fetches).await {
-                Outcome::Answer(()) => {}
-                Outcome::Stopped(why) => {
-                    self.stop(&why);
-                    return fetches;
-                }
-                Outcome::Failed(why) => failure = Some(why),
-            }
-        }
-        let now = Some(github::rfc3339(unix_now()));
-        match failure {
-            None => self.set_health(PollState::Ok, None, now),
-            Some(why) => {
-                tracing::warn!(reason = %why, "a poll failed");
-                self.set_health(
-                    PollState::Failing,
-                    Some(format!("The last poll failed: {why}.")),
-                    None,
-                );
-            }
-        }
-        fetches
-    }
-
-    fn stop(&self, why: &str) {
-        tracing::warn!(reason = %why, "polling stopped: the gale credential failed");
-        self.set_health(
-            PollState::Stopped,
-            Some(format!(
-                "Polling stopped for all of gale: the gale credential failed ({why}). Fix it in \
-                 Settings → GitHub."
-            )),
-            None,
-        );
-    }
-
-    /// Runs `query` with `token`; on a 401, once more with the token the
-    /// credential resolves to next.
-    async fn ask<T, F, Fut>(&self, token: &mut Secret, query: F) -> Outcome<T>
-    where
-        F: Fn(Secret) -> Fut,
-        Fut: Future<Output = Result<T, QueryError>>,
-    {
-        for _ in 0..2 {
-            match query(token.clone()).await {
-                Ok(answer) => return Outcome::Answer(answer),
-                Err(QueryError::Failed(why)) => return Outcome::Failed(why),
-                Err(QueryError::Rejected) => match self.inner.credential.rejected(token).await {
-                    Ok(Ok(next)) => *token = next,
-                    Ok(Err(failure)) => return Outcome::Stopped(failure.reason().to_owned()),
-                    Err(err) => {
-                        tracing::error!(%err, "could not read the gale credential");
-                        return Outcome::Failed("gale could not read its credential".into());
-                    }
-                },
-            }
-        }
-        Outcome::Stopped("GitHub rejected the token (401)".into())
-    }
-
-    async fn poll_group(
-        &self,
-        mut token: Secret,
-        members: Vec<Snapshot>,
-        recheck: bool,
-        fetches: &mut Vec<JoinHandle<()>>,
-    ) -> Outcome<()> {
-        let consumers = &self.inner.consumers;
-        let (mut polled, unreachable): (Vec<Snapshot>, Vec<Snapshot>) = members
-            .into_iter()
-            .partition(|c| !consumers.is_unreachable(&c.name));
-        if recheck && !unreachable.is_empty() {
-            let repos: Vec<String> = unreachable.iter().map(|c| c.repo.clone()).collect();
-            let github = &self.inner.github;
-            let seen = match self
-                .ask(&mut token, |t| {
-                    let repos = &repos;
-                    async move { github.reachable(&t, repos).await }
-                })
-                .await
-            {
-                Outcome::Answer(seen) => seen,
-                Outcome::Stopped(why) => return Outcome::Stopped(why),
-                Outcome::Failed(why) => return Outcome::Failed(why),
-            };
-            for (c, seen) in unreachable.into_iter().zip(seen) {
-                if seen == Some(true) {
-                    self.reachable(&c.name, true).await;
-                    polled.push(c);
-                }
-            }
-        }
-        if polled.is_empty() {
-            return Outcome::Answer(());
-        }
+        let watches: Vec<Watch> = cloned
+            .iter()
+            .map(|c| watch(c, self.inner.consumers.is_unreachable(&c.name), due))
+            .collect();
         // Issues worked by a Run live when the poll began are never
         // Stranded: the poll may show a label the Run has since swapped.
-        let was_live: HashSet<(String, u64)> = polled
+        let was_live: HashSet<(String, u64)> = cloned
             .iter()
             .flat_map(|c| self.inner.runs.live_for(&c.name))
             .map(|r| (r.consumer, r.issue))
             .collect();
-        let targets: Vec<PollTarget> = polled
-            .iter()
-            .map(|c| PollTarget {
-                repo: c.repo.clone(),
-                lists: c.prepared.as_ref().map(|p| Lists {
-                    dispatch: vec![p.labels.dispatch.clone()],
-                    research: vec![p.labels.research.clone()],
-                    recover: vec![p.labels.recover_trigger.clone()],
-                    failed: vec![p.labels.failed.clone()],
-                    in_progress: vec![p.labels.in_progress.clone()],
-                }),
-            })
-            .collect();
         let asked_ms = unix_ms();
-        let github = &self.inner.github;
-        let answers = match self
-            .ask(&mut token, |t| {
-                let targets = &targets;
-                async move { github.poll(&t, targets).await }
-            })
-            .await
-        {
-            Outcome::Answer(a) => a,
-            Outcome::Stopped(why) => return Outcome::Stopped(why),
-            Outcome::Failed(why) => return Outcome::Failed(why),
-        };
+        let Observation {
+            consumers: reaches,
+            health,
+        } = self.inner.forge.observe(&watches).await;
+        // Nothing was asked: a recheck that was due still is.
+        if due && matches!(health, ForgeHealth::Stopped(_) | ForgeHealth::Unknown) {
+            self.recheck_unreachable();
+        }
         let polled_at = github::rfc3339(unix_now());
+        let stopped = matches!(health, ForgeHealth::Stopped(_));
 
-        let mut seen: Vec<(Snapshot, PolledRepo)> = Vec::new();
-        for (c, answer) in polled.into_iter().zip(answers) {
-            match answer {
-                Polled::Unreachable => {
-                    self.reachable(&c.name, false).await;
-                    self.publish(Queue {
-                        consumer: c.name.clone(),
-                        polled_at: Some(polled_at.clone()),
-                        items: Vec::new(),
-                        poll: 0,
-                        asked_ms,
-                    })
-                    .await;
-                }
-                Polled::Failed(why) => {
-                    tracing::warn!(consumer = %c.name, reason = %why, "polling a Consumer failed");
-                }
-                Polled::Repo(repo) => {
+        let mut seen: Vec<(Snapshot, Listed)> = Vec::new();
+        for ((c, watch), reach) in cloned.into_iter().zip(watches).zip(reaches) {
+            match reach {
+                Reach::Seen(observed) => {
                     self.reachable(&c.name, true).await;
-                    if let Some((_, oid)) = &repo.default_branch
-                        && c.clone.tip.as_deref() != Some(oid.as_str())
+                    if let Some(tip) = &observed.tip
+                        && c.clone.tip.as_ref() != Some(tip)
                     {
                         fetches.push(self.spawn_fetch(c.name.clone()));
                     }
-                    seen.push((c, repo));
+                    let labels = c.prepared.as_ref().map(|p| &p.labels);
+                    let listed = Listed::new(observed.issues, labels);
+                    seen.push((c, listed));
+                }
+                // One already Unreachable has its empty Queue.
+                Reach::Unreachable if watch.unreachable => {}
+                Reach::Unreachable => {
+                    self.reachable(&c.name, false).await;
+                    self.publish_empty(&c.name, &polled_at, asked_ms).await;
+                }
+                Reach::NoInstallation => {
+                    match self.inner.consumers.set_no_installation(&c.name).await {
+                        Ok(true) => self.relist(),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(%err, consumer = %c.name, "could not publish a Consumer")
+                        }
+                    }
+                    self.publish_empty(&c.name, &polled_at, asked_ms).await;
+                }
+                Reach::Reappeared(why) => {
+                    self.reachable(&c.name, true).await;
+                    if !stopped {
+                        tracing::warn!(consumer = %c.name, reason = %why, "polling a Consumer failed");
+                    }
+                }
+                Reach::Failed(why) => {
+                    if !stopped {
+                        tracing::warn!(consumer = %c.name, reason = %why, "polling a Consumer failed");
+                    }
                 }
             }
         }
 
         // Failed issues gale recovers and Stranded ones (R-REC-1, R-REC-4).
         let mut found = Vec::with_capacity(seen.len());
-        for (c, repo) in &seen {
-            found.push(self.found(&c.name, repo, &was_live).await);
+        for (c, listed) in &seen {
+            found.push(self.found(&c.name, listed, &was_live).await);
         }
         // What blockers need resolving (R-POL-3).
         let plans: Vec<Vec<Planned>> = seen
             .iter()
             .zip(&found)
-            .map(|((c, repo), found)| {
-                plan(&c.repo, repo, c.prepared.as_ref().map(|p| &p.labels), found)
+            .map(|((c, listed), found)| {
+                plan(
+                    &c.repo,
+                    self.inner.forge.base_url(),
+                    listed,
+                    c.prepared.as_ref().map(|p| &p.labels),
+                    found,
+                )
             })
             .collect();
-        let (states, natives) = {
+        let asks: Vec<StateAsk> = {
             let m = self.inner.memory.lock().unwrap();
-            let mut states: Vec<IssueRef> = Vec::new();
-            let mut natives: Vec<IssueRef> = Vec::new();
+            let mut asks: Vec<StateAsk> = Vec::new();
             for p in plans.iter().flatten() {
-                match &p.blockers {
-                    Blockers::Native { .. } => natives.push(p.issue.clone()),
-                    Blockers::Body(refs) => {
-                        for r in refs {
-                            if !m.closed.contains(r) && !states.contains(r) {
-                                states.push(r.clone());
-                            }
-                        }
+                let Blockers::Body(refs) = &p.blockers else {
+                    continue;
+                };
+                for r in refs.iter().filter(|r| !m.closed.contains(*r)) {
+                    let ask = StateAsk {
+                        by: p.issue.0.clone(),
+                        issue: r.clone(),
+                    };
+                    if !asks.contains(&ask) {
+                        asks.push(ask);
                     }
-                    Blockers::None => {}
                 }
             }
-            (states, natives)
+            asks
         };
-        let resolved = if states.is_empty() && natives.is_empty() {
-            Some(Resolved::default())
+        let states = if asks.is_empty() {
+            Ok(Vec::new())
         } else {
-            match self
-                .ask(&mut token, |t| {
-                    let (states, natives) = (&states, &natives);
-                    async move { github.resolve(&t, states, natives).await }
-                })
-                .await
-            {
-                Outcome::Answer(r) => Some(r),
-                Outcome::Stopped(why) => return Outcome::Stopped(why),
-                Outcome::Failed(why) => {
-                    tracing::warn!(reason = %why, "resolving blockers failed");
-                    None
-                }
+            self.inner.forge.states(&asks).await
+        };
+        let states = match states {
+            Ok(states) => states,
+            Err(ForgeError::Stopped(why)) if !stopped => {
+                self.stop(&why);
+                return fetches;
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "resolving blockers failed");
+                Vec::new()
             }
         };
-        let open: HashMap<IssueRef, Option<bool>> = match &resolved {
-            Some(r) => states
-                .iter()
-                .cloned()
-                .zip(r.states.iter().copied())
-                .collect(),
-            None => HashMap::new(),
-        };
-        let named: HashMap<IssueRef, Vec<NativeBlocker>> = match resolved {
-            Some(r) => natives
-                .iter()
-                .cloned()
-                .zip(r.blockers)
-                .filter_map(|(k, v)| Some((k, v?)))
-                .collect(),
-            None => HashMap::new(),
-        };
+        let open: HashMap<(String, IssueRef), Option<bool>> = asks
+            .into_iter()
+            .map(|a| (a.by, a.issue))
+            .zip(states)
+            .collect();
         {
             let mut m = self.inner.memory.lock().unwrap();
-            for (r, state) in &open {
+            for ((_, r), state) in &open {
                 if *state == Some(false) {
                     m.closed.insert(r.clone());
                 }
@@ -877,34 +737,32 @@ impl Poller {
             }));
             live_issues.insert(c.name.clone(), live);
         }
-        let fetched: HashMap<IssueRef, Touched> = if asks.is_empty() {
-            HashMap::new()
+        let touched = if asks.is_empty() {
+            Ok(Vec::new())
         } else {
-            match self
-                .ask(&mut token, |t| {
-                    let asks = &asks;
-                    async move { github.touches(&t, asks).await }
-                })
-                .await
-            {
-                Outcome::Answer(answers) => asks
-                    .iter()
-                    .zip(answers)
-                    .filter_map(|(a, t)| Some(((a.repo.clone(), a.number), t?)))
-                    .collect(),
-                Outcome::Stopped(why) => return Outcome::Stopped(why),
-                Outcome::Failed(why) => {
-                    tracing::warn!(reason = %why, "reading touch-sets failed");
-                    HashMap::new()
-                }
+            self.inner.forge.touches(&asks).await
+        };
+        let fetched: HashMap<IssueRef, Touched> = match touched {
+            Ok(answers) => asks
+                .iter()
+                .zip(answers)
+                .filter_map(|(a, t)| Some(((a.repo.clone(), a.number), t?)))
+                .collect(),
+            Err(ForgeError::Stopped(why)) if !stopped => {
+                self.stop(&why);
+                return fetches;
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "reading touch-sets failed");
+                HashMap::new()
             }
         };
-        for ((c, repo), plan) in seen.iter().zip(plans) {
+        for ((c, listed), plan) in seen.iter().zip(plans) {
             let closed = self.inner.memory.lock().unwrap().closed.clone();
             let items: Vec<Item> = plan
                 .into_iter()
                 .map(|p| {
-                    let mut item = p.item(&c.repo, &closed, &open, &named);
+                    let mut item = p.item(&c.repo, &closed, &open);
                     if let Some(t) = fetched.get(&(c.repo.clone(), item.number)) {
                         add_all(&mut item.touches, &t.pr_files);
                     }
@@ -937,52 +795,53 @@ impl Poller {
             // whether they are closed.
             // Every list, not `items`: an open issue may have no row.
             let read: HashSet<u64> = [
-                &repo.recover,
-                &repo.research,
-                &repo.dispatch,
-                &repo.failed,
-                &repo.in_progress,
+                &listed.recover,
+                &listed.research,
+                &listed.dispatch,
+                &listed.failed,
+                &listed.in_progress,
             ]
             .into_iter()
             .flatten()
             .map(|i| i.number)
             .collect();
-            let unlisted: Vec<IssueRef> = self
+            let unlisted: Vec<StateAsk> = self
                 .inner
                 .runs
                 .ended_for(&c.name)
                 .iter()
                 .filter(|r| !read.contains(&r.issue))
-                .map(|r| (c.repo.clone(), r.issue))
+                .map(|r| StateAsk {
+                    by: c.repo.clone(),
+                    issue: (c.repo.clone(), r.issue),
+                })
                 .collect();
             // Cleared before asking: a listed issue is open even when the
-            // query below fails, and a leftover flag would hide its next Run.
+            // question below fails, and a leftover flag would hide its next
+            // Run.
             self.inner
                 .memory
                 .lock()
                 .unwrap()
                 .ended_closed
-                .retain(|(name, n)| name != &c.name || unlisted.iter().any(|(_, u)| u == n));
+                .retain(|(name, n)| name != &c.name || unlisted.iter().any(|a| a.issue.1 == *n));
             if !unlisted.is_empty() {
-                match self
-                    .ask(&mut token, |t| {
-                        let unlisted = &unlisted;
-                        async move { github.resolve(&t, unlisted, &[]).await }
-                    })
-                    .await
-                {
-                    Outcome::Answer(r) => {
+                match self.inner.forge.states(&unlisted).await {
+                    Ok(states) => {
                         let mut m = self.inner.memory.lock().unwrap();
                         m.ended_closed.retain(|(name, _)| name != &c.name);
-                        for ((_, n), state) in unlisted.iter().zip(r.states) {
+                        for (ask, state) in unlisted.iter().zip(states) {
                             if state == Some(false) {
-                                m.ended_closed.insert((c.name.clone(), *n));
+                                m.ended_closed.insert((c.name.clone(), ask.issue.1));
                             }
                         }
                     }
-                    Outcome::Stopped(why) => return Outcome::Stopped(why),
-                    Outcome::Failed(why) => {
-                        tracing::warn!(reason = %why, "resolving ended Runs' issues failed");
+                    Err(ForgeError::Stopped(why)) if !stopped => {
+                        self.stop(&why);
+                        return fetches;
+                    }
+                    Err(err) => {
+                        tracing::warn!(reason = %err, "resolving ended Runs' issues failed");
                     }
                 }
             }
@@ -995,7 +854,55 @@ impl Poller {
             })
             .await;
         }
-        Outcome::Answer(())
+
+        match health {
+            ForgeHealth::Ok => {
+                self.set_health(PollState::Ok, None, Some(github::rfc3339(unix_now())))
+            }
+            ForgeHealth::Failing(why) => {
+                tracing::warn!(reason = %why, "a poll failed");
+                self.set_health(
+                    PollState::Failing,
+                    Some(format!("The last poll failed: {why}.")),
+                    None,
+                );
+            }
+            ForgeHealth::Stopped(why) => self.stop(&why),
+            ForgeHealth::Unknown => {}
+        }
+        fetches
+    }
+
+    fn stop(&self, why: &str) {
+        tracing::warn!(reason = %why, "polling stopped: the gale credential failed");
+        let stopped = if self.inner.shared.load(Ordering::Relaxed) {
+            format!(
+                "for {} Consumers",
+                forge_possessive(self.inner.forge.name())
+            )
+        } else {
+            "for all of gale".to_owned()
+        };
+        self.set_health(
+            PollState::Stopped,
+            Some(format!(
+                "Polling stopped {stopped}: the gale credential failed ({why}). Fix it in \
+                 Settings → {}.",
+                self.inner.forge.title()
+            )),
+            None,
+        );
+    }
+
+    async fn publish_empty(&self, consumer: &str, polled_at: &str, asked_ms: i64) {
+        self.publish(Queue {
+            consumer: consumer.to_owned(),
+            polled_at: Some(polled_at.to_owned()),
+            items: Vec::new(),
+            poll: 0,
+            asked_ms,
+        })
+        .await;
     }
 
     /// What gale makes of the issues spindrift left failed or in progress
@@ -1006,10 +913,10 @@ impl Poller {
     async fn found(
         &self,
         consumer: &str,
-        repo: &PolledRepo,
+        listed: &Listed,
         was_live: &HashSet<(String, u64)>,
     ) -> HashMap<u64, Found> {
-        let listed: HashSet<u64> = [&repo.recover, &repo.research, &repo.dispatch]
+        let candidates: HashSet<u64> = [&listed.recover, &listed.research, &listed.dispatch]
             .into_iter()
             .flatten()
             .map(|i| i.number)
@@ -1027,16 +934,16 @@ impl Poller {
                     .map(|(_, n)| *n),
             )
             .collect();
-        let open = |issues: &[PolledIssue]| -> Vec<u64> {
+        let open = |issues: &[Issue]| -> Vec<u64> {
             issues
                 .iter()
                 .map(|i| i.number)
-                .filter(|n| !listed.contains(n) && !live.contains(n))
+                .filter(|n| !candidates.contains(n) && !live.contains(n))
                 .collect()
         };
-        let failed = open(&repo.failed);
+        let failed = open(&listed.failed);
         let mut working = Vec::new();
-        for n in open(&repo.in_progress) {
+        for n in open(&listed.in_progress) {
             if failed.contains(&n) {
                 continue;
             }
@@ -1098,21 +1005,18 @@ impl Poller {
         }
     }
 
-    /// Re-lists the App's installations in the background, and checks
+    /// Has the Forge re-list what its credential can see, and checks
     /// Unreachable Consumers again on the next poll.
     fn relist(&self) {
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = this.inner.credential.relist().await {
-                tracing::error!(%err, "could not re-list the App's installations");
-            }
+            this.inner.forge.relist().await;
             this.recheck_unreachable();
         });
     }
 
     async fn publish(&self, mut queue: Queue) {
-        // A Consumer removed meanwhile keeps its tombstone.
-        if let Err(ConsumersError::NotFound) = self.inner.consumers.get(&queue.consumer).await {
+        if !self.publishes(&queue.consumer).await {
             return;
         }
         {
@@ -1133,6 +1037,15 @@ impl Poller {
             .publish(Kind::Queue, &shown.consumer, &shown);
     }
 
+    /// Whether the Consumer's Queue is this Poller's to publish: not another
+    /// Forge's, and not a removed one's, which keeps its tombstone.
+    async fn publishes(&self, consumer: &str) -> bool {
+        match self.inner.consumers.get(consumer).await {
+            Ok(c) => c.forge == self.inner.forge.name(),
+            Err(err) => !matches!(err, ConsumersError::NotFound),
+        }
+    }
+
     fn spawn_fetch(&self, name: String) -> JoinHandle<()> {
         let consumers = self.inner.consumers.clone();
         tokio::spawn(async move {
@@ -1142,6 +1055,71 @@ impl Poller {
                 Err(err) => tracing::warn!(%err, consumer = %name, "could not fetch"),
             }
         })
+    }
+}
+
+/// Every stored Forge's [`Poller`]. A Consumer's questions go to the one of
+/// its `forge`. Cheap to clone.
+#[derive(Clone)]
+pub struct Pollers {
+    all: Arc<[Poller]>,
+    consumers: Consumers,
+}
+
+impl Pollers {
+    pub fn new(all: Vec<Poller>, consumers: Consumers) -> Pollers {
+        for poller in &all {
+            poller.inner.shared.store(all.len() > 1, Ordering::Relaxed);
+        }
+        Pollers {
+            all: all.into(),
+            consumers,
+        }
+    }
+
+    pub fn each(&self) -> &[Poller] {
+        &self.all
+    }
+
+    /// The Poller of the Consumer's Forge; `None` for no such Consumer, or a
+    /// Forge gale has no adapter for.
+    pub async fn of(&self, consumer: &str) -> Option<&Poller> {
+        let forge = match self.consumers.get(consumer).await {
+            Ok(c) => c.forge,
+            Err(ConsumersError::NotFound) => return None,
+            Err(err) => {
+                tracing::error!(%err, %consumer, "could not read a Consumer's Forge");
+                return None;
+            }
+        };
+        self.all.iter().find(|p| p.forge_name() == forge)
+    }
+
+    /// Polls every Forge once and waits for the fetches that started.
+    pub async fn poll_now(&self) {
+        let mut polls = JoinSet::new();
+        for poller in self.all.iter() {
+            let poller = poller.clone();
+            polls.spawn(async move { poller.poll_now().await });
+        }
+        polls.join_all().await;
+    }
+
+    pub fn recheck_unreachable(&self) {
+        self.all.iter().for_each(Poller::recheck_unreachable);
+    }
+
+    pub async fn queue(&self, consumer: &str) -> Queue {
+        match self.of(consumer).await {
+            Some(poller) => poller.queue(consumer),
+            None => Queue::empty(consumer),
+        }
+    }
+
+    pub async fn republish(&self, consumer: &str) {
+        if let Some(poller) = self.of(consumer).await {
+            poller.republish(consumer).await;
+        }
     }
 }
 
@@ -1201,17 +1179,79 @@ fn recover_reason(t: &Traces) -> Option<String> {
 enum Blockers {
     /// Recover items are not gated.
     None,
-    /// Native links: `open` of them are open, named by a `Refs` query.
-    Native { open: u64 },
+    /// Native links: `open` of them are open, `named` those the Forge could.
+    Native {
+        open: u64,
+        named: Vec<NativeBlocker>,
+    },
     /// No native links: what the body declares.
     Body(Vec<IssueRef>),
+}
+
+/// What to observe of a Consumer. [`Listed::new`] reads the labels back.
+fn watch(c: &Snapshot, unreachable: bool, recheck: bool) -> Watch {
+    let (labels, gated) = match c.prepared.as_ref().map(|p| &p.labels) {
+        Some(l) => (
+            vec![
+                l.dispatch.clone(),
+                l.research.clone(),
+                l.recover_trigger.clone(),
+                l.failed.clone(),
+                l.in_progress.clone(),
+            ],
+            vec![l.dispatch.clone(), l.research.clone()],
+        ),
+        None => Default::default(),
+    };
+    Watch {
+        consumer: c.name.clone(),
+        repo: c.repo.clone(),
+        labels,
+        gated,
+        unreachable,
+        recheck,
+    }
+}
+
+/// A Consumer's observed issues by the list each is in; one with several
+/// lists' labels is in each.
+#[derive(Default)]
+struct Listed {
+    dispatch: Vec<Issue>,
+    research: Vec<Issue>,
+    recover: Vec<Issue>,
+    failed: Vec<Issue>,
+    in_progress: Vec<Issue>,
+}
+
+impl Listed {
+    fn new(issues: Vec<Issue>, labels: Option<&Labels>) -> Listed {
+        let mut out = Listed::default();
+        let Some(l) = labels else {
+            return out;
+        };
+        for issue in issues {
+            for (label, list) in [
+                (&l.dispatch, &mut out.dispatch),
+                (&l.research, &mut out.research),
+                (&l.recover_trigger, &mut out.recover),
+                (&l.failed, &mut out.failed),
+                (&l.in_progress, &mut out.in_progress),
+            ] {
+                if issue.labels.iter().any(|h| h.eq_ignore_ascii_case(label)) {
+                    list.push(issue.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// An issue of a poll, before its blockers are known.
 struct Planned {
     issue: IssueRef,
     kind: QueueKind,
-    polled: PolledIssue,
+    polled: Issue,
     blockers: Blockers,
     /// A failed or in-progress issue gale acts on.
     found: Option<Found>,
@@ -1224,7 +1264,8 @@ struct Planned {
 /// recover items, Stranded ones as dispatch items.
 fn plan(
     repo: &str,
-    polled: &PolledRepo,
+    base_url: &str,
+    polled: &Listed,
     labels: Option<&Labels>,
     found: &HashMap<u64, Found>,
 ) -> Vec<Planned> {
@@ -1244,17 +1285,18 @@ fn plan(
             }
             let blockers = match kind {
                 QueueKind::Recover => Blockers::None,
-                _ if issue.total_blocked_by > 0 => {
-                    if issue.blocked_by > 0 {
+                _ if issue.blockers.total > 0 => {
+                    if issue.blockers.open > 0 {
                         Blockers::Native {
-                            open: issue.blocked_by,
+                            open: issue.blockers.open,
+                            named: issue.blockers.named.clone(),
                         }
                     } else {
                         Blockers::None
                     }
                 }
                 _ => Blockers::Body(
-                    blockers::parse_refs(&issue.body)
+                    blockers::parse_refs_under(&issue.body, base_url)
                         .into_iter()
                         .map(|r| match r {
                             Ref::Local(n) => (repo.to_owned(), n),
@@ -1326,21 +1368,16 @@ impl Planned {
         self,
         repo: &str,
         closed: &HashSet<IssueRef>,
-        open: &HashMap<IssueRef, Option<bool>>,
-        named: &HashMap<IssueRef, Vec<NativeBlocker>>,
+        open: &HashMap<(String, IssueRef), Option<bool>>,
     ) -> Item {
         let (blockers, reason) = match &self.blockers {
             Blockers::None => (Vec::new(), None),
-            Blockers::Native { open: count } => {
+            Blockers::Native { open: count, named } => {
                 let names: Vec<String> = named
-                    .get(&self.issue)
-                    .map(|bs| {
-                        bs.iter()
-                            .filter(|b| b.open)
-                            .map(|b| name_ref(repo, &(b.repo.clone(), b.number)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .iter()
+                    .filter(|b| b.open)
+                    .map(|b| name_ref(repo, &(b.repo.clone(), b.number)))
+                    .collect();
                 let reason = if names.is_empty() {
                     format!(
                         "Blocked by {count} open issue{}.",
@@ -1361,7 +1398,7 @@ impl Planned {
                 let names: Vec<String> = refs
                     .iter()
                     .filter(|r| !closed.contains(*r))
-                    .filter(|r| match open.get(*r) {
+                    .filter(|r| match open.get(&(repo.to_owned(), (*r).clone())) {
                         Some(Some(false)) => false,
                         Some(Some(true)) => true,
                         // Unseen or unresolved: treated as open, as

@@ -4,7 +4,7 @@
  * One `Store` EventTarget owns the app's only EventSource on `/api/events`
  * and a normalised cache of the latest snapshot of every resource. Each
  * snapshot is dispatched as a CustomEvent named after its kind (`run`,
- * `consumer`, `queue`, `secrets`, `notices`, `status`) with the snapshot as
+ * `consumer`, `queue`, `forge`, `secrets`, `notices`, `status`) with the snapshot as
  * `detail`. A `reset` from the server empties the cache and is re-dispatched
  * as `reset`; fresh snapshots of everything follow it.
  *
@@ -15,9 +15,9 @@
  */
 
 /** The field that keys each kind's snapshots; other kinds are singletons. */
-const KEYS = { run: 'id', consumer: 'name', queue: 'consumer', secrets: 'scope' };
+const KEYS = { run: 'id', consumer: 'name', queue: 'consumer', forge: 'name', secrets: 'scope' };
 
-export const KINDS = ['run', 'consumer', 'queue', 'secrets', 'notices', 'status'];
+export const KINDS = ['run', 'consumer', 'queue', 'forge', 'secrets', 'notices', 'status'];
 
 const keyOf = (kind, snapshot) => (KEYS[kind] ? String(snapshot[KEYS[kind]]) : '');
 

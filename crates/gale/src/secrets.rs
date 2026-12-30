@@ -319,12 +319,7 @@ impl Secrets {
     /// gale-wide entry, which never serves a forge token.
     /// `Err(SecretsError::NotFound)` when there is none.
     pub async fn resolve_for(&self, consumer: &str, name: &Name) -> Result<Resolved, SecretsError> {
-        let own = Scope::Consumer(consumer.to_owned());
-        let gale = (!is_forge_token(name)).then_some(Scope::Gale);
-        for scope in [Some(own), Some(Scope::github()), gale]
-            .into_iter()
-            .flatten()
-        {
+        for scope in precedence(consumer, name) {
             match self.resolve(&scope, name).await {
                 Ok(value) => return Ok(Resolved { scope, value }),
                 Err(SecretsError::NotFound) => continue,
@@ -332,6 +327,21 @@ impl Secrets {
             }
         }
         Err(SecretsError::NotFound)
+    }
+
+    /// The scope [`Secrets::resolve_for`] would take `name` from, if any has
+    /// an entry. Reads the store only: never runs a Command.
+    pub async fn nearest(
+        &self,
+        consumer: &str,
+        name: &Name,
+    ) -> Result<Option<Scope>, SecretsError> {
+        for scope in precedence(consumer, name) {
+            if self.stored(&scope, name).await?.is_some() {
+                return Ok(Some(scope));
+            }
+        }
+        Ok(None)
     }
 
     /// The same Secrets with another Command timeout (for tests).
@@ -635,6 +645,13 @@ impl Secrets {
         Ok(outcome)
     }
 
+    /// The value of `scope`'s `name` if one is cached: memory only, never
+    /// the store or its Command.
+    pub fn cached(&self, scope: &Scope, name: &Name) -> Option<Secret> {
+        let memory = self.memory.lock().unwrap();
+        memory.get(&(scope.key(), name.clone()))?.cached.clone()
+    }
+
     /// Drops the cached value of `scope`'s `name`, so the next
     /// [`Secrets::resolve`] resolves it afresh. Its status is kept.
     pub fn forget(&self, scope: &Scope, name: &Name) {
@@ -722,6 +739,15 @@ impl Secrets {
 
 fn is_forge_token(name: &Name) -> bool {
     [FORGE_SECRET, FORGEJO_SECRET].contains(&name.as_str())
+}
+
+/// The scopes a Consumer's `name` may come from, nearest first.
+fn precedence(consumer: &str, name: &Name) -> impl Iterator<Item = Scope> + use<> {
+    let own = Scope::Consumer(consumer.to_owned());
+    let gale = (!is_forge_token(name)).then_some(Scope::Gale);
+    [Some(own), Some(Scope::github()), gale]
+        .into_iter()
+        .flatten()
 }
 
 /// Why `scope` may not hold an entry called `name` (R-SEC-1).

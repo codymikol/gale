@@ -26,6 +26,7 @@ use crate::app::AppState;
 use crate::consumers::{ConsumersError, Repo, Snapshot};
 use crate::error::ApiError;
 use crate::poll::{ItemStatus, Queue, QueueKind};
+use crate::secrets::GITHUB_FORGE;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -71,7 +72,7 @@ async fn run_next(
         return Err(bad_body(usage));
     }
     state.consumers.get(&name).await?;
-    let queue = state.poller.queue(&name);
+    let queue = state.poller.queue(&name).await;
     let eligible = queue.items.iter().any(|i| {
         i.number == issue
             && i.run.is_none()
@@ -107,7 +108,7 @@ async fn run_next(
     .await
     .map_err(ApiError::internal)?;
     state.admission.kick();
-    Ok((StatusCode::ACCEPTED, Json(state.poller.queue(&name))).into_response())
+    Ok((StatusCode::ACCEPTED, Json(state.poller.queue(&name).await)).into_response())
 }
 
 async fn pause(
@@ -145,7 +146,7 @@ async fn queue(
     Path(name): Path<String>,
 ) -> Result<Json<Queue>, ApiError> {
     state.consumers.get(&name).await?;
-    Ok(Json(state.poller.queue(&name)))
+    Ok(Json(state.poller.queue(&name).await))
 }
 
 async fn retry_prepare(
@@ -230,8 +231,10 @@ async fn add(
     })?;
     // An App re-lists its installations first, so a fresh one serves the
     // clone (R-SEC-5).
-    if let Err(err) = state.credential.relist().await {
-        tracing::error!(%err, "could not re-list the App's installations");
+    // Consumers are added on the GitHub Forge only.
+    let mut pollers = state.poller.each().iter();
+    if let Some(github) = pollers.find(|p| p.forge_name() == GITHUB_FORGE) {
+        github.forge().relist().await;
     }
     let snapshot = state.consumers.add(repo, actor).await?;
     Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
