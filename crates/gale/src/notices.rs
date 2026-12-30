@@ -518,6 +518,10 @@ fn queue_triggers(consumer: &str, data: &Value) -> Vec<Trigger> {
 }
 
 fn forge_triggers(forge: &str, data: &Value, now: i64) -> Vec<Trigger> {
+    // A credential nothing uses is no problem (R-NOT-1).
+    if data["consumers"].as_u64().unwrap_or(0) == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let subject = format!("settings={forge}");
     let credential = &data["credential"];
@@ -656,6 +660,7 @@ mod tests {
         let at_unix = crate::github::parse_rfc3339(at).unwrap();
         let forge = json!({
             "name": "github",
+            "consumers": 1,
             "credential": {"status": "ok", "expires_at": at, "warning": "Soon."}
         });
         let status = json!({
@@ -680,9 +685,13 @@ mod tests {
             keys(Kind::Status, "", status, at_unix),
             ["host:local:no_linux_builder"]
         );
-        let rejected = json!({"credential": {
+        let rejected = json!({"consumers": 1, "credential": {
             "status": "failed", "reason": "GitHub rejected the token (401)"
         }});
+        let mut unused = rejected.clone();
+        unused["consumers"] = json!(0);
+        unused["credential"]["warning"] = json!("Soon.");
+        assert_eq!(keys(Kind::Forge, "github", unused, 0), Vec::<String>::new());
         assert_eq!(
             keys(Kind::Forge, "github", rejected.clone(), 0),
             ["forge:github:credential:rejected"]
@@ -691,7 +700,8 @@ mod tests {
             keys(Kind::Forge, "other", rejected, 0),
             ["forge:other:credential:rejected"]
         );
-        let missing = json!({"credential": {"status": "failed", "reason": "exit 1"}});
+        let missing =
+            json!({"consumers": 1, "credential": {"status": "failed", "reason": "exit 1"}});
         assert_eq!(
             keys(Kind::Forge, "github", missing, 0),
             Vec::<String>::new()
