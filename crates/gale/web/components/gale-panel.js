@@ -1,6 +1,13 @@
 import { GaleElement, sheet } from './base.js';
 import { parseRoute } from '../routes.js';
 
+/** Points a `<gale-settings>` at the route's tab, and the Forge it names. */
+function aim(el, route) {
+  if (route.forge) el.setAttribute('forge', route.forge);
+  else el.removeAttribute('forge');
+  el.setAttribute('tab', route.tab);
+}
+
 /**
  * The right-hand panel (R-WEB-1, R-WEB-4). It follows the URL hash, parsed
  * by `parseRoute` in routes.js, and shows the element `PANELS` gives for the
@@ -10,7 +17,7 @@ import { parseRoute } from '../routes.js';
 export const PANELS = {
   settings: (route) => {
     const el = document.createElement('gale-settings');
-    el.setAttribute('tab', route.tab);
+    aim(el, route);
     return el;
   },
   add: () => document.createElement('gale-add-consumer'),
@@ -60,7 +67,7 @@ class GalePanel extends GaleElement {
     // Moving between Settings tabs keeps the element and switches its tab.
     const current = this.shadowRoot.querySelector('gale-settings');
     if (route.name === 'settings' && current) {
-      current.setAttribute('tab', route.tab);
+      aim(current, route);
       return;
     }
     this.shadowRoot.innerHTML = `

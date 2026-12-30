@@ -261,7 +261,7 @@ async fn the_forges_health_becomes_the_poll_status_in_gales_words() {
         stopped.reason.as_deref(),
         Some(
             "Polling stopped for all of gale: the gale credential failed (rejected (401)). \
-             Fix it in Settings → Memory."
+             Fix it in Settings → Forges."
         )
     );
 }

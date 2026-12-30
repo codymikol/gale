@@ -68,7 +68,7 @@ class GaleApp extends GaleElement {
         <h1 class="wordmark">gale</h1>
         <gale-capacity></gale-capacity>
         <input type="search" placeholder="Filter issues" aria-label="Filter issues">
-        <button type="button" data-go="settings=github">Settings</button>
+        <button type="button" data-go="settings=forges">Settings</button>
         <button type="button" class="primary" data-go="add">Add Consumer</button>
       </header>
       <div class="body"><main><gale-first-run></gale-first-run><gale-state-filter></gale-state-filter><gale-issue-list></gale-issue-list></main><gale-panel></gale-panel></div>`;

@@ -330,19 +330,32 @@ async fn a_consumer_turning_unhealthy_raises_one_problem_until_it_clears_and_ret
     .await;
 }
 
-/// R-NOT-1: the credential is on the `forge` snapshot, and a Forge with no
-/// Consumers still raises its problems.
+/// R-NOT-1: the credential is on the `forge` snapshot, and is a problem only
+/// while that Forge has a Consumer.
 #[tokio::test]
-async fn a_rejected_credential_raises_a_notice() {
+async fn a_rejected_credential_raises_a_notice_once_the_forge_has_a_consumer() {
     let gale = TestGale::start().await;
     gale.github.reject(support::github::TOKEN);
     let res = gale
         .send_authed(request("POST", "/api/forges/github/credential/test"))
         .await;
     assert_eq!(res.status(), StatusCode::OK);
+    settle().await;
+    assert_eq!(notices(&gale).await, Vec::<Value>::new());
+
+    gale.git.consumer_repo("acme/api");
+    gale.github.repo("acme/api");
+    let res = gale
+        .send_authed(request_json(
+            "POST",
+            "/api/consumers",
+            json!({ "repo": "acme/api" }),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
 
     let all = until_notices(&gale, 1).await;
-    assert_eq!(all[0]["subject"], "settings=github");
+    assert_eq!(all[0]["subject"], "settings=forges&forge=github");
     let text = all[0]["text"].as_str().unwrap();
     assert!(
         text.starts_with("The gale credential stopped working"),

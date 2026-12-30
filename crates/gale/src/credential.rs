@@ -350,6 +350,11 @@ impl Credential {
         self.holder.changes()
     }
 
+    /// The Token, or the App's key, if one is held: memory only.
+    pub fn held_token(&self) -> Option<Secret> {
+        self.holder.cached()
+    }
+
     /// Re-mints due installation tokens every [`MAINTAIN_EVERY`], for as
     /// long as gale runs.
     pub fn start(&self) {

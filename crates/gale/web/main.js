@@ -2,7 +2,7 @@
 // app's first render upgrades them immediately.
 import './components/gale-capacity.js';
 import './components/gale-secrets-settings.js';
-import './components/gale-github-settings.js';
+import './components/gale-forges.js';
 import './components/gale-browser-settings.js';
 import './components/gale-first-run.js';
 import './components/gale-state-filter.js';

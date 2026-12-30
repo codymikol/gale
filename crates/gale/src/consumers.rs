@@ -604,7 +604,7 @@ impl Consumers {
                 Unreachable::NoInstallation => format!(
                     "Unreachable: the GitHub App has no installation for {}, so gale does not \
                      poll {}. Install the App there, then Refresh installations in Settings → \
-                     GitHub.",
+                     Forges.",
                     Repo::owner_of(&snapshot.repo),
                     snapshot.repo
                 ),

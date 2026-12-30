@@ -1,12 +1,12 @@
 /**
  * The right-hand panel's routes, addressed in the URL hash (R-WEB-4):
  * `#issue=<consumer>/<n>[&run=<id>]`, `#consumer=<name>`, `#capacity`,
- * `#settings=<tab>` and `#add`.
+ * `#settings=<tab>[&forge=<name>]` and `#add`.
  */
 
 /** The Settings tabs (R-WEB-5), in order: [id, label]. */
 export const SETTINGS_TABS = [
-  ['github', 'GitHub'],
+  ['forges', 'Forges'],
   ['secrets', 'Secrets'],
   ['capacity', 'Capacity'],
   ['history', 'History'],
@@ -26,7 +26,9 @@ export function parseRoute(hash) {
   switch (first) {
     case 'settings': {
       const tab = SETTINGS_TABS.some(([id]) => id === value) ? value : SETTINGS_TABS[0][0];
-      return { name: 'settings', tab };
+      const route = { name: 'settings', tab };
+      if (tab === 'forges' && params.get('forge')) route.forge = params.get('forge');
+      return route;
     }
     case 'issue': {
       const m = value.match(/^(.+)\/(\d+)$/);

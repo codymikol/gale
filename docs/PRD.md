@@ -359,7 +359,7 @@ Reference prototypes, which are throwaway: [`prototype/web-app-layout`](https://
     - the Action timeline;
     - a two-step **Remove**, with the live-Runs error.
   - `#capacity`: Capacity split per Host (each live Run's Footprint, the Prepare reservation, held Capacity naming its candidate), then the candidates in walk order with position, Kind, tier, Footprint and verdict.
-  - `#settings=<tab>`: the tabbed forms in R-WEB-5.
+  - `#settings=<tab>[&forge=<name>]`: the tabbed forms in R-WEB-5.
   - `#add`: the Add Consumer form: a row of Forge chips, each with its health mark and `github` first, then the `owner/name` or URL field (R-CON-1). Its last chip, **+ New Forgejo instance…**, opens Add Forge, and finishing it selects the new Forge.
   - **Add Forge** is a modal over the whole app with the three steps of R-FRG-2. It opens from the Forges ledger and from Add Consumer.
 - **R-WEB-5: Settings tabs.** Each tab is a form with **Save changes**, disabled until something changes.

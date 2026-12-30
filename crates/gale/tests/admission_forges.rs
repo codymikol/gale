@@ -529,7 +529,7 @@ async fn a_forge_whose_credential_fails_stops_polling_and_launching_only_its_con
     assert_eq!(
         forge["poll"]["reason"],
         "Polling stopped for the a Forge's Consumers: the gale credential failed (rejected \
-         (401)). Fix it in Settings → Memory."
+         (401)). Fix it in Settings → Forges."
     );
 
     a.set_health(Health::Ok);

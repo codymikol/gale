@@ -15,8 +15,8 @@ import { esc } from '../html.js';
  * Resume, Retry prepare (only when the tip failed Prepare), the facts
  * (Prepared revision, tip, spindrift release, Footprint), the Clone,
  * Settings (Most Runs at once), its Secrets (each name it uses: Edit for
- * its own, Override for inherited ones), GitHub (its Forge credential), the
- * Action timeline and a two-step Remove.
+ * its own, Override for inherited ones), Forge (a link to it, its credential
+ * and which token Secret applies), the Action timeline and a two-step Remove.
  * Attribute `name`: the Consumer.
  */
 class GaleConsumerDetail extends GaleElement {
@@ -131,8 +131,10 @@ class GaleConsumerDetail extends GaleElement {
         <div class="top"></div>
         <h3>Secrets</h3>
         <gale-secrets-settings></gale-secrets-settings>
-        <h3>GitHub</h3>
+        <h3>Forge</h3>
+        <p><a class="forge-link"></a></p>
         <p class="forge"></p>
+        <p class="token"></p>
         <div class="bottom"></div>`;
     }
     const own = this.shadowRoot.querySelector('gale-secrets-settings');
@@ -200,14 +202,21 @@ class GaleConsumerDetail extends GaleElement {
     this.render();
   }
 
-  /** The GitHub section: its Forge credential (R-WEB-4, R-SEC-6). */
+  /** The Forge section: its Forge, Forge credential and token Secret (R-WEB-4, R-SEC-6). */
   #renderForge() {
     const slot = this.shadowRoot.querySelector('.forge');
     if (!slot) return;
+    const name = store.get('consumer', this.name)?.forge ?? GITHUB.forge;
+    const link = this.shadowRoot.querySelector('.forge-link');
+    link.textContent = name;
+    link.href = `#settings=forges&forge=${encodeURIComponent(name)}`;
     const own = store.get('secrets', scopeKey(this.name))?.entries ?? [];
     const forge = store.get('secrets', scopeKey(GITHUB))?.entries ?? [];
     const app = appForge(store.get('forge', GITHUB.forge)?.credential, store.get('consumer', this.name)?.repo);
-    slot.textContent = `Forge credential: ${forgeCredential(own, forge, app).text}`;
+    const { from, text } = forgeCredential(own, forge, app);
+    slot.textContent = `Forge credential: ${text}`;
+    const whose = { own: 'this Consumer’s own', forge: 'the GitHub Forge’s' }[from];
+    this.shadowRoot.querySelector('.token').textContent = `Token Secret: ${whose ? `GH_TOKEN, ${whose}` : 'none applies'}.`;
   }
 
   async #onRetry() {
